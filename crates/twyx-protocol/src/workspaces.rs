@@ -204,6 +204,19 @@ impl Workspaces {
                     (at + order.len().max(1) - 1) % order.len().max(1)
                 };
                 if let Some(workspace) = order.get(next) {
+                    // The cursor goes with it: the worktree's row rather than
+                    // its project's.
+                    let target = Some(Target::Workspace(*workspace));
+                    let row = |kinds: &[Kind]| {
+                        self.rows
+                            .iter()
+                            .position(|row| row.target == target && kinds.contains(&row.kind))
+                    };
+                    if let Some(index) =
+                        row(&[Kind::Worktree, Kind::Workspace]).or_else(|| row(&[Kind::Project]))
+                    {
+                        self.cursor = index;
+                    }
                     effect.requests.push(ToDaemon::SwitchWorkspace {
                         workspace: *workspace,
                     });
@@ -825,6 +838,34 @@ mod tests {
         workspaces.cursor = 1;
         workspaces.command(Command::SidebarUp, true, None);
         assert_eq!(workspaces.cursor, 1, "the cursor never stands on a heading");
+    }
+
+    #[test]
+    fn next_and_previous_workspace_take_the_cursor_along() {
+        let mut workspaces = workspaces();
+        workspaces.cursor = 4;
+        let shown = WorkspaceInfo {
+            workspace: 2,
+            name: String::new(),
+            directory: String::new(),
+            worktree: None,
+            tabs: Vec::new(),
+        };
+        let effect = workspaces.command(Command::NextWorkspace, true, Some(&shown));
+        assert_eq!(
+            effect.requests,
+            vec![ToDaemon::SwitchWorkspace { workspace: 1 }]
+        );
+        assert_eq!(workspaces.cursor, 5);
+        let shown = WorkspaceInfo {
+            workspace: 1,
+            ..shown
+        };
+        workspaces.command(Command::PreviousWorkspace, true, Some(&shown));
+        assert_eq!(
+            workspaces.cursor, 2,
+            "the worktree's row, not its project's"
+        );
     }
 
     #[test]
