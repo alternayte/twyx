@@ -229,7 +229,7 @@ impl Integration {
             let path = self.skills(at).join(name).join("SKILL.md");
             let before = read(&path)?;
             if let Some(text) = &before
-                && version(text).is_none()
+                && skill_version(text).is_none()
             {
                 bail!(
                     "{} exists and twyx did not write it; move it away first",
@@ -369,7 +369,7 @@ impl Integration {
         for (name, _) in SKILLS {
             let path = self.skills(at).join(name).join("SKILL.md");
             if let Some(text) = read(&path)?
-                && version(&text).is_some()
+                && skill_version(&text).is_some()
             {
                 changes.push(Change {
                     path,
@@ -564,6 +564,12 @@ fn codex_own(path: &Path, document: &toml_edit::DocumentMut) -> Result<Vec<Strin
     } else {
         notify
     })
+}
+
+/// The version of a skill file twyx wrote: its last line carries the mark,
+/// and the skill's own text may name `twyx integration` commands.
+fn skill_version(text: &str) -> Option<u32> {
+    text.trim_end().lines().last().and_then(version)
 }
 
 /// The version in a line that carries twyx's mark.

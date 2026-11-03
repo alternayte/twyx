@@ -773,7 +773,7 @@ fn inbox(json: bool) -> Result<()> {
             item.mark.map_or(item.reason.name(), |mark| mark.word()),
             state,
             item.pane,
-            item.title,
+            twyx_protocol::lists::summary(&item),
             now.saturating_sub(item.created_ms / 1000),
             if item.read { "" } else { "  unread" },
         );
