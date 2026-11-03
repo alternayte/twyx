@@ -525,7 +525,8 @@ impl Daemon {
     }
 
     /// Makes the worktrees of a project match what Git listed. A worktree
-    /// Git no longer lists is marked removed; its workspace stays.
+    /// Git no longer lists is forgotten: its workspace goes when it has no
+    /// tabs, and stays without a worktree when it has some.
     fn sync(&mut self, project: u64, listed: &[WorktreeEntry]) -> anyhow::Result<()> {
         let mut live = BTreeSet::new();
         for entry in listed.iter().filter(|entry| !entry.prunable) {
@@ -578,14 +579,7 @@ impl Daemon {
             .map(|(id, _)| *id)
             .collect();
         for worktree in gone {
-            self.store.remove_worktree(worktree)?;
-            self.worktrees.remove(&worktree);
-            for workspace in self.workspaces.values_mut() {
-                if workspace.worktree == Some(worktree) {
-                    workspace.worktree = None;
-                }
-            }
-            self.broadcast_workspace();
+            self.forget_worktree(worktree);
         }
         Ok(())
     }

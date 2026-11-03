@@ -130,6 +130,49 @@ fn each_worktree_has_one_workspace_and_switching_stops_no_pane() {
 }
 
 #[test]
+fn a_worktree_removed_outside_twyx_takes_its_empty_workspace() {
+    let mut sandbox = Sandbox::new("gone");
+    sandbox.start();
+    let main = repo(&sandbox, "app");
+    let linked = main.parent().unwrap().join("app-feature");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "feature",
+            &linked.to_string_lossy(),
+        ],
+    );
+
+    let mut client = sandbox.connect(80, 24);
+    let first = open(&mut client, &main);
+    let second = open(&mut client, &linked);
+    open(&mut client, &main);
+    client.wait_until("the main workspace", |c| shown_workspace(c) == Some(first));
+    assert!(
+        overview(&mut client)
+            .workspaces
+            .iter()
+            .any(|summary| summary.workspace == second)
+    );
+
+    git(&main, &["worktree", "remove", &linked.to_string_lossy()]);
+    let overview = overview(&mut client);
+    assert_eq!(overview.projects[0].worktrees.len(), 1);
+    assert!(
+        overview
+            .workspaces
+            .iter()
+            .all(|summary| summary.workspace != second),
+        "{:?}",
+        overview.workspaces
+    );
+}
+
+#[test]
 fn the_shown_worktree_follows_its_branch_and_dirty_state() {
     let mut sandbox = Sandbox::new("status");
     sandbox.start();
