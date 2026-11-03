@@ -41,3 +41,6 @@ It runs Neovim, shells and agent CLIs unmodified, locally or over SSH, with no a
 - check: a configured command whose result is tied to a source key. Avoid: verification, verification run.
 - source key: the Git tree ID of a worktree's tracked files and non-ignored untracked files. Avoid: source state, state hash.
 - recipe: a TOML file that opens tabs, layouts, commands and worktrees. Avoid: template, layout file.
+- loop: a series of steps of one agent CLI that the daemon runs until the agent reports done, a step is blocked, or the step cap is reached. Avoid: pipeline, chain, run.
+- step: one fresh agent session in a loop, which ends with one outcome from twyx step done. Avoid: iteration, turn.
+- gate check: a check that a loop needs to pass on the current source key before it acts on continue, approve or done. Avoid: gate, verification.
