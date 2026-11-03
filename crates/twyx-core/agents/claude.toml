@@ -5,6 +5,7 @@ processes = ["claude"]
 command = ["claude"]
 launch_with_prompt = ["claude", "{prompt}"]
 resume = ["claude", "--resume", "{session}"]
+headless = ["claude", "-p", "{prompt}"]
 integration = "claude-code"
 
 [[screen]]

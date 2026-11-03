@@ -47,7 +47,7 @@ enum Command {
     /// Print the daemon's events as JSON lines until it stops.
     Events {
         /// An event kind to print: agent, pane, workspace, overview, inbox,
-        /// check or ship. Every kind when left out.
+        /// check, ship or loop. Every kind when left out.
         #[arg(long = "kind")]
         kinds: Vec<String>,
         /// The output is JSON lines already; this is accepted for
@@ -137,6 +137,17 @@ enum Command {
         #[command(subcommand)]
         command: crate::tasks::TaskCommand,
     },
+    /// Start, list, show, stop and continue loops: an agent run as fresh
+    /// steps until it reports done or the loop reaches its cap.
+    Loop {
+        #[command(subcommand)]
+        command: crate::loops::LoopCommand,
+    },
+    /// Report how a loop step ended, from the pane it runs in.
+    Step {
+        #[command(subcommand)]
+        command: crate::loops::StepCommand,
+    },
     /// Install, show and remove agent integrations.
     Integration {
         #[command(subcommand)]
@@ -144,8 +155,12 @@ enum Command {
     },
     /// Print what the outer terminal supports.
     Doctor,
-    /// Print a skill file that teaches an agent to use twyx.
-    Skill,
+    /// Print a skill file that teaches an agent to use twyx; `setup` prints
+    /// the one that sets a repository up for twyx.
+    Skill {
+        #[arg(value_enum)]
+        which: Option<Skill>,
+    },
     /// Show the theme specimen: the chrome over sample panes.
     Specimen {
         /// Paint a reference sheet instead of drawing on the terminal's own
@@ -217,6 +232,12 @@ enum NotifyEvent {
     Error,
     /// Only the session reference.
     Session,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum Skill {
+    /// Write a repository's checks, worktree setup and recipes.
+    Setup,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -381,11 +402,19 @@ pub fn run() -> Result<()> {
         Command::Integration { command } => crate::integrations::integration(command),
         Command::Inbox { json } => inbox(json),
         Command::Task { command } => crate::tasks::task(command),
+        Command::Loop { command } => crate::loops::command(command),
+        Command::Step { command } => crate::loops::step(command),
         Command::Review { command } => crate::review::review(command),
         Command::Check { command } => crate::checks::check(command),
         Command::Doctor => twyx_tui::app::doctor(),
-        Command::Skill => {
-            print!("{}", include_str!("../../../docs/skill.md"));
+        Command::Skill { which } => {
+            print!(
+                "{}",
+                match which {
+                    None => twyx_core::integration::SKILL,
+                    Some(Skill::Setup) => twyx_core::integration::SETUP_SKILL,
+                }
+            );
             Ok(())
         }
         Command::Specimen { paper } => twyx_tui::specimen::run(paper.map(|paper| match paper {

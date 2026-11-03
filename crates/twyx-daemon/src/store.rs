@@ -17,7 +17,7 @@ use twyx_core::check::Outcome;
 use twyx_core::inbox::Reason;
 use twyx_core::layout::{Layout, LeafId};
 use twyx_core::pane::PaneId;
-use twyx_protocol::client::{CheckRun, Launch, NoteState, PaneState};
+use twyx_protocol::client::{CheckRun, Launch, NoteState, PaneState, StepInfo};
 
 /// Each entry moves the schema one version on. Never edit one; add another.
 const MIGRATIONS: &[&str] = &[
@@ -149,6 +149,19 @@ const MIGRATIONS: &[&str] = &[
         ended_at INTEGER
     );
     CREATE INDEX check_runs_by_worktree ON check_runs (worktree, name);
+",
+    "
+    CREATE TABLE loops (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        data TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE loop_steps (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        loop INTEGER NOT NULL REFERENCES loops(id) ON DELETE CASCADE,
+        data TEXT NOT NULL
+    );
+    CREATE INDEX loop_steps_by_loop ON loop_steps (loop);
 ",
 ];
 
@@ -964,6 +977,82 @@ impl Store {
             )
             .context("dismiss an inbox item")?;
         Ok(())
+    }
+
+    pub(crate) fn new_loop(&self, entry: &crate::loops::Loop) -> Result<u64> {
+        self.db
+            .execute(
+                "INSERT INTO loops (data, created_at) VALUES (?1, unixepoch())",
+                params![serde_json::to_string(entry).context("write a loop")?],
+            )
+            .context("record a loop")?;
+        Ok(self.db.last_insert_rowid() as u64)
+    }
+
+    pub(crate) fn save_loop(&self, id: u64, entry: &crate::loops::Loop) -> Result<()> {
+        self.db
+            .execute(
+                "UPDATE loops SET data = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(entry).context("write a loop")?],
+            )
+            .context("save a loop")?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_loop(&self, id: u64) -> Result<()> {
+        self.db
+            .execute("DELETE FROM loops WHERE id = ?1", params![id])
+            .context("delete a loop")?;
+        Ok(())
+    }
+
+    /// Every loop, by id. A row this build cannot read is left out.
+    pub(crate) fn loops(&self) -> Result<Vec<(u64, crate::loops::Loop)>> {
+        let rows: Vec<(u64, String)> = self
+            .rows("SELECT id, data FROM loops ORDER BY id", |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, data)| Some((id, serde_json::from_str(&data).ok()?)))
+            .collect())
+    }
+
+    pub(crate) fn new_step(&self, id: u64, step: &StepInfo) -> Result<u64> {
+        self.db
+            .execute(
+                "INSERT INTO loop_steps (loop, data) VALUES (?1, ?2)",
+                params![id, serde_json::to_string(step).context("write a step")?],
+            )
+            .context("record a step")?;
+        Ok(self.db.last_insert_rowid() as u64)
+    }
+
+    pub(crate) fn save_step(&self, row: u64, step: &StepInfo) -> Result<()> {
+        self.db
+            .execute(
+                "UPDATE loop_steps SET data = ?2 WHERE id = ?1",
+                params![row, serde_json::to_string(step).context("write a step")?],
+            )
+            .context("save a step")?;
+        Ok(())
+    }
+
+    /// A loop's steps, oldest first.
+    pub(crate) fn steps(&self, id: u64) -> Result<Vec<StepInfo>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT data FROM loop_steps WHERE loop = ?1 ORDER BY id")
+            .context("read a loop's steps")?;
+        let rows = statement
+            .query_map(params![id], |row| row.get::<_, String>(0))
+            .context("read a loop's steps")?
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .context("read a loop's steps")?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|data| serde_json::from_str(&data).ok())
+            .collect())
     }
 
     /// Starts an agent session row for a pane.

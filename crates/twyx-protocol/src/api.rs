@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::client::{AgentEvent, Place};
+use crate::client::{AgentEvent, LoopSpec, Place};
 
 pub const VERSION: u16 = 1;
 pub const MINOR: u16 = 0;
@@ -249,6 +249,54 @@ pub struct NewTask {
     pub agents: Vec<Option<String>>,
     #[serde(default)]
     pub prompt: Option<String>,
+    /// Run each agent as a loop with the prompt.
+    #[serde(default, rename = "loop")]
+    pub looping: Option<LoopSpec>,
+}
+
+/// `loop.start`: a loop in a new tab of the worktree's workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartLoop {
+    pub worktree: u64,
+    pub agent: String,
+    pub prompt: String,
+    pub cap: u32,
+    /// Gate checks, by name.
+    #[serde(default)]
+    pub checks: Vec<String>,
+}
+
+/// `loop.report`: a step's report, from the pane it runs in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportStep {
+    pub pane: u64,
+    pub report: twyx_core::loops::Report,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoopRef {
+    pub id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopLoop {
+    pub id: u64,
+    /// End the agent's process too, not only the loop after its step.
+    #[serde(default)]
+    pub now: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContinueLoop {
+    pub id: u64,
+    /// Goes into the next step's prompt.
+    #[serde(default)]
+    pub answer: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,7 +405,7 @@ pub struct Subscribe {
 
 /// The event kinds `events.subscribe` takes. An event's name starts with
 /// its kind: `agent`, `pane.closed`, `check.ended`.
-pub const EVENT_KINDS: [&str; 7] = [
+pub const EVENT_KINDS: [&str; 8] = [
     "agent",
     "pane",
     "workspace",
@@ -365,6 +413,7 @@ pub const EVENT_KINDS: [&str; 7] = [
     "inbox",
     "check",
     "ship",
+    "loop",
 ];
 
 /// A key by name, as config files write it: `enter`, `ctrl-c`, `alt-x`.

@@ -7,7 +7,7 @@
 //! the new setup pane.
 
 use twyx_core::pane::PaneId;
-use twyx_protocol::client::{FromDaemon, Launch, PaneState};
+use twyx_protocol::client::{FromDaemon, Launch, LoopSpec, PaneState};
 
 use crate::daemon::{Daemon, Pane};
 use crate::worktrees::Then;
@@ -20,6 +20,8 @@ pub(crate) struct Task {
     pub prompt: Option<String>,
     /// Whether to show the task's workspace.
     pub switch: bool,
+    /// Run the agent as a loop with the prompt.
+    pub looping: Option<LoopSpec>,
 }
 
 /// A task waiting for its setup pane.
@@ -63,16 +65,26 @@ fn made_name(prompt: Option<&str>) -> String {
     }
 }
 
+/// What a new task asks for: its name and start ref, one agent kind per
+/// worktree, the prompt, and whether each agent runs as a loop.
+#[derive(Debug)]
+pub(crate) struct Request {
+    pub name: String,
+    pub start: Option<String>,
+    pub agents: Vec<Option<String>>,
+    pub prompt: Option<String>,
+    pub looping: Option<LoopSpec>,
+}
+
 impl Daemon {
-    pub(crate) fn new_task(
-        &mut self,
-        client: u64,
-        project: u64,
-        name: &str,
-        start: Option<String>,
-        agents: Vec<Option<String>>,
-        prompt: Option<String>,
-    ) {
+    pub(crate) fn new_task(&mut self, client: u64, project: u64, request: Request) {
+        let Request {
+            name,
+            start,
+            agents,
+            prompt,
+            looping,
+        } = request;
         self.reload_config();
         let agents = if agents.is_empty() {
             vec![self.config.default_agent.clone()]
@@ -95,7 +107,22 @@ impl Daemon {
             return;
         }
         let prompt = prompt.filter(|prompt| !prompt.trim().is_empty());
-        let base = match slug(name) {
+        if looping.is_some() {
+            let refusal = if agents.iter().any(Option::is_none) {
+                Some("a loop needs an agent kind, not a shell")
+            } else if prompt.is_none() {
+                Some("a loop needs a prompt")
+            } else if looping.as_ref().is_some_and(|spec| spec.cap == 0) {
+                Some("the cap is a number of steps, 1 or more")
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                self.refuse(client, reason.to_owned());
+                return;
+            }
+        }
+        let base = match slug(&name) {
             named if !named.is_empty() => named,
             _ => made_name(prompt.as_deref()),
         };
@@ -110,6 +137,7 @@ impl Daemon {
                 agent,
                 prompt: prompt.clone(),
                 switch: number == 0,
+                looping: looping.clone(),
             };
             self.new_worktree(
                 client,
@@ -164,8 +192,46 @@ impl Daemon {
     }
 
     /// Starts the task's agent: in the repository's trusted `default` recipe
-    /// when it has an agent pane, else in a tab of its own.
+    /// when it has an agent pane, else in a tab of its own. A loop task
+    /// starts its loop in a tab of its own.
     fn start_task(&mut self, client: u64, workspace: u64, task: Task) {
+        if let Some(spec) = task.looping.clone() {
+            let worktree = self
+                .workspaces
+                .get(&workspace)
+                .and_then(|entry| entry.worktree);
+            let started = match (worktree, task.agent.clone(), task.prompt.clone()) {
+                (Some(worktree), Some(agent), Some(prompt)) => {
+                    self.new_loop(worktree, agent, prompt, spec)
+                }
+                _ => Err("a loop needs a worktree, an agent kind and a prompt".to_owned()),
+            };
+            match started {
+                Ok((id, pane, note)) => {
+                    if task.switch {
+                        self.switch_for(client, workspace, true);
+                    }
+                    self.reply(
+                        client,
+                        FromDaemon::LoopStarted {
+                            id,
+                            pane: pane.raw(),
+                            note: note.clone(),
+                        },
+                    );
+                    self.reply(
+                        client,
+                        FromDaemon::TaskStarted {
+                            workspace,
+                            branch: task.branch,
+                            note,
+                        },
+                    );
+                }
+                Err(reason) => self.refuse(client, reason),
+            }
+            return;
+        }
         let kind = task.agent.as_deref().and_then(|kind| self.agents.get(kind));
         let plain = kind.map_or(Launch::Shell, |kind| Launch::Command(kind.command.clone()));
         let prompted = match (kind, &task.prompt) {

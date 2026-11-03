@@ -11,7 +11,7 @@ use crate::holder::CopyAction;
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 3;
-pub const MINOR: u16 = 16;
+pub const MINOR: u16 = 17;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -246,6 +246,9 @@ pub struct PaneRef {
     pub mark: Option<Mark>,
     /// The kind of the agent session in the pane. Since minor 3.
     pub agent: Option<String>,
+    /// The pane's loop: steps started and steps the cap grants. Since
+    /// minor 17.
+    pub looped: Option<(u32, u32)>,
 }
 
 /// A worktree's review: its base and each changed file's state.
@@ -341,6 +344,68 @@ pub struct InboxItem {
     pub project: Option<String>,
     pub worktree: Option<String>,
     pub title: String,
+    /// The loop the pane runs, when the item is the loop's. Since minor 17.
+    pub looped: Option<LoopItem>,
+}
+
+/// What an inbox item says of its pane's loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopItem {
+    pub id: u64,
+    pub state: twyx_core::loops::State,
+    /// The question, the check result, or why the loop stopped.
+    pub detail: String,
+    /// Whether an answer can go into the next step's prompt: the session
+    /// is not there to answer in.
+    pub answers: bool,
+}
+
+/// What a loop runs: its step cap and its gate checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopSpec {
+    pub cap: u32,
+    pub checks: Vec<String>,
+}
+
+/// One loop. Since minor 17.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopInfo {
+    pub id: u64,
+    pub agent: String,
+    /// The prompt each step gets unless a step names the next one.
+    pub prompt: String,
+    pub cap: u32,
+    /// The steps started, and the steps granted: the cap, and the cap again
+    /// for each grant after it was reached.
+    pub steps: u32,
+    pub granted: u32,
+    pub checks: Vec<String>,
+    pub state: twyx_core::loops::State,
+    /// Steps run the agent's print mode: no trusted turn end.
+    pub headless: bool,
+    /// The worktree the loop's steps run in now.
+    pub worktree: String,
+    pub pane: Option<u64>,
+    /// The question, the check result, or why the loop stopped.
+    pub detail: Option<String>,
+    pub last: Option<StepInfo>,
+}
+
+/// One step of a loop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepInfo {
+    pub number: u32,
+    pub worktree: String,
+    pub prompt: String,
+    /// What the agent reported, the last report when it reported twice.
+    pub report: Option<twyx_core::loops::Report>,
+    /// Why the step ended without acting on a report.
+    pub ending: Option<String>,
+    /// The worktree's source key the gate checks ran on.
+    pub key: Option<String>,
+    pub gates: Vec<(String, twyx_core::check::Outcome)>,
+    pub started_ms: u64,
+    pub ended_ms: Option<u64>,
 }
 
 /// Every project, worktree and workspace.
@@ -690,6 +755,8 @@ pub enum ToDaemon {
         start: Option<String>,
         agents: Vec<Option<String>>,
         prompt: Option<String>,
+        /// Run each agent as a loop with the prompt. Since minor 17.
+        looping: Option<LoopSpec>,
     },
     /// Sends the worktree's `Review`. Since minor 6.
     Review {
@@ -838,6 +905,38 @@ pub enum ToDaemon {
         leaf: LeafId,
         since: Option<i64>,
     },
+    /// Starts a loop of `agent` in a new tab of the worktree's workspace.
+    /// Since minor 17.
+    StartLoop {
+        worktree: u64,
+        agent: String,
+        prompt: String,
+        spec: LoopSpec,
+    },
+    /// A step's report, from the pane it runs in. Since minor 17.
+    ReportStep {
+        pane: u64,
+        report: twyx_core::loops::Report,
+    },
+    /// Sends `Loops`. Since minor 17.
+    Loops,
+    /// Sends `LoopSteps` for one loop. Since minor 17.
+    LoopSteps {
+        id: u64,
+    },
+    /// Ends a loop after its running step, or with `now` at once with the
+    /// agent's process. Since minor 17.
+    StopLoop {
+        id: u64,
+        now: bool,
+    },
+    /// The inbox's continue key: runs the approved step, or a fresh step
+    /// after a block or the cap, with the answer in its prompt.
+    /// Since minor 17.
+    ContinueLoop {
+        id: u64,
+        answer: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -980,6 +1079,22 @@ pub enum FromDaemon {
     Found(FoundText),
     /// The text of a document leaf's file. Since minor 16.
     Document(DocumentText),
+    /// A loop started; `note` says when its steps run headless.
+    /// Since minor 17.
+    LoopStarted {
+        id: u64,
+        pane: u64,
+        note: Option<String>,
+    },
+    /// Every loop, newest first. Since minor 17.
+    Loops(Vec<LoopInfo>),
+    /// One loop and its steps, oldest first. Since minor 17.
+    LoopSteps {
+        info: LoopInfo,
+        steps: Vec<StepInfo>,
+    },
+    /// A loop changed; every client gets it. Since minor 17.
+    Loop(LoopInfo),
 }
 
 /// A document leaf's file as the daemon read it.
@@ -1139,6 +1254,7 @@ pub fn request(command: Command, focused: Option<&PaneInfo>) -> Option<ToDaemon>
         | Command::FindInFiles
         | Command::Files
         | Command::NewTask
+        | Command::NewLoop
         | Command::ToggleSidebar
         | Command::Switcher
         | Command::SidebarUp

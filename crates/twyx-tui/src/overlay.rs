@@ -40,6 +40,8 @@ pub enum Outcome {
     },
     /// A request a key in the finder made.
     Send(twyx_protocol::client::ToDaemon),
+    /// A loop key in the inbox.
+    Loop(InboxKey),
     /// A key in the checks list of `worktree`.
     Check {
         worktree: u64,
@@ -134,6 +136,7 @@ impl Overlay {
                     item,
                     dismiss: true,
                 },
+                key @ (InboxKey::Continue(_) | InboxKey::Answer(_)) => Outcome::Loop(key),
             },
             Overlay::Find(finder) => match finder.key(chord) {
                 FindKey::Stay => Outcome::Stay,
@@ -263,7 +266,7 @@ impl Overlay {
                                 "{unread} {mark} {}{} · {}",
                                 lists::state(item),
                                 lists::place(item),
-                                item.title
+                                lists::summary(item)
                             ),
                             lists::age(now.saturating_sub(item.created_ms)),
                         )

@@ -221,6 +221,7 @@ impl Daemon {
                                         .get(&pane)
                                         .and_then(|entry| entry.agent.session.as_ref())
                                         .map(|session| session.kind.clone()),
+                                    looped: self.loop_count(pane),
                                 })
                             })
                         })

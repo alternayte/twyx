@@ -14,6 +14,7 @@ mod git;
 mod holders;
 mod inbox;
 mod inject;
+mod loops;
 mod notes;
 pub mod peer;
 mod recipes;

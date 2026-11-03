@@ -65,6 +65,8 @@ pub struct Notifications {
     pub turn_finished: Notice,
     pub failed: Notice,
     pub check_ended: Notice,
+    /// Never `Off`: a loop that stops needs its inbox item.
+    pub looped: Notice,
     /// A sound file the desktop client plays in place of its own.
     pub sound: Option<String>,
 }
@@ -76,6 +78,7 @@ impl Default for Notifications {
             turn_finished: Notice::Notify,
             failed: Notice::Notify,
             check_ended: Notice::Notify,
+            looped: Notice::Notify,
             sound: None,
         }
     }
@@ -88,6 +91,7 @@ impl Notifications {
             Reason::TurnFinished => self.turn_finished,
             Reason::Failed => self.failed,
             Reason::CheckEnded => self.check_ended,
+            Reason::Loop => self.looped,
         }
     }
 }
@@ -187,6 +191,8 @@ struct RawNotifications {
     turn_finished: Option<Spanned<String>>,
     failed: Option<Spanned<String>>,
     check_ended: Option<Spanned<String>>,
+    #[serde(rename = "loop")]
+    looped: Option<Spanned<String>>,
     sound: Option<String>,
 }
 
@@ -347,6 +353,15 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
             turn_finished: notice(raw_notifications.turn_finished, notifications.turn_finished)?,
             failed: notice(raw_notifications.failed, notifications.failed)?,
             check_ended: notice(raw_notifications.check_ended, notifications.check_ended)?,
+            looped: match raw_notifications.looped {
+                Some(value) if value.get_ref() == "off" => {
+                    return Err(fail(
+                        Some(value.span()),
+                        "loop cannot be off: a loop that stops needs its inbox item".to_owned(),
+                    ));
+                }
+                value => notice(value, notifications.looped)?,
+            },
             sound: raw_notifications.sound,
         };
     }

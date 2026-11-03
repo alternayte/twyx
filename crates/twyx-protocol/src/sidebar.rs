@@ -70,7 +70,11 @@ pub fn rows(
     };
     let panes =
         |rows: &mut Vec<Row>, summary: &WorkspaceSummary, depth: u8, project: Option<u64>| {
-            for pane in summary.panes.iter().filter(|pane| pane.agent.is_none()) {
+            for pane in summary
+                .panes
+                .iter()
+                .filter(|pane| pane.agent.is_none() && pane.looped.is_none())
+            {
                 rows.push(Row {
                     kind: Kind::Pane,
                     depth,
@@ -208,8 +212,8 @@ fn heading(label: &str) -> Row {
     }
 }
 
-/// One row per agent session, in the order of the spaces rows: the agent's
-/// kind, and the workspace it runs in.
+/// One row per agent session or loop pane, in the order of the spaces rows:
+/// the agent's kind and the loop's step count, and the workspace it runs in.
 fn agents(
     overview: &Overview,
     spaces: &[Row],
@@ -235,11 +239,16 @@ fn agents(
     let mut rows = Vec::new();
     for summary in summaries {
         for pane in &summary.panes {
-            let Some(agent) = &pane.agent else { continue };
+            let label = match (&pane.agent, pane.looped) {
+                (Some(agent), Some((step, granted))) => format!("{agent} · loop {step}/{granted}"),
+                (None, Some((step, granted))) => format!("loop {step}/{granted}"),
+                (Some(agent), None) => agent.clone(),
+                (None, None) => continue,
+            };
             rows.push(Row {
                 kind: Kind::Pane,
                 depth: 0,
-                label: agent.clone(),
+                label,
                 detail: summary.name.clone(),
                 dirty: false,
                 current: shown == Some(summary.workspace) && focused == Some(pane.leaf),
@@ -324,6 +333,7 @@ mod tests {
                         _ => None,
                     },
                     agent: (*pane == 6).then(|| "claude".to_owned()),
+                    looped: None,
                 })
                 .collect(),
             clients: 0,

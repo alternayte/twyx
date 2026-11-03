@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use twyx_core::agent::{AgentState, Source};
-use twyx_core::inbox::Turn;
+use twyx_core::inbox::{Reason, Turn};
 use twyx_core::pane::PaneId;
 use twyx_protocol::client::{AgentEvent, AgentInfo, PaneState};
 use twyx_protocol::holder::{AgentRules, PromptMark, ScreenMatch, ToHolder};
@@ -340,6 +340,7 @@ impl Daemon {
         let reason = (after.state != before.state)
             .then(|| session.turn.moved(after.state))
             .flatten();
+        let trusted = session.trusted_prompt();
         if (after.state, after.source) != (before.state, before.source) {
             self.broadcast_pane(pane);
         }
@@ -348,6 +349,9 @@ impl Daemon {
         }
         if after.state == AgentState::AwaitingPrompt {
             self.prompt_ready(pane);
+        }
+        if reason == Some(Reason::TurnFinished) && trusted {
+            self.loop_turn_ended(pane);
         }
     }
 
@@ -452,12 +456,16 @@ impl Daemon {
         let reason = (after != before)
             .then(|| session.turn.moved(after))
             .flatten();
+        let trusted = session.trusted_prompt();
         self.broadcast_pane(pane);
         if let Some(reason) = reason {
             self.raise(pane, reason);
         }
         if after == AgentState::AwaitingPrompt {
             self.prompt_ready(pane);
+        }
+        if reason == Some(Reason::TurnFinished) && trusted {
+            self.loop_turn_ended(pane);
         }
         Ok(())
     }

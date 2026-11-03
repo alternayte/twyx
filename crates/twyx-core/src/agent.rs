@@ -159,6 +159,9 @@ pub struct AgentKind {
     pub source: String,
     with_prompt: Option<Vec<String>>,
     resume: Option<Vec<String>>,
+    /// The argv that runs one task with the prompt and exits, for a loop
+    /// step when the kind gives no trusted turn end.
+    headless: Option<Vec<String>>,
     /// In priority order: the first rule that matches decides.
     pub screen: Vec<ScreenRule>,
     /// The hooks or plugin twyx can install into the agent's own config.
@@ -177,6 +180,17 @@ impl AgentKind {
             prompt.to_owned()
         };
         Some(fill(self.with_prompt.as_ref()?, PROMPT, &prompt))
+    }
+
+    /// The argv that runs the prompt once and exits, if the agent has that
+    /// form.
+    pub fn headless_with_prompt(&self, prompt: &str) -> Option<Vec<String>> {
+        let prompt = if prompt.starts_with('-') {
+            format!(" {prompt}")
+        } else {
+            prompt.to_owned()
+        };
+        Some(fill(self.headless.as_ref()?, PROMPT, &prompt))
     }
 
     /// The argv that resumes the native session `session`, if the agent has
@@ -342,6 +356,7 @@ struct RawKind {
     command: Spanned<Vec<String>>,
     launch_with_prompt: Option<Spanned<Vec<String>>>,
     resume: Option<Spanned<Vec<String>>>,
+    headless: Option<Spanned<Vec<String>>>,
     integration: Option<Spanned<String>>,
     #[serde(default)]
     screen: Vec<Spanned<RawRule>>,
@@ -388,6 +403,10 @@ fn parse(name: &str, file: &Path, text: &str) -> Result<AgentKind, ConfigError> 
     };
     let resume = match raw.resume {
         Some(argv) => Some(form(argv, SESSION, &fail)?),
+        None => None,
+    };
+    let headless = match raw.headless {
+        Some(argv) => Some(form(argv, PROMPT, &fail)?),
         None => None,
     };
     let integration = match raw.integration {
@@ -445,6 +464,7 @@ fn parse(name: &str, file: &Path, text: &str) -> Result<AgentKind, ConfigError> 
         source: text.to_owned(),
         with_prompt,
         resume,
+        headless,
         screen,
         integration,
     })

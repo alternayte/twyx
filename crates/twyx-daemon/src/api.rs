@@ -331,6 +331,7 @@ impl Session {
             FromDaemon::Shipped(report) => {
                 found.push(("ship", json_of(report).unwrap_or(Value::Null)))
             }
+            FromDaemon::Loop(info) => found.push(("loop", json_of(info).unwrap_or(Value::Null))),
             _ => {}
         }
         let Some(kinds) = &self.kinds else {
@@ -629,6 +630,7 @@ impl Session {
                         start: asked.start,
                         agents: asked.agents,
                         prompt: asked.prompt,
+                        looping: asked.looping,
                     }],
                     Box::new(move |message| {
                         let FromDaemon::WorktreeAdded {
@@ -648,6 +650,67 @@ impl Session {
                         (left == 0).then(|| Ok(Value::Array(std::mem::take(&mut added))))
                     }),
                 )
+            }
+            "loop.start" => {
+                let asked: api::StartLoop = params(value)?;
+                Start::Send(
+                    vec![ToDaemon::StartLoop {
+                        worktree: asked.worktree,
+                        agent: asked.agent,
+                        prompt: asked.prompt,
+                        spec: twyx_protocol::client::LoopSpec {
+                            cap: asked.cap,
+                            checks: asked.checks,
+                        },
+                    }],
+                    reply(|message| match message {
+                        FromDaemon::LoopStarted { id, pane, note } => {
+                            Some(json!({ "id": id, "pane": pane, "note": note }))
+                        }
+                        _ => None,
+                    }),
+                )
+            }
+            "loop.report" => {
+                let asked: api::ReportStep = params(value)?;
+                self.synced(vec![ToDaemon::ReportStep {
+                    pane: asked.pane,
+                    report: asked.report,
+                }])
+            }
+            "loop.list" => Start::Send(
+                vec![ToDaemon::Loops],
+                reply(|message| match message {
+                    FromDaemon::Loops(loops) => Some(loops.clone()),
+                    _ => None,
+                }),
+            ),
+            "loop.show" => {
+                let asked: api::LoopRef = params(value)?;
+                let id = asked.id;
+                Start::Send(
+                    vec![ToDaemon::LoopSteps { id }],
+                    reply(move |message| match message {
+                        FromDaemon::LoopSteps { info, steps } if info.id == id => {
+                            Some(json!({ "loop": info, "steps": steps }))
+                        }
+                        _ => None,
+                    }),
+                )
+            }
+            "loop.stop" => {
+                let asked: api::StopLoop = params(value)?;
+                self.synced(vec![ToDaemon::StopLoop {
+                    id: asked.id,
+                    now: asked.now,
+                }])
+            }
+            "loop.continue" => {
+                let asked: api::ContinueLoop = params(value)?;
+                self.synced(vec![ToDaemon::ContinueLoop {
+                    id: asked.id,
+                    answer: asked.answer,
+                }])
             }
             "inbox.list" => Start::Send(
                 vec![ToDaemon::Inbox],

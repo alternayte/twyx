@@ -3,6 +3,8 @@ processes = ["codex"]
 command = ["codex"]
 launch_with_prompt = ["codex", "{prompt}"]
 resume = ["codex", "resume", "{session}"]
+integration = "codex"
+headless = ["codex", "exec", "{prompt}"]
 
 [[screen]]
 name = "approval dialog"

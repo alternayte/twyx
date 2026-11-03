@@ -1055,6 +1055,18 @@ impl Terminal {
                 self.apply(effect);
                 cx.notify();
             }
+            Command::NewLoop => {
+                self.keymap.reset();
+                let effect = {
+                    let mut shared = self.shared();
+                    let shown = shared.workspace.clone();
+                    shared
+                        .workspaces
+                        .new_loop(shown.as_ref(), self.default_agent.as_deref())
+                };
+                self.apply(effect);
+                cx.notify();
+            }
             command => {
                 let request = {
                     let shared = self.shared();
@@ -1719,6 +1731,7 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::CheckStarted { .. }
         | FromDaemon::CheckEnded(_)
         | FromDaemon::Files(_)
+        | FromDaemon::LoopStarted { .. }
         | FromDaemon::Shipped(_)) => return Some(state.workspaces.answer(&answer)),
         FromDaemon::Found(found) => state.found.push(found),
         FromDaemon::Notify {
@@ -1744,6 +1757,9 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::Opened { .. }
         | FromDaemon::Switched { .. }
         | FromDaemon::Synced { .. }
+        | FromDaemon::Loops(_)
+        | FromDaemon::LoopSteps { .. }
+        | FromDaemon::Loop(_)
         | FromDaemon::Recipes(_)
         | FromDaemon::RecipeOpened { .. }
         | FromDaemon::RecipeTrusted { .. }

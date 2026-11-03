@@ -15,6 +15,10 @@ pub enum InboxKey {
     Jump(u64),
     Unread(u64),
     Dismiss(u64),
+    /// Move the item's loop on: the approved step, or a fresh step.
+    Continue(u64),
+    /// Type an answer for the next step of the item's loop.
+    Answer(u64),
 }
 
 /// Takes a key in the inbox list, with `selected` its cursor.
@@ -34,6 +38,14 @@ pub fn inbox_key(selected: &mut usize, items: &[InboxItem], chord: Chord) -> Inb
         (Key::Enter, _) => item.map_or(InboxKey::Stay, |item| InboxKey::Jump(item.pane)),
         (_, Some('u')) => item.map_or(InboxKey::Stay, |item| InboxKey::Unread(item.item)),
         (_, Some('x')) => item.map_or(InboxKey::Stay, |item| InboxKey::Dismiss(item.item)),
+        (_, Some('c')) => item
+            .and_then(|item| item.looped.as_ref())
+            .filter(|looped| looped.state.continues())
+            .map_or(InboxKey::Stay, |looped| InboxKey::Continue(looped.id)),
+        (_, Some('a')) => item
+            .and_then(|item| item.looped.as_ref())
+            .filter(|looped| looped.answers && looped.state.continues())
+            .map_or(InboxKey::Stay, |looped| InboxKey::Answer(looped.id)),
         _ => InboxKey::Stay,
     }
 }
@@ -50,7 +62,7 @@ pub fn jump(pane: u64, overview: Option<&Overview>) -> Choice {
 }
 
 /// The keys of the inbox list, for its hint line.
-pub const INBOX_KEYS: &str = "enter jump  u unread  x dismiss";
+pub const INBOX_KEYS: &str = "enter jump  c continue loop  a answer  u unread  x dismiss";
 
 /// What a key in the checks list asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +139,15 @@ pub fn place(item: &InboxItem) -> String {
         (Some(project), Some(worktree)) => format!(" · {project} / {worktree}"),
         (Some(project), None) => format!(" · {project}"),
         (None, _) => String::new(),
+    }
+}
+
+/// What an inbox item says: its loop's state and detail, else its pane's
+/// title.
+pub fn summary(item: &InboxItem) -> String {
+    match &item.looped {
+        Some(looped) => format!("loop {}: {}", looped.state.name(), looped.detail),
+        None => item.title.clone(),
     }
 }
 

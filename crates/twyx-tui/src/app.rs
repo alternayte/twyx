@@ -490,6 +490,9 @@ fn run(
                 | FromDaemon::Recipes(_)
                 | FromDaemon::RecipeOpened { .. }
                 | FromDaemon::RecipeTrusted { .. }
+                | FromDaemon::Loops(_)
+                | FromDaemon::LoopSteps { .. }
+                | FromDaemon::Loop(_)
                 | FromDaemon::Synced { .. } => {}
                 FromDaemon::Found(found) => {
                     if let Some(Overlay::Find(finder)) = overlay.as_mut() {
@@ -511,6 +514,7 @@ fn run(
                 | FromDaemon::CheckStarted { .. }
                 | FromDaemon::CheckEnded(_)
                 | FromDaemon::Files(_)
+                | FromDaemon::LoopStarted { .. }
                 | FromDaemon::Shipped(_)) => apply!(workspaces.answer(&answer)),
             }
         }
@@ -670,6 +674,14 @@ fn run(
                         OverlayOutcome::Check { worktree, key } => {
                             let effect = workspaces.check(worktree, key);
                             if effect.close {
+                                overlay = None;
+                            }
+                            apply!(effect);
+                            None
+                        }
+                        OverlayOutcome::Loop(key) => {
+                            let effect = workspaces.inbox_loop(key);
+                            if effect.dialog.is_some() {
                                 overlay = None;
                             }
                             apply!(effect);
@@ -847,6 +859,13 @@ fn run(
                         apply!(
                             workspaces
                                 .new_task(follow.workspace.as_ref(), default_agent.as_deref())
+                        );
+                    }
+                    Some(Command::NewLoop) => {
+                        keymap.reset();
+                        apply!(
+                            workspaces
+                                .new_loop(follow.workspace.as_ref(), default_agent.as_deref())
                         );
                     }
                     Some(Command::Checks) => {

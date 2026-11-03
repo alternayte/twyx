@@ -242,6 +242,8 @@ pub enum Command {
     Inbox,
     /// Start a task: new worktrees with an agent and a prompt.
     NewTask,
+    /// Start a loop: an agent run as fresh steps in this worktree.
+    NewLoop,
     /// Show the review of this worktree.
     Review,
     /// Show this worktree's checks and their results.
@@ -317,6 +319,7 @@ impl Command {
             Command::Integrations => "install-integrations".to_owned(),
             Command::Inbox => "inbox".to_owned(),
             Command::NewTask => "new-task".to_owned(),
+            Command::NewLoop => "new-loop".to_owned(),
             Command::Review => "review".to_owned(),
             Command::Checks => "checks".to_owned(),
             Command::OpenFile => "open-file".to_owned(),
@@ -378,6 +381,7 @@ impl Command {
             Command::Integrations => "integrations".to_owned(),
             Command::Inbox => "inbox".to_owned(),
             Command::NewTask => "task".to_owned(),
+            Command::NewLoop => "loop".to_owned(),
             Command::Review => "review".to_owned(),
             Command::Checks => "checks".to_owned(),
             Command::OpenFile => "open file".to_owned(),
@@ -434,6 +438,7 @@ impl Command {
             Command::Integrations,
             Command::Inbox,
             Command::NewTask,
+            Command::NewLoop,
             Command::Review,
             Command::Checks,
             Command::OpenFile,

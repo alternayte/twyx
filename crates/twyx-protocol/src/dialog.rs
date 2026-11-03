@@ -27,6 +27,14 @@ pub enum Purpose {
     NewTask {
         workspace: u64,
     },
+    /// Start a loop in this worktree.
+    NewLoop {
+        worktree: u64,
+    },
+    /// An answer for the next step of a loop.
+    LoopAnswer {
+        id: u64,
+    },
     /// A review note's text, for these lines.
     Note {
         worktree: u64,
@@ -100,6 +108,9 @@ impl Purpose {
             Purpose::NewTask { .. } => Some(
                 "Each worktree starts from the ref with its agent and the prompt. Agents: kinds or shell, comma separated.",
             ),
+            Purpose::NewLoop { .. } => Some(
+                "Each step is a fresh session with the prompt, until the agent reports done or the cap. Checks: names, comma separated; each step's report waits for them to pass.",
+            ),
             _ => None,
         }
     }
@@ -107,7 +118,7 @@ impl Purpose {
     /// What enter does in a form.
     pub fn submit(&self) -> &'static str {
         match self {
-            Purpose::NewTask { .. } => "start",
+            Purpose::NewTask { .. } | Purpose::NewLoop { .. } => "start",
             _ => "create",
         }
     }

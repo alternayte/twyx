@@ -12,6 +12,7 @@ macro_rules! say {
 mod checks;
 mod cli;
 mod integrations;
+mod loops;
 mod projects;
 mod recipes;
 mod review;

@@ -287,6 +287,7 @@ impl Daemon {
     pub(crate) fn end_pane(&mut self, pane: PaneId) {
         // Closing a setup pane skips the rest of the setup.
         self.setup_ended(pane, None);
+        self.loop_pane_gone(pane);
         let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
         let entry = self.panes.remove(&pane);
         self.check_gone(pane);
@@ -385,13 +386,17 @@ impl Daemon {
     }
 
     /// Starts `launch` in a new holder that takes an ended pane's place, its
-    /// directory, its size and its history.
-    fn restart(&mut self, id: u64, old: PaneId, launch: Launch, agent: crate::agents::PaneAgent) {
-        let Some(entry) = self.panes.get(&old) else {
-            return;
-        };
+    /// directory, its size and its history. Returns the new pane.
+    pub(crate) fn restart(
+        &mut self,
+        id: u64,
+        old: PaneId,
+        launch: Launch,
+        agent: crate::agents::PaneAgent,
+    ) -> Option<PaneId> {
+        let entry = self.panes.get(&old)?;
         if entry.state == PaneState::Running {
-            return;
+            return None;
         }
         let record = Pane {
             agent,
@@ -408,17 +413,11 @@ impl Daemon {
             spawn_worktree: entry.spawn_worktree,
             env: entry.env.clone(),
         };
-        let Some((tab, leaf)) = self.leaf_of(old) else {
-            return;
-        };
-        let Ok(pane) = self.reserve_pane(&record) else {
-            return;
-        };
+        let (tab, leaf) = self.leaf_of(old)?;
+        let pane = self.reserve_pane(&record).ok()?;
         // The old run's history shows above the new one.
         let after = Some(self.paths.pane_history(old));
-        if self.start_pane(pane, record, after).is_err() {
-            return;
-        }
+        self.start_pane(pane, record, after).ok()?;
         if let Some(entry) = self.tab_mut(tab) {
             entry.layout.replace_pane(leaf.id, pane);
         }
@@ -427,6 +426,7 @@ impl Daemon {
         self.set_focus(id, tab, leaf.id);
         self.apply_size(tab);
         self.broadcast_workspace();
+        Some(pane)
     }
 
     /// Focuses a leaf for one client, and shows it: a stack expands it and the

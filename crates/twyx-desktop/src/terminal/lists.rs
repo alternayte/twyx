@@ -73,6 +73,13 @@ impl Terminal {
             }
             InboxKey::Unread(item) => self.request(ToDaemon::MarkUnread { item }),
             InboxKey::Dismiss(item) => self.request(ToDaemon::Dismiss { item }),
+            key @ (InboxKey::Continue(_) | InboxKey::Answer(_)) => {
+                let effect = self.shared().workspaces.inbox_loop(key);
+                if effect.dialog.is_some() {
+                    self.list = None;
+                }
+                self.apply(effect);
+            }
         }
     }
 
@@ -106,7 +113,7 @@ impl Terminal {
                                 .mark
                                 .map_or(" ".to_owned(), |mark| mark.glyph().to_string()),
                             colour: item.mark.map_or(tones.graphite, |mark| tones.agent(mark)),
-                            text: format!("{} · {}", lists::state(item), item.title),
+                            text: format!("{} · {}", lists::state(item), lists::summary(item)),
                             detail: format!(
                                 "{}{}",
                                 lists::age(now.saturating_sub(item.created_ms)),

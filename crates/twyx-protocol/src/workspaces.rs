@@ -11,7 +11,7 @@ use crate::client::{
     ChecksInfo, FromDaemon, InboxItem, Overview, PaneInfo, RemovalPlan, ToDaemon, WorkspaceInfo,
 };
 use crate::dialog::{Dialog, Purpose};
-use crate::lists::CheckKey;
+use crate::lists::{CheckKey, InboxKey};
 use crate::sidebar::{self, Kind, Row, Target};
 
 /// What a command or an answer asks of the client.
@@ -299,6 +299,12 @@ impl Workspaces {
                 switch: true,
             });
         }
+        if let Purpose::LoopAnswer { id } = purpose {
+            effect.requests.push(ToDaemon::ContinueLoop {
+                id,
+                answer: Some(text.clone()),
+            });
+        }
         if let Purpose::NewWorktree { project } = purpose {
             self.switch_to_new = true;
             self.message = Some(format!("creating {text}"));
@@ -357,6 +363,8 @@ impl Workspaces {
             | Purpose::OpenLink { .. }
             | Purpose::OpenProject
             | Purpose::NewTask { .. }
+            | Purpose::NewLoop { .. }
+            | Purpose::LoopAnswer { .. }
             | Purpose::Note { .. } => {}
         }
         effect
@@ -372,6 +380,12 @@ impl Workspaces {
                 self.message = Some(match result {
                     Ok(()) => "sent to the agent".to_owned(),
                     Err(reason) => format!("on the clipboard: {reason}"),
+                });
+            }
+            FromDaemon::LoopStarted { id, note, .. } => {
+                self.message = Some(match note {
+                    Some(note) => format!("loop {id} started; {note}"),
+                    None => format!("loop {id} started"),
                 });
             }
             FromDaemon::TaskStarted { branch, note, .. } => {
@@ -532,6 +546,59 @@ impl Workspaces {
         effect
     }
 
+    /// The new loop form for the shown worktree.
+    pub fn new_loop(
+        &mut self,
+        shown: Option<&WorkspaceInfo>,
+        default_agent: Option<&str>,
+    ) -> Effect {
+        let mut effect = Effect::default();
+        match shown.and_then(|shown| shown.worktree.as_ref()) {
+            Some(worktree) => {
+                effect.dialog = Some(Dialog::Form {
+                    title: "new loop".to_owned(),
+                    fields: vec![
+                        ("agent".to_owned(), default_agent.unwrap_or("").to_owned()),
+                        ("cap".to_owned(), String::new()),
+                        ("checks".to_owned(), String::new()),
+                        ("prompt".to_owned(), String::new()),
+                    ],
+                    at: 3,
+                    purpose: Purpose::NewLoop {
+                        worktree: worktree.worktree,
+                    },
+                });
+            }
+            None => self.message = Some("not in a Git worktree".to_owned()),
+        }
+        effect
+    }
+
+    /// Does what a loop key in the inbox asks.
+    pub fn inbox_loop(&mut self, key: InboxKey) -> Effect {
+        let mut effect = Effect::default();
+        match key {
+            InboxKey::Continue(id) => {
+                effect
+                    .requests
+                    .push(ToDaemon::ContinueLoop { id, answer: None });
+            }
+            InboxKey::Answer(id) => {
+                effect.dialog = Some(Dialog::Prompt {
+                    title: format!("answer for loop {id}"),
+                    text: String::new(),
+                    purpose: Purpose::LoopAnswer { id },
+                });
+            }
+            InboxKey::Stay
+            | InboxKey::Close
+            | InboxKey::Jump(_)
+            | InboxKey::Unread(_)
+            | InboxKey::Dismiss(_) => {}
+        }
+        effect
+    }
+
     /// Takes a form's values.
     pub fn submitted(&mut self, purpose: Purpose, values: Vec<String>) -> Effect {
         let mut effect = Effect::default();
@@ -558,7 +625,29 @@ impl Workspaces {
                 start: Some(field(1)).filter(|start| !start.is_empty()),
                 agents,
                 prompt: Some(field(4)).filter(|prompt| !prompt.is_empty()),
+                looping: None,
             });
+        }
+        if let Purpose::NewLoop { worktree } = purpose {
+            match field(1).parse::<u32>() {
+                Ok(cap) if cap > 0 => {
+                    effect.requests.push(ToDaemon::StartLoop {
+                        worktree,
+                        agent: field(0),
+                        prompt: field(3),
+                        spec: crate::client::LoopSpec {
+                            cap,
+                            checks: field(2)
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_owned)
+                                .collect(),
+                        },
+                    });
+                }
+                _ => self.message = Some("the cap is a number of steps, 1 or more".to_owned()),
+            }
         }
         effect
     }
@@ -789,6 +878,7 @@ mod tests {
                 leaf: LeafId(id),
                 mark: None,
                 agent: None,
+                looped: None,
             }],
             clients: 0,
         };

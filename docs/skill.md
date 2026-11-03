@@ -1,6 +1,6 @@
 ---
 name: twyx
-description: Drive twyx, the terminal workspace this session may run in. Use it to open panes, start tasks in new Git worktrees, wait for other agents, and run checks and read their results.
+description: Drive twyx, the terminal workspace this session may run in. Use it to open panes, start tasks and loops in new Git worktrees, report the end of a loop step, wait for other agents, and run checks and read their results.
 ---
 
 # twyx
@@ -45,6 +45,37 @@ twyx task new --name fix-login --agent claude --prompt "Fix the login timeout in
 
 Run it inside the repository. twyx makes a branch and a worktree for each agent, runs the worktree's setup, then starts the agent with the prompt. `--agent` takes an agent kind or `shell`; repeat it for several worktrees.
 
+## Run a loop
+
+A loop runs an agent as a series of steps. Each step is a fresh agent session with the prompt. The loop goes on until a step reports `done`, or until it reaches its cap; then it waits for the user in the inbox.
+
+```sh
+twyx loop start --agent claude --prompt "Read PLAN.md and do the next open item." --cap 10 --check test
+twyx task new --name s12 --agent claude --prompt "..." --loop --cap 10 --check test
+```
+
+`loop start` opens the loop in a new tab of the current worktree; it never takes over the pane it runs in. `task new --loop` makes a worktree per agent, runs its setup, then starts a loop in each. `--cap` is required. Each `--check` must pass on the worktree's source key before the loop acts on a step's report; only checks the user trusts can gate a loop.
+
+`twyx loop list` shows each loop's state and steps. `twyx loop show <id>` shows each step's prompt, report, source key and gate result. `twyx loop stop <id>` ends a loop after its running step; `--now` also ends the agent. `twyx loop continue <id> [--answer "<text>"]` does what the inbox's continue key does.
+
+## End a loop step
+
+When `TWYX_LOOP` is set, this session is a step of a loop. The step's prompt ends with the commands below. When the step is finished, run exactly one of them:
+
+```sh
+twyx step done continue [--next "<prompt>"] [--note "<text>"]
+twyx step done done [--note "<text>"]
+twyx step done blocked --question "<text>"
+twyx step done approve --question "<text>" --next "<prompt>" [--in <worktree>]
+```
+
+- `continue`: the next step is a fresh session with the loop's prompt, or with `--next`.
+- `done`: the loop's work is finished.
+- `blocked`: you need the user. The loop stops and the inbox shows the question. The user answers in this pane; then report again.
+- `approve`: the next step waits for the user's keypress, then runs `--next` in the worktree `--in` names, a path or `main`; this worktree when left out. Use it for a step that changes shared state, such as a merge into main.
+
+The loop acts on the report when your turn ends, so finish what you do, such as a commit, in the same turn. A later report in the same step replaces an earlier one. A turn that ends with no report blocks the loop.
+
 ## Wait for an agent
 
 `twyx events --kind agent` prints one JSON line each time an agent session changes state:
@@ -83,6 +114,10 @@ A check from the repository's `.twyx/checks.toml` runs only after the user trust
 - `twyx review status` lists the changed files since the base, with review and index state.
 - `twyx review stage <path>`, `twyx review unstage <path>` and `twyx review commit -m "message"` stage and commit. Commit hooks run in a pane.
 - `twyx review push` and `twyx review pr --title "..."` push and open a pull request. Do these only when the user asks.
+
+## Set a repository up
+
+`twyx skill setup` prints the skill that writes a repository's checks, worktree setup and recipes for twyx.
 
 ## Use the API
 

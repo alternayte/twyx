@@ -15,6 +15,8 @@ pub enum Reason {
     Failed,
     /// A check run ended, with any result.
     CheckEnded,
+    /// A loop stopped, or waits for the user.
+    Loop,
 }
 
 impl Reason {
@@ -24,6 +26,7 @@ impl Reason {
             Reason::TurnFinished => "turn-finished",
             Reason::Failed => "failed",
             Reason::CheckEnded => "check-ended",
+            Reason::Loop => "loop",
         }
     }
 
@@ -33,6 +36,7 @@ impl Reason {
             Reason::TurnFinished,
             Reason::Failed,
             Reason::CheckEnded,
+            Reason::Loop,
         ]
         .into_iter()
         .find(|reason| reason.name() == name)

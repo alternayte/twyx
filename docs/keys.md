@@ -260,6 +260,10 @@ These keys work while a review leaf has the focus. They are fixed. The view show
 
 `ctrl-g e` lists the checks of the worktree. In the list, `enter` runs the check, `o` shows its last run's pane, `x` cancels a running check, and `t` asks to trust the repository's check file.
 
+## Loops
+
+`new-loop` in the palette starts a loop in the worktree: the agent kind, the cap, the gate checks and the prompt. In the inbox, `c` moves a loop's item on: it runs the approved step, or a fresh step after a block or the cap, which grants the cap's steps again. `a` types an answer that the next step's prompt starts with; it shows when the step's session is not there to answer in.
+
 ## Files
 
 `ctrl-g o` lists the files of the workspace. Type to narrow the list, and `enter` opens the file: a Markdown file as a document, any other file in Neovim. `ctrl-g /` finds text in the files: type the text, and `enter` opens the chosen line in Neovim. A query with no capital letter ignores case. The list has the tracked files and the untracked files that Git does not ignore. In a directory that is not a Git repository, the list has the files that its ignore files do not hide. The default workspace, at your home directory, has no file list: open a project first.

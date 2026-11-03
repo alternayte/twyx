@@ -191,6 +191,11 @@ pub(crate) enum Done {
         client: u64,
         document: twyx_protocol::client::DocumentText,
     },
+    /// The source key a loop's gate checks decide on.
+    LoopKeyed {
+        id: u64,
+        key: Result<String, String>,
+    },
 }
 
 /// What follows a new worktree's setup.
@@ -401,6 +406,7 @@ impl Daemon {
                 after,
             } => self.prepared(worktree, report, script, after),
             Done::Files { client, list } => self.reply(client, FromDaemon::Files(list)),
+            Done::LoopKeyed { id, key } => self.loop_keyed(id, key),
             Done::Found { client, found } => self.reply(client, FromDaemon::Found(found)),
             Done::Document { client, document } => {
                 self.reply(client, FromDaemon::Document(document));

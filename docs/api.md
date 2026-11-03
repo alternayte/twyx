@@ -74,7 +74,13 @@ IDs come from earlier results: `open` and `overview` give workspace, project and
 | `recipe.list` | `workspace` | the recipes |
 | `recipe.run` | `workspace`, `name`, `branch` (a new worktree), `switch` | `workspace`, `tabs`, `client` |
 | `recipe.trust` | `workspace`, `name`, `hash` | `null` |
-| `task.new` | `workspace`, `name`, `start`, `agents` (one kind or `null` per worktree), `prompt` | one entry per new worktree |
+| `task.new` | `workspace`, `name`, `start`, `agents` (one kind or `null` per worktree), `prompt`, `loop` (`cap`, `checks`: each agent runs as a loop) | one entry per new worktree |
+| `loop.start` | `worktree`, `agent`, `prompt`, `cap`, `checks` (names) | `id`, `pane`, `note`: why its steps run headless, if they do |
+| `loop.report` | `pane`, `report` (`{"Continue": {"next", "note"}}`, `{"Done": {"note"}}`, `{"Blocked": {"question"}}`, `{"Approve": {"question", "next", "target"}}`; `target` is `"Main"`, `{"Path": "..."}` or `null`) | `null`; the loop acts on it when the step ends |
+| `loop.list` | | every loop, newest first |
+| `loop.show` | `id` | `loop` and its `steps`: each prompt, report, source key and gate result |
+| `loop.stop` | `id`, `now` (bool: end the agent's process too) | `null` |
+| `loop.continue` | `id`, `answer` | `null`: the approved step, or a fresh step after a block or the cap |
 | `inbox.list` | | the inbox, newest first |
 | `inbox.mark_unread` | `item` | `null` |
 | `inbox.dismiss` | `item` | `null` |
@@ -116,6 +122,7 @@ After `events.subscribe`, the daemon also writes event lines:
 | `inbox` | `inbox` | the inbox, after each change |
 | `check` | `check.started`, `check.ended` | `worktree`, `name`, `pane`; the finished run. `check.started` comes only for runs this connection starts. |
 | `ship` | `ship` | a commit, push or pull request step, as it starts and as it ends |
+| `loop` | `loop` | a loop, after each change of its state or step |
 
 An agent's `state` is `Working`, `AwaitingApproval`, `AwaitingPrompt`, `Unknown` or `None`. Its `source` says where the state came from: `Integration`, `Screen`, `Terminal` or `Process`.
 
@@ -124,6 +131,8 @@ An event can arrive between a request and its answer. A client that reads answer
 `twyx events --kind agent` prints the same events, one line each.
 
 ## Check results
+
+A loop's `state` is `Running`, `Gating` (its gate checks run), `AwaitingApproval`, `Queued` (it waits for its worktree's running step), `Blocked`, `CapReached`, `Done` or `Stopped`.
 
 A run's `outcome` is `Pass`, `Fail`, `Inconclusive` (the source changed during the run), `TimedOut` or `Cancelled`. `check.list` marks a pass or a fail `stale` once the worktree's source changes after it. A pass is evidence, not proof: the command exited 0 on that source.
 

@@ -287,6 +287,10 @@ impl Client {
             | FromDaemon::Files(_)
             | FromDaemon::Found(_)
             | FromDaemon::Document(_)
+            | FromDaemon::LoopStarted { .. }
+            | FromDaemon::Loops(_)
+            | FromDaemon::LoopSteps { .. }
+            | FromDaemon::Loop(_)
             | FromDaemon::Synced { .. } => {}
         }
     }

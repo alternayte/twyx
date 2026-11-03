@@ -27,9 +27,21 @@ pub(crate) enum TaskCommand {
         /// How many worktrees, each with the same prompt.
         #[arg(long, default_value_t = 1)]
         count: usize,
-        /// The first message for the agent.
+        /// The first message for the agent; with --loop, what each step
+        /// does.
         #[arg(long)]
         prompt: Option<String>,
+        /// Run each agent as a loop with the prompt, after setup.
+        #[arg(long = "loop", requires = "cap")]
+        looping: bool,
+        /// With --loop: the most steps each loop runs before it waits for
+        /// you.
+        #[arg(long, requires = "looping")]
+        cap: Option<u32>,
+        /// With --loop: a check that must pass before a loop acts on a
+        /// step's report. Repeat it for more checks.
+        #[arg(long = "check", requires = "looping")]
+        checks: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -42,6 +54,9 @@ pub(crate) fn task(command: TaskCommand) -> Result<()> {
         agents,
         count,
         prompt,
+        looping,
+        cap,
+        checks,
         json,
     } = command;
     let paths = Paths::discover()?;
@@ -57,6 +72,10 @@ pub(crate) fn task(command: TaskCommand) -> Result<()> {
             start,
             agents,
             prompt,
+            looping: looping.then(|| twyx_protocol::client::LoopSpec {
+                cap: cap.unwrap_or_default(),
+                checks,
+            }),
         },
     )?;
     if json {
@@ -70,6 +89,8 @@ pub(crate) fn task(command: TaskCommand) -> Result<()> {
         say!("created {path}");
         if setup.untrusted {
             say!("  its setup file is not trusted, so setup did not run: twyx worktree setup");
+        } else if setup.pane.is_some() && looping {
+            say!("  the loop starts when setup ends with exit 0");
         } else if setup.pane.is_some() {
             say!("  the agent starts when setup ends with exit 0");
         }

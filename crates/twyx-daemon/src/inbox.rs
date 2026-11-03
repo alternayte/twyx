@@ -39,6 +39,10 @@ impl Daemon {
     /// A pane needs the user: its item comes back unread with this reason,
     /// or a new one appears. A pane in view in a focused client is seen.
     pub(crate) fn raise(&mut self, pane: PaneId, reason: Reason) {
+        // A loop step's turns and exit are the loop's to act on.
+        if matches!(reason, Reason::TurnFinished | Reason::Failed) && self.steps_in(pane) {
+            return;
+        }
         let notice = self.config.notifications.for_reason(reason);
         if notice == Notice::Off {
             return;
@@ -120,7 +124,7 @@ impl Daemon {
             Reason::NeedsApproval => "needs approval",
             Reason::TurnFinished => "is done",
             Reason::Failed => "failed",
-            Reason::CheckEnded => "",
+            Reason::CheckEnded | Reason::Loop => "",
         };
         let place = self
             .workspaces
@@ -131,6 +135,13 @@ impl Daemon {
         let body = match reason {
             // A check's pane title carries its name and result.
             Reason::CheckEnded => format!("{} · {place}", entry.title),
+            Reason::Loop => {
+                let detail = self
+                    .loop_item(pane)
+                    .map(|looped| format!("loop {}: {}", looped.state.name(), looped.detail))
+                    .unwrap_or_default();
+                format!("{detail} · {place}")
+            }
             _ => format!("{who} {what} · {place}"),
         };
         let body = plain(&body, tuning::NOTIFY_TEXT_MAX);
@@ -282,6 +293,9 @@ impl Daemon {
                     } else {
                         entry.title.clone()
                     },
+                    looped: (item.reason == Reason::Loop)
+                        .then(|| self.loop_item(item.pane))
+                        .flatten(),
                 })
             })
             .collect();

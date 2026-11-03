@@ -169,47 +169,63 @@ impl Daemon {
         }
     }
 
-    fn check_running(&self, worktree: u64, name: &str) -> Option<PaneId> {
+    pub(crate) fn check_running(&self, worktree: u64, name: &str) -> Option<PaneId> {
         self.check_runs
             .iter()
             .find(|(_, running)| running.run.worktree == worktree && running.run.name == name)
             .map(|(pane, _)| *pane)
     }
 
-    /// Takes the source key off the daemon's thread, then starts the pane.
-    pub(crate) fn run_check(&mut self, client: u64, worktree: u64, name: String) {
-        let Some(entry) = self.worktrees.get(&worktree) else {
-            self.refuse(client, format!("no worktree {worktree}"));
-            return;
-        };
-        let path = std::path::PathBuf::from(&entry.path);
+    /// The check a loop may gate on: one the user trusts.
+    fn runnable_check(&self, worktree: u64, name: &str) -> Result<Check, String> {
         let file = self.check_file(worktree);
         let found = self
             .all_checks(file.as_ref())
             .into_iter()
             .find(|(check, _)| check.name == name);
-        let check = match found {
-            None => {
-                self.refuse(client, format!("no check named {name:?} in this worktree"));
-                return;
-            }
+        match found {
+            None => Err(format!("no check named {name:?} in this worktree")),
             Some((_, true)) if !file.as_ref().is_some_and(|file| file.info.trusted) => {
-                self.refuse(
-                    client,
-                    format!(
-                        "{} is not trusted; look at it with `twyx check list` and trust it first",
-                        check::FILE
-                    ),
-                );
-                return;
+                Err(format!(
+                    "{} is not trusted; look at it with `twyx check list` and trust it first",
+                    check::FILE
+                ))
             }
-            Some((check, _)) => check,
+            Some((check, _)) => Ok(check),
+        }
+    }
+
+    /// Whether a loop can gate on the check: it exists and the user trusts
+    /// it.
+    pub(crate) fn gate_check(&self, worktree: u64, name: &str) -> Result<(), String> {
+        if !self.worktrees.contains_key(&worktree) {
+            return Err(format!("no worktree {worktree}"));
+        }
+        self.runnable_check(worktree, name).map(|_| ())
+    }
+
+    /// Takes the source key off the daemon's thread, then starts the pane.
+    pub(crate) fn run_check(&mut self, client: u64, worktree: u64, name: String) {
+        if let Err(reason) = self.begin_check(client, worktree, &name) {
+            self.refuse(client, reason);
+        }
+    }
+
+    /// Starts a check run for a loop's gate.
+    pub(crate) fn start_check(&mut self, worktree: u64, name: &str) -> Result<(), String> {
+        self.begin_check(0, worktree, name)
+    }
+
+    fn begin_check(&mut self, client: u64, worktree: u64, name: &str) -> Result<(), String> {
+        let Some(entry) = self.worktrees.get(&worktree) else {
+            return Err(format!("no worktree {worktree}"));
         };
-        if self.check_running(worktree, &name).is_some()
-            || !self.checks_starting.insert((worktree, name))
+        let path = std::path::PathBuf::from(&entry.path);
+        let check = self.runnable_check(worktree, name)?;
+        if self.check_running(worktree, name).is_some()
+            || !self.checks_starting.insert((worktree, name.to_owned()))
         {
-            self.refuse(client, format!("check {:?} is already running", check.name));
-            return;
+            return Err(format!("check {:?} is already running", check.name));
         }
         self.job(move || {
             let key = git::checks::source_key(&path).map_err(|error| format!("{error:#}"));
@@ -220,6 +236,7 @@ impl Daemon {
                 key,
             }
         });
+        Ok(())
     }
 
     pub(crate) fn check_keyed(
@@ -233,13 +250,16 @@ impl Daemon {
         let key = match key {
             Ok(key) => key,
             Err(error) => {
-                self.refuse(client, format!("could not take the source key: {error}"));
+                let reason = format!("could not take the source key: {error}");
+                self.loop_check_failed(worktree, &check.name, &reason);
+                self.refuse(client, reason);
                 return;
             }
         };
         let workspace = match self.worktree_workspace(worktree) {
             Ok(workspace) => workspace,
             Err(error) => {
+                self.loop_check_failed(worktree, &check.name, &format!("{error:#}"));
                 self.refuse(client, format!("{error:#}"));
                 return;
             }
@@ -289,6 +309,7 @@ impl Daemon {
         let pane = match self.reserve_pane(&record) {
             Ok(pane) => pane,
             Err(error) => {
+                self.loop_check_failed(worktree, &check.name, &format!("{error:#}"));
                 self.refuse(client, format!("{error:#}"));
                 return;
             }
@@ -314,6 +335,7 @@ impl Daemon {
         let row = match self.store.start_check(&run, timeout_ms) {
             Ok(row) => row,
             Err(error) => {
+                self.loop_check_failed(worktree, &check.name, &format!("{error:#}"));
                 self.refuse(client, format!("{error:#}"));
                 return;
             }
@@ -324,6 +346,7 @@ impl Daemon {
             run.tail = format!("{error:#}");
             run.ended_ms = Some(now_ms());
             let _ = self.store.end_check(row, &run);
+            self.loop_check_failed(worktree, &check.name, &format!("{error:#}"));
             self.refuse(client, format!("{error:#}"));
             return;
         }
@@ -490,7 +513,9 @@ impl Daemon {
         } else {
             running.run.pane = None;
         }
+        let (worktree, name) = (running.run.worktree, running.run.name.clone());
         self.broadcast(FromDaemon::CheckEnded(running.run));
+        self.loop_check_ended(worktree, &name);
     }
 
     /// The run's pane went before its exit: closed by the user, or its

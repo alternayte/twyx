@@ -182,6 +182,8 @@ pub struct Daemon {
     pub(crate) checks_starting: std::collections::BTreeSet<(u64, String)>,
     /// Commit, push and pull request steps running in panes.
     pub(crate) ships: BTreeMap<PaneId, crate::ship::Ship>,
+    /// Every loop, by id.
+    pub(crate) loops: BTreeMap<u64, crate::loops::Loop>,
 }
 
 /// Starts the daemon and serves it until the socket closes.
@@ -232,6 +234,7 @@ pub fn run(paths: Paths) -> Result<()> {
         add_locks: BTreeMap::new(),
         checks_starting: std::collections::BTreeSet::new(),
         ships: BTreeMap::new(),
+        loops: BTreeMap::new(),
         legacy: Vec::new(),
         config: twyx_core::config::load(&config_file).unwrap_or_else(|error| {
             eprintln!("twyx daemon: {error}");
@@ -256,6 +259,7 @@ pub fn run(paths: Paths) -> Result<()> {
         }
         Err(error) => eprintln!("twyx daemon: {error:#}"),
     }
+    daemon.restore_loops();
     daemon.reconcile();
     daemon.save();
     spawn_ticker(events.clone())?;
@@ -845,6 +849,7 @@ impl Daemon {
                 start,
                 agents,
                 prompt,
+                looping,
             } => {
                 let project = self
                     .workspaces
@@ -852,7 +857,16 @@ impl Daemon {
                     .and_then(|entry| entry.project)
                     .filter(|project| self.projects.get(project).is_some_and(|p| p.git));
                 match project {
-                    Some(project) => self.new_task(id, project, &name, start, agents, prompt),
+                    Some(project) => {
+                        let request = crate::tasks::Request {
+                            name,
+                            start,
+                            agents,
+                            prompt,
+                            looping,
+                        };
+                        self.new_task(id, project, request);
+                    }
                     None => self.refuse(id, "this workspace is not in a Git repository".to_owned()),
                 }
             }
@@ -1053,6 +1067,21 @@ impl Daemon {
                 name,
                 hash,
             } => self.trust_recipe(id, workspace, name, hash),
+            ToDaemon::StartLoop {
+                worktree,
+                agent,
+                prompt,
+                spec,
+            } => self.start_loop(id, worktree, agent, prompt, spec),
+            ToDaemon::ReportStep { pane, report } => {
+                self.report_step(id, PaneId::from_raw(pane), report);
+            }
+            ToDaemon::Loops => self.list_loops(id),
+            ToDaemon::LoopSteps { id: looped } => self.loop_steps(id, looped),
+            ToDaemon::StopLoop { id: looped, now } => self.stop_loop(id, looped, now),
+            ToDaemon::ContinueLoop { id: looped, answer } => {
+                self.continue_loop(id, looped, answer);
+            }
         }
     }
 
@@ -1250,6 +1279,7 @@ impl Daemon {
             return;
         }
         self.broadcast_pane(pane);
+        self.loop_exited(pane);
     }
 
     /// Deletes the history of panes that no longer exist, such as one
@@ -1290,6 +1320,7 @@ impl Daemon {
                 self.raise(pane, twyx_core::inbox::Reason::Failed);
             }
             self.broadcast_pane(pane);
+            self.loop_lost(pane);
         }
     }
 

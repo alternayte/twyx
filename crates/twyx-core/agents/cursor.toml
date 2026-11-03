@@ -3,6 +3,8 @@ processes = ["cursor-agent", "agent"]
 command = ["cursor-agent"]
 launch_with_prompt = ["cursor-agent", "{prompt}"]
 resume = ["cursor-agent", "--resume", "{session}"]
+integration = "cursor"
+headless = ["cursor-agent", "-p", "{prompt}"]
 
 [[screen]]
 name = "approval dialog"

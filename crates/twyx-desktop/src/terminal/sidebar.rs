@@ -352,7 +352,7 @@ impl Terminal {
                             .min_w(px(0.0))
                             .truncate()
                             .when(!item.read, |title| title.font_weight(FontWeight::SEMIBOLD))
-                            .child(item.title.clone()),
+                            .child(lists::summary(&item)),
                     )
                     .child(caption(lists::age(now.saturating_sub(item.created_ms)))),
             )

@@ -12,9 +12,10 @@ use crate::projects::ask;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum IntegrationCommand {
-    /// Show the change to the agent's config, and write it after you confirm.
+    /// Show the change to the agent's config and the twyx skills it adds,
+    /// and write them after you confirm.
     Install {
-        /// The agent kinds, such as claude, pi or opencode.
+        /// The agent kinds, such as claude, pi, opencode, codex or cursor.
         #[arg(required = true)]
         agents: Vec<String>,
         /// Write without asking.
@@ -42,10 +43,11 @@ pub(crate) fn integration(command: IntegrationCommand) -> Result<()> {
             let mut changes = Vec::new();
             for name in &agents {
                 let (kind, integration) = find(&kinds, name)?;
-                match integration.install(&at, &kind.name)? {
-                    Some(change) => changes.push(change),
-                    None => say!("{name}: version {VERSION} is installed"),
+                let found = integration.install(&at, &kind.name)?;
+                if found.is_empty() {
+                    say!("{name}: version {VERSION} is installed");
                 }
+                changes.extend(found);
             }
             write(&changes, yes, "Install")
         }
@@ -74,10 +76,11 @@ pub(crate) fn integration(command: IntegrationCommand) -> Result<()> {
             let mut changes = Vec::new();
             for name in &agents {
                 let (_, integration) = find(&kinds, name)?;
-                match integration.remove(&at)? {
-                    Some(change) => changes.push(change),
-                    None => say!("{name}: not installed"),
+                let found = integration.remove(&at)?;
+                if found.is_empty() {
+                    say!("{name}: not installed");
                 }
+                changes.extend(found);
             }
             write(&changes, yes, "Write")
         }

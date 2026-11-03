@@ -3,6 +3,7 @@ processes = ["opencode"]
 command = ["opencode"]
 launch_with_prompt = ["opencode", "--prompt", "{prompt}"]
 resume = ["opencode", "--session", "{session}"]
+headless = ["opencode", "run", "{prompt}"]
 integration = "opencode"
 
 [[screen]]

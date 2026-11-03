@@ -1,5 +1,6 @@
 //! Integrations: the hooks or plugin twyx installs into an agent's own
-//! config, so the agent reports its state and session through `twyx notify`.
+//! config, so the agent reports its state and session through `twyx notify`,
+//! and the twyx skills in the agent's skill directory.
 //!
 //! Each change is planned first, as the file's text before and after, so the
 //! user sees the exact change before twyx writes it. A marker with the
@@ -15,7 +16,7 @@ use crate::agent::AgentKinds;
 
 /// The version of what twyx writes. A newer one replaces an older one on
 /// install.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 const MARK: &str = "twyx integration ";
 
@@ -33,6 +34,14 @@ const CLAUDE_EVENTS: &[(&str, &str)] = &[
 const PI: &str = include_str!("../integrations/pi.ts");
 const OPENCODE: &str = include_str!("../integrations/opencode.ts");
 
+/// The skill that teaches an agent to drive twyx.
+pub const SKILL: &str = include_str!("../../../docs/skill.md");
+/// The skill that teaches an agent to set a repository up for twyx.
+pub const SETUP_SKILL: &str = include_str!("../../../docs/skill-setup.md");
+
+/// The skills an install writes, by directory name.
+const SKILLS: [(&str, &str); 2] = [("twyx", SKILL), ("twyx-setup", SETUP_SKILL)];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Integration {
     /// Hooks in Claude Code's `settings.json`.
@@ -41,6 +50,11 @@ pub enum Integration {
     Pi,
     /// A plugin file in OpenCode's `plugins/`.
     OpenCode,
+    /// The `notify` program in Codex's `config.toml`, chained to the one
+    /// the user had.
+    Codex,
+    /// A `stop` hook in Cursor's `hooks.json`.
+    Cursor,
 }
 
 impl FromStr for Integration {
@@ -51,8 +65,10 @@ impl FromStr for Integration {
             "claude-code" => Ok(Self::ClaudeCode),
             "pi" => Ok(Self::Pi),
             "opencode" => Ok(Self::OpenCode),
+            "codex" => Ok(Self::Codex),
+            "cursor" => Ok(Self::Cursor),
             other => Err(format!(
-                "integration {other:?} is not claude-code, pi or opencode"
+                "integration {other:?} is not claude-code, pi, opencode, codex or cursor"
             )),
         }
     }
@@ -64,6 +80,8 @@ pub struct Locations {
     pub claude: PathBuf,
     pub pi: PathBuf,
     pub opencode: PathBuf,
+    pub codex: PathBuf,
+    pub cursor: PathBuf,
 }
 
 impl Locations {
@@ -81,6 +99,9 @@ impl Locations {
         if let Some(dir) = var("XDG_CONFIG_HOME") {
             at.opencode = PathBuf::from(dir).join("opencode");
         }
+        if let Some(dir) = var("CODEX_HOME") {
+            at.codex = dir.into();
+        }
         Ok(at)
     }
 
@@ -90,6 +111,8 @@ impl Locations {
             claude: home.join(".claude"),
             pi: home.join(".pi/agent"),
             opencode: home.join(".config/opencode"),
+            codex: home.join(".codex"),
+            cursor: home.join(".cursor"),
         }
     }
 }
@@ -106,11 +129,18 @@ pub struct Change {
 
 impl Change {
     /// Writes the change: a new file through a rename, so a reader never
-    /// sees half of it, with the old file's permissions.
+    /// sees half of it, with the old file's permissions. Deleting a skill
+    /// also deletes its directory once it is empty.
     pub fn apply(&self) -> Result<()> {
         let Some(after) = &self.after else {
-            return std::fs::remove_file(&self.path)
-                .with_context(|| format!("delete {}", self.path.display()));
+            std::fs::remove_file(&self.path)
+                .with_context(|| format!("delete {}", self.path.display()))?;
+            if self.path.file_name().is_some_and(|name| name == "SKILL.md")
+                && let Some(parent) = self.path.parent()
+            {
+                let _ = std::fs::remove_dir(parent);
+            }
+            return Ok(());
         };
         let parent = self.path.parent().context("a file has a directory")?;
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
@@ -137,6 +167,8 @@ impl Integration {
             Self::ClaudeCode => "claude-code",
             Self::Pi => "pi",
             Self::OpenCode => "opencode",
+            Self::Codex => "codex",
+            Self::Cursor => "cursor",
         }
     }
 
@@ -146,6 +178,19 @@ impl Integration {
             Self::ClaudeCode => at.claude.join("settings.json"),
             Self::Pi => at.pi.join("extensions/twyx.ts"),
             Self::OpenCode => at.opencode.join("plugins/twyx.ts"),
+            Self::Codex => at.codex.join("config.toml"),
+            Self::Cursor => at.cursor.join("hooks.json"),
+        }
+    }
+
+    /// The directory the agent reads skills from, one directory per skill.
+    pub fn skills(self, at: &Locations) -> PathBuf {
+        match self {
+            Self::ClaudeCode => at.claude.join("skills"),
+            Self::Pi => at.pi.join("skills"),
+            Self::OpenCode => at.opencode.join("skills"),
+            Self::Codex => at.codex.join("skills"),
+            Self::Cursor => at.cursor.join("skills"),
         }
     }
 
@@ -163,13 +208,51 @@ impl Integration {
                 });
                 versions.into_iter().min()
             }
+            Self::Cursor => {
+                let mut versions = Vec::new();
+                cursor_commands(&settings(&path, &text)?, &mut |command| {
+                    versions.extend(version(command));
+                });
+                versions.into_iter().min()
+            }
+            Self::Codex => codex_notify(&path, &text)?
+                .and_then(|notify| notify.get(2).and_then(|script| version(script))),
             Self::Pi | Self::OpenCode => text.lines().next().and_then(version),
         })
     }
 
-    /// The change that installs this version for the agent kind `agent`, or
-    /// `None` when it is installed already.
-    pub fn install(self, at: &Locations, agent: &str) -> Result<Option<Change>> {
+    /// The changes that install this version for the agent kind `agent`:
+    /// none when it is installed already.
+    pub fn install(self, at: &Locations, agent: &str) -> Result<Vec<Change>> {
+        let mut changes: Vec<Change> = self.install_file(at, agent)?.into_iter().collect();
+        for (name, text) in SKILLS {
+            let path = self.skills(at).join(name).join("SKILL.md");
+            let before = read(&path)?;
+            if let Some(text) = &before
+                && version(text).is_none()
+            {
+                bail!(
+                    "{} exists and twyx did not write it; move it away first",
+                    path.display()
+                );
+            }
+            let after = format!("{}\n<!-- {MARK}{VERSION} -->\n", text.trim_end());
+            if before.as_deref() != Some(after.as_str()) {
+                changes.push(Change {
+                    summary: format!(
+                        "{} the {name} skill",
+                        if before.is_some() { "updates" } else { "adds" }
+                    ),
+                    path,
+                    before,
+                    after: Some(after),
+                });
+            }
+        }
+        Ok(changes)
+    }
+
+    fn install_file(self, at: &Locations, agent: &str) -> Result<Option<Change>> {
         let path = self.file(at);
         let before = read(&path)?;
         let after = match self {
@@ -201,6 +284,43 @@ impl Integration {
                 }
                 pretty(&value)?
             }
+            Self::Cursor => {
+                let mut value = match &before {
+                    Some(text) => settings(&path, text)?,
+                    None => json!({ "version": 1 }),
+                };
+                strip_cursor(&mut value);
+                let Some(object) = value.as_object_mut() else {
+                    bail!("{} does not hold a JSON object", path.display());
+                };
+                let hooks = object
+                    .entry("hooks")
+                    .or_insert_with(|| Value::Object(Map::new()));
+                let Some(hooks) = hooks.as_object_mut() else {
+                    bail!("\"hooks\" in {} is not an object", path.display());
+                };
+                let stop = hooks
+                    .entry("stop")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                let Some(stop) = stop.as_array_mut() else {
+                    bail!("stop in {} is not a list", path.display());
+                };
+                stop.push(json!({ "command": cursor_command(agent) }));
+                pretty(&value)?
+            }
+            Self::Codex => {
+                let mut document = codex_document(&path, before.as_deref().unwrap_or(""))?;
+                let own = codex_own(&path, &document)?;
+                let mut notify = toml_edit::Array::new();
+                for arg in ["sh", "-c", &codex_script(agent), "twyx-notify"] {
+                    notify.push(arg);
+                }
+                for arg in own {
+                    notify.push(arg);
+                }
+                document["notify"] = toml_edit::value(notify);
+                document.to_string()
+            }
             Self::Pi | Self::OpenCode => {
                 if let Some(text) = &before
                     && text.lines().next().and_then(version).is_none()
@@ -219,13 +339,20 @@ impl Integration {
         if before.as_deref() == Some(after.as_str()) {
             return Ok(None);
         }
-        let summary = match (self, before.is_some() && self.status(at)?.is_some()) {
+        let updates = before.is_some() && self.status(at)?.is_some();
+        let summary = match (self, updates) {
             (Self::ClaudeCode, true) => "updates the hooks that run twyx notify",
             (Self::ClaudeCode, false) => "adds hooks that run twyx notify",
             (Self::Pi, true) => "updates the Pi extension that runs twyx notify",
             (Self::Pi, false) => "adds a Pi extension that runs twyx notify",
             (Self::OpenCode, true) => "updates the OpenCode plugin that runs twyx notify",
             (Self::OpenCode, false) => "adds an OpenCode plugin that runs twyx notify",
+            (Self::Codex, true) => "updates the notify program that runs twyx notify",
+            (Self::Codex, false) => {
+                "sets notify to run twyx notify, then the notify program you had"
+            }
+            (Self::Cursor, true) => "updates the stop hook that runs twyx notify",
+            (Self::Cursor, false) => "adds a stop hook that runs twyx notify",
         };
         Ok(Some(Change {
             path,
@@ -235,8 +362,27 @@ impl Integration {
         }))
     }
 
-    /// The change that removes twyx's part, or `None` when it is not there.
-    pub fn remove(self, at: &Locations) -> Result<Option<Change>> {
+    /// The changes that remove twyx's part and its skills: none when they
+    /// are not there.
+    pub fn remove(self, at: &Locations) -> Result<Vec<Change>> {
+        let mut changes: Vec<Change> = self.remove_file(at)?.into_iter().collect();
+        for (name, _) in SKILLS {
+            let path = self.skills(at).join(name).join("SKILL.md");
+            if let Some(text) = read(&path)?
+                && version(&text).is_some()
+            {
+                changes.push(Change {
+                    path,
+                    before: Some(text),
+                    after: None,
+                    summary: format!("deletes the {name} skill"),
+                });
+            }
+        }
+        Ok(changes)
+    }
+
+    fn remove_file(self, at: &Locations) -> Result<Option<Change>> {
         if self.status(at)?.is_none() {
             return Ok(None);
         }
@@ -251,6 +397,36 @@ impl Integration {
                     "removes the hooks that run twyx notify",
                 )
             }
+            Self::Cursor => {
+                let mut value = settings(&path, before.as_deref().unwrap_or("{}"))?;
+                strip_cursor(&mut value);
+                // A file that held only twyx's hook goes with it.
+                if value == json!({ "version": 1 }) {
+                    (None, "deletes the hooks file that held only twyx's hook")
+                } else {
+                    (
+                        Some(pretty(&value)?),
+                        "removes the stop hook that runs twyx notify",
+                    )
+                }
+            }
+            Self::Codex => {
+                let mut document = codex_document(&path, before.as_deref().unwrap_or(""))?;
+                let own = codex_own(&path, &document)?;
+                if own.is_empty() {
+                    document.remove("notify");
+                } else {
+                    let mut notify = toml_edit::Array::new();
+                    for arg in own {
+                        notify.push(arg);
+                    }
+                    document["notify"] = toml_edit::value(notify);
+                }
+                (
+                    Some(document.to_string()),
+                    "puts back the notify program you had",
+                )
+            }
             Self::Pi => (None, "deletes the Pi extension"),
             Self::OpenCode => (None, "deletes the OpenCode plugin"),
         };
@@ -263,17 +439,32 @@ impl Integration {
     }
 }
 
+/// Whether the agent kind `kind` reports a trusted turn end: its
+/// integration is installed, at any version.
+pub fn reports_turns(kinds: &AgentKinds, kind: &str, at: &Locations) -> bool {
+    kinds
+        .get(kind)
+        .and_then(|kind| kind.integration)
+        .is_some_and(|integration| integration.status(at).ok().flatten().is_some())
+}
+
 /// The agent kinds with an integration whose first command is on `PATH`,
-/// and the change that installs each, for the ones not installed at this
+/// and the changes that install each, for the ones not installed at this
 /// version.
-pub fn offers(kinds: &AgentKinds, at: &Locations) -> Vec<(String, Integration, Result<Change>)> {
+pub fn offers(
+    kinds: &AgentKinds,
+    at: &Locations,
+) -> Vec<(String, Integration, Result<Vec<Change>>)> {
     kinds
         .all()
         .filter_map(|kind| {
             let integration = kind.integration?;
             on_path(kind.command.first()?).then_some(())?;
-            let change = integration.install(at, &kind.name).transpose()?;
-            Some((kind.name.clone(), integration, change))
+            let changes = integration.install(at, &kind.name);
+            if changes.as_ref().is_ok_and(Vec::is_empty) {
+                return None;
+            }
+            Some((kind.name.clone(), integration, changes))
         })
         .collect()
 }
@@ -318,6 +509,63 @@ fn claude_command(report: &str, agent: &str) -> String {
     )
 }
 
+/// Cursor's stop hook: the turn ended. It does nothing outside a twyx pane.
+fn cursor_command(agent: &str) -> String {
+    format!(
+        "[ -n \"$TWYX_PANE_ID\" ] && command -v twyx >/dev/null && \
+         twyx notify turn-finished --agent {agent} --session-from-stdin conversation_id; \
+         exit 0 # {MARK}{VERSION}"
+    )
+}
+
+/// The script Codex's `notify` runs with `sh -c`. Codex adds the event's
+/// JSON as the last argument; the arguments before it are the notify
+/// program the user had, which runs after twyx with the same JSON.
+fn codex_script(agent: &str) -> String {
+    format!(
+        "for last; do :; done; \
+         [ -n \"$TWYX_PANE_ID\" ] && command -v twyx >/dev/null && \
+         printf '%s' \"$last\" | twyx notify turn-finished --agent {agent} --session-from-stdin thread-id; \
+         [ \"$#\" -gt 1 ] && \"$@\"; exit 0 # {MARK}{VERSION}"
+    )
+}
+
+fn codex_document(path: &Path, text: &str) -> Result<toml_edit::DocumentMut> {
+    text.parse()
+        .with_context(|| format!("read {} as TOML", path.display()))
+}
+
+/// The `notify` argv in Codex's config, if it has one.
+fn codex_notify(path: &Path, text: &str) -> Result<Option<Vec<String>>> {
+    let document = codex_document(path, text)?;
+    let Some(notify) = document.get("notify") else {
+        return Ok(None);
+    };
+    let Some(array) = notify.as_array() else {
+        bail!("notify in {} is not a list", path.display());
+    };
+    Ok(Some(
+        array
+            .iter()
+            .map(|arg| arg.as_str().unwrap_or_default().to_owned())
+            .collect(),
+    ))
+}
+
+/// The notify program the user had: the argv after twyx's wrapper, or the
+/// whole argv when twyx's is not there.
+fn codex_own(path: &Path, document: &toml_edit::DocumentMut) -> Result<Vec<String>> {
+    let notify = codex_notify(path, &document.to_string())?.unwrap_or_default();
+    let ours = notify
+        .get(2)
+        .is_some_and(|script| version(script).is_some());
+    Ok(if ours {
+        notify.into_iter().skip(4).collect()
+    } else {
+        notify
+    })
+}
+
 /// The version in a line that carries twyx's mark.
 fn version(line: &str) -> Option<u32> {
     let (_, after) = line.split_once(MARK)?;
@@ -346,6 +594,48 @@ fn commands(value: &Value, found: &mut impl FnMut(&str)) {
                 }
             }
         }
+    }
+}
+
+/// Calls `found` with each hook command in Cursor's hooks file.
+fn cursor_commands(value: &Value, found: &mut impl FnMut(&str)) {
+    let Some(hooks) = value.get("hooks").and_then(Value::as_object) else {
+        return;
+    };
+    for hook in hooks.values().filter_map(Value::as_array).flatten() {
+        if let Some(command) = hook.get("command").and_then(Value::as_str) {
+            found(command);
+        }
+    }
+}
+
+/// Removes twyx's hooks from Cursor's hooks file, and each event list and
+/// `hooks` table that only they filled.
+fn strip_cursor(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let Some(hooks) = object.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut emptied = false;
+    hooks.retain(|_, list| {
+        let Some(list) = list.as_array_mut() else {
+            return true;
+        };
+        let before = list.len();
+        list.retain(|hook| {
+            !hook
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|command| version(command).is_some())
+        });
+        let keep = !(list.is_empty() && before > 0);
+        emptied |= !keep;
+        keep
+    });
+    if emptied && hooks.is_empty() {
+        object.remove("hooks");
     }
 }
 
@@ -411,12 +701,13 @@ mod tests {
         std::fs::write(at.claude.join("settings.json"), own).unwrap();
         assert_eq!(Integration::ClaudeCode.status(&at).unwrap(), None);
 
-        let change = Integration::ClaudeCode
-            .install(&at, "claude")
-            .unwrap()
-            .unwrap();
-        change.apply().unwrap();
+        let changes = Integration::ClaudeCode.install(&at, "claude").unwrap();
+        for change in &changes {
+            change.apply().unwrap();
+        }
+        let change = &changes[0];
         assert_eq!(Integration::ClaudeCode.status(&at).unwrap(), Some(VERSION));
+        assert!(at.claude.join("skills/twyx-setup/SKILL.md").exists());
         let installed: Value = serde_json::from_str(change.after.as_ref().unwrap()).unwrap();
         assert_eq!(installed["model"], "opus");
         assert_eq!(
@@ -438,21 +729,19 @@ mod tests {
         );
         assert_eq!(
             Integration::ClaudeCode.install(&at, "claude").unwrap(),
-            None,
+            Vec::new(),
             "a second install changes nothing"
         );
 
-        Integration::ClaudeCode
-            .remove(&at)
-            .unwrap()
-            .unwrap()
-            .apply()
-            .unwrap();
+        for change in Integration::ClaudeCode.remove(&at).unwrap() {
+            change.apply().unwrap();
+        }
         assert_eq!(
             std::fs::read_to_string(at.claude.join("settings.json")).unwrap(),
             own
         );
-        assert_eq!(Integration::ClaudeCode.remove(&at).unwrap(), None);
+        assert!(!at.claude.join("skills/twyx").exists());
+        assert_eq!(Integration::ClaudeCode.remove(&at).unwrap(), Vec::new());
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -467,18 +756,21 @@ mod tests {
         std::fs::create_dir_all(&at.claude).unwrap();
         std::fs::write(at.claude.join("settings.json"), pretty(&settings).unwrap()).unwrap();
         assert_eq!(Integration::ClaudeCode.status(&at).unwrap(), Some(0));
-        let change = Integration::ClaudeCode
-            .install(&at, "claude")
-            .unwrap()
-            .unwrap();
-        assert!(!change.after.as_ref().unwrap().contains(&format!("{MARK}0")));
+        let changes = Integration::ClaudeCode.install(&at, "claude").unwrap();
+        assert!(
+            !changes[0]
+                .after
+                .as_ref()
+                .unwrap()
+                .contains(&format!("{MARK}0"))
+        );
 
         let plugin = Integration::OpenCode.file(&at);
         std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
         std::fs::write(&plugin, "export const Mine = async () => ({})\n").unwrap();
         assert_eq!(Integration::OpenCode.status(&at).unwrap(), None);
         assert!(Integration::OpenCode.install(&at, "opencode").is_err());
-        assert_eq!(Integration::OpenCode.remove(&at).unwrap(), None);
+        assert_eq!(Integration::OpenCode.remove(&at).unwrap(), Vec::new());
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -486,17 +778,55 @@ mod tests {
     fn a_plugin_file_is_written_for_its_kind_and_deleted_on_remove() {
         let home = home();
         let at = Locations::under(&home);
-        let change = Integration::Pi.install(&at, "pi").unwrap().unwrap();
+        let changes = Integration::Pi.install(&at, "pi").unwrap();
+        let change = &changes[0];
         assert_eq!(change.before, None);
         let text = change.after.as_ref().unwrap();
         assert!(text.contains("\"--agent\", \"pi\""), "{text}");
         assert!(!text.contains("{agent}") && !text.contains("{version}"));
-        change.apply().unwrap();
+        for change in &changes {
+            change.apply().unwrap();
+        }
         assert_eq!(Integration::Pi.status(&at).unwrap(), Some(VERSION));
-        let removal = Integration::Pi.remove(&at).unwrap().unwrap();
-        assert_eq!(removal.after, None);
-        removal.apply().unwrap();
+        let removal = Integration::Pi.remove(&at).unwrap();
+        assert_eq!(removal[0].after, None);
+        for change in removal {
+            change.apply().unwrap();
+        }
         assert!(!Integration::Pi.file(&at).exists());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn codex_notify_chains_to_the_users_program_and_comes_out_exactly() {
+        let home = home();
+        let at = Locations::under(&home);
+        let own = "model = \"o3\"\nnotify = [\"say\", \"done\"]\n\n[tui]\nnotifications = true\n";
+        std::fs::create_dir_all(&at.codex).unwrap();
+        std::fs::write(at.codex.join("config.toml"), own).unwrap();
+        for change in Integration::Codex.install(&at, "codex").unwrap() {
+            change.apply().unwrap();
+        }
+        assert_eq!(Integration::Codex.status(&at).unwrap(), Some(VERSION));
+        let text = std::fs::read_to_string(at.codex.join("config.toml")).unwrap();
+        let notify = codex_notify(&at.codex.join("config.toml"), &text)
+            .unwrap()
+            .unwrap();
+        assert_eq!(notify[..2], ["sh", "-c"]);
+        assert_eq!(notify[3..], ["twyx-notify", "say", "done"]);
+        assert!(text.contains("[tui]"), "{text}");
+        assert_eq!(
+            Integration::Codex.install(&at, "codex").unwrap(),
+            Vec::new()
+        );
+
+        for change in Integration::Codex.remove(&at).unwrap() {
+            change.apply().unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(at.codex.join("config.toml")).unwrap(),
+            own
+        );
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

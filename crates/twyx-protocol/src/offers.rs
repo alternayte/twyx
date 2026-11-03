@@ -88,15 +88,17 @@ pub fn integrations_offer(paths: &Paths) -> Result<Dialog, String> {
         "twyx found {} on PATH. An integration reports exact state and the session to resume.",
         names.join(", ")
     )];
-    for (name, _, change) in &offers {
-        lines.push(match change {
-            Ok(change) => format!(
-                "{}: {}",
-                home(&change.path.display().to_string()),
-                change.summary
-            ),
-            Err(error) => format!("{name}: cannot install: {error:#}"),
-        });
+    for (name, _, changes) in &offers {
+        match changes {
+            Ok(changes) => lines.extend(changes.iter().map(|change| {
+                format!(
+                    "{}: {}",
+                    home(&change.path.display().to_string()),
+                    change.summary
+                )
+            })),
+            Err(error) => lines.push(format!("{name}: cannot install: {error:#}")),
+        }
     }
     lines.push("twyx integration install shows each change in full.".to_owned());
     lines.push(
@@ -122,8 +124,10 @@ pub fn install(paths: &Paths) -> String {
     };
     let mut installed = Vec::new();
     let mut failed = Vec::new();
-    for (name, _, change) in integration::offers(&kinds, &at) {
-        match change.and_then(|change| change.apply()) {
+    for (name, _, changes) in integration::offers(&kinds, &at) {
+        let applied =
+            changes.and_then(|changes| changes.iter().try_for_each(|change| change.apply()));
+        match applied {
             Ok(()) => installed.push(name),
             Err(error) => failed.push(format!("{name}: {error:#}")),
         }
