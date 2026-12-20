@@ -63,12 +63,19 @@ fn typing_brings_a_scrolled_viewport_back_and_reaches_the_program() {
     }));
     assert!(stays(&pane, 50), "only typing moves the viewport");
 
+    // Nor does input a script sends, such as `twyx pane send`.
+    pane.command(ToHolder::Scripted(InputEvent::Key(KeyEvent {
+        text: Some("s".to_owned()),
+        ..KeyEvent::press(KeyCode::Char('s'), Modifiers::empty())
+    })));
+    assert!(stays(&pane, 50), "only typing moves the viewport");
+
     pane.type_text("typed");
     pane.wait_for("the viewport back at the bottom", || {
         pane.viewport().up == 0
     });
-    pane.wait_for("the keys in the program", || {
-        pane.text().iter().any(|line| line == "typed")
+    pane.wait_for("the scripted key and the typed ones in the program", || {
+        pane.text().iter().any(|line| line == "styped")
     });
 
     scroll(&mut pane, -5, 5);

@@ -875,9 +875,14 @@ impl Daemon {
                     self.refuse(id, format!("pane {pane} is not running"));
                     return;
                 };
-                // Not the user's own keys, so an integration's state stays.
+                // Not the user's own keys, so an integration's state stays,
+                // and a pane the user scrolled back stays where it is.
                 for event in input {
-                    link.send(ToHolder::Input(event));
+                    link.send(if link.scrolls() {
+                        ToHolder::Scripted(event)
+                    } else {
+                        ToHolder::Input(event)
+                    });
                 }
             }
             ToDaemon::Commit { worktree, message } => self.commit(id, worktree, message),

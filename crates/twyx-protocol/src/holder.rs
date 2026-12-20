@@ -140,6 +140,10 @@ pub enum ToHolder {
     Scroll {
         lines: i32,
     },
+    /// Input that is not the user's own typing, such as what `twyx pane
+    /// send` sends: it reaches the pane as `Input` does and leaves a
+    /// scrolled viewport where it is. Since minor 7.
+    Scripted(InputEvent),
 }
 
 /// A client's paper and ink, as red, green and blue.

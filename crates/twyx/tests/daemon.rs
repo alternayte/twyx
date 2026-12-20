@@ -1245,6 +1245,17 @@ fn the_wheel_scrolls_a_pane_without_the_focus_and_typing_into_it_brings_it_back(
     // Keys go to the focused pane and leave the scrolled one as it is.
     client.type_text("right-keys");
     client.wait_for_text(right, "right-keys");
+    // So does what a script sends it, such as `twyx pane send`.
+    client
+        .send(&ToDaemon::SendToPane {
+            pane: left,
+            input: vec![InputEvent::Key(KeyEvent::press(
+                KeyCode::Char('s'),
+                Modifiers::empty(),
+            ))],
+        })
+        .expect("send to the left pane");
+    std::thread::sleep(Duration::from_millis(300));
     settle(&mut client);
     assert_eq!(client.scrolled_up(left), 10);
 
@@ -1274,7 +1285,7 @@ fn the_wheel_scrolls_a_pane_without_the_focus_and_typing_into_it_brings_it_back(
     client.wait_until("the left pane back at the bottom", |c| {
         c.scrolled_up(left) == 0
     });
-    client.wait_for_text(left, "z");
+    client.wait_for_text(left, "sz");
     assert!(!client.text(right).contains('z'));
 }
 

@@ -627,24 +627,8 @@ impl Core<'_> {
                     });
                 }
             }
-            ToHolder::Input(event) => {
-                if self.exited.is_none() {
-                    // What the user types or pastes goes to the live screen,
-                    // so a viewport scrolled into history comes back to it.
-                    // Focus reports, key releases and the mouse do not move it.
-                    let typed = match &event {
-                        InputEvent::Key(key) => key.kind != KeyKind::Release,
-                        InputEvent::Paste(_) => true,
-                        InputEvent::Mouse(_) | InputEvent::Focus(_) => false,
-                    };
-                    if typed && self.engine.snap() {
-                        self.dirty = true;
-                    }
-                    let mut bytes = Vec::new();
-                    encode::encode(&event, &self.engine.modes(), &mut bytes);
-                    self.input.send(bytes);
-                }
-            }
+            ToHolder::Input(event) => self.input(&event, true),
+            ToHolder::Scripted(event) => self.input(&event, false),
             ToHolder::Resize { cols, rows } => {
                 self.engine.resize(cols, rows);
                 if let Err(error) = self.master.resize(cols, rows) {
@@ -725,6 +709,27 @@ impl Core<'_> {
             }
         }
         None
+    }
+
+    /// Writes an input event to the pane. What the user types or pastes
+    /// goes to the live screen, so a viewport scrolled into history comes
+    /// back to it; focus reports, key releases, the mouse and input a
+    /// script sends do not move it.
+    fn input(&mut self, event: &InputEvent, user: bool) {
+        if self.exited.is_some() {
+            return;
+        }
+        let typed = match event {
+            InputEvent::Key(key) => key.kind != KeyKind::Release,
+            InputEvent::Paste(_) => true,
+            InputEvent::Mouse(_) | InputEvent::Focus(_) => false,
+        };
+        if user && typed && self.engine.snap() {
+            self.dirty = true;
+        }
+        let mut bytes = Vec::new();
+        encode::encode(event, &self.engine.modes(), &mut bytes);
+        self.input.send(bytes);
     }
 
     /// Invariant 5, for the holder's part: bracketed paste on, no approval
