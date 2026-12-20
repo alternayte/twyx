@@ -60,7 +60,8 @@ Local only, because they need credentials.
 | A pane survives a daemon crash | `kill -9` the daemon, start it again | the pane is adopted with its screen |
 | A pane survives a daemon upgrade | replace the daemon while a pane runs | the pane is adopted by the new daemon |
 | Pane history after a holder crash | `kill -9` a holder | the restored screen equals the last write, plus any recorded gap |
-| Restore after a host restart | restart the machine | layouts restore, panes show as ended with history |
+| Restore after a host restart | restart the machine | layouts restore; shell panes run again in their last directory with their history above; command panes show as ended with history |
+| A shell survives its holder | `kill -9` a shell pane's holder | a new shell runs in the same leaf and directory, the old output above |
 
 ## Running the items
 

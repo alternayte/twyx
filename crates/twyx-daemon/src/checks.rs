@@ -301,6 +301,7 @@ impl Daemon {
             ]),
             spawn_worktree: Some(worktree),
             cwd,
+            last_cwd: None,
             title: format!("check {}", check.name),
             history: self.config.history,
             workspace,

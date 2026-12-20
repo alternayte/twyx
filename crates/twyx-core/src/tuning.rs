@@ -143,6 +143,10 @@ pub const HOLDER_ADOPT_RETRY: Duration = Duration::from_secs(5);
 /// command, before the daemon kills the holder and its process group.
 pub const HOLDER_KILL_GRACE: Duration = Duration::from_secs(5);
 
+/// The shortest time between two starts of a lost shell in one leaf, so a
+/// shell whose holder dies at once does not come back without end.
+pub const SHELL_REVIVE_GAP: Duration = Duration::from_secs(30);
+
 /// The size past which a log file is moved aside and started again.
 pub const LOG_BYTES: u64 = 2 << 20;
 

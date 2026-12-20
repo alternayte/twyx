@@ -1078,3 +1078,94 @@ fn a_closed_pane_whose_holder_does_not_exit_is_killed() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+/// A shell pane that went to `dir` and printed a line, with its history
+/// written.
+fn shell_in(sandbox: &Sandbox, client: &mut Client, dir: &Path) -> u64 {
+    std::fs::create_dir_all(dir).expect("create the directory");
+    let pane = new_pane_at(
+        client,
+        &sandbox.cwd(),
+        Launch::Shell,
+        Place::Split(Axis::Row),
+    );
+    sandbox.wait_for_history(pane);
+    client.type_text(&format!("cd '{}'; echo old-run-line\r", dir.display()));
+    client.wait_for_text(pane, "\nold-run-line");
+    sandbox.wait_for_history_writes(pane);
+    // The daemon reads where the shell is once a second.
+    std::thread::sleep(Duration::from_millis(2500));
+    pane
+}
+
+/// Waits for the pane that took the leaf of `old`, and checks it is a live
+/// shell in `dir` with the old run above.
+fn wait_for_revived(client: &mut Client, old: u64, dir: &Path) {
+    let mut revived = None;
+    client.wait_until("a shell in the old pane's leaf", |c| {
+        revived = c
+            .panes
+            .values()
+            .find(|info| info.pane != old && info.launch == Launch::Shell)
+            .filter(|info| info.state == PaneState::Running)
+            .map(|info| info.pane);
+        revived.is_some() && !c.panes.contains_key(&old)
+    });
+    let revived = revived.expect("the revived pane");
+    client.wait_for_text(revived, "old-run-line");
+    let leaf_of = |c: &Client| {
+        c.workspace.as_ref().and_then(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.layout.leaves())
+                .find(|leaf| leaf.terminal().map(|pane| pane.raw()) == Some(revived))
+        })
+    };
+    client.wait_until("the revived pane's leaf", |c| leaf_of(c).is_some());
+    let leaf = leaf_of(client).expect("the leaf");
+    client
+        .send(&ToDaemon::FocusLeaf { leaf: leaf.id })
+        .expect("focus the shell");
+    client.type_text("basename \"$PWD\" | tr a-z A-Z\r");
+    let name = dir.file_name().expect("a name").to_string_lossy();
+    client.wait_for_text(revived, &name.to_uppercase());
+}
+
+#[test]
+fn a_shell_pane_comes_back_after_a_reboot_in_its_last_directory() {
+    let mut sandbox = Sandbox::new("revive");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("went-here");
+    let shell = shell_in(&sandbox, &mut client, &dir);
+    let command = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("echo a-command; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(command, "a-command");
+    drop(client);
+
+    // A reboot ends the daemon and every holder.
+    sandbox.kill();
+    sandbox.kill_holder(shell);
+    sandbox.kill_holder(command);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    wait_for_revived(&mut client, shell, &dir);
+    // A command does not run again by itself.
+    assert_eq!(client.panes[&command].state, PaneState::Lost);
+}
+
+#[test]
+fn a_shell_whose_holder_dies_comes_back_in_its_leaf() {
+    let mut sandbox = Sandbox::new("crash");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("crashed-here");
+    let shell = shell_in(&sandbox, &mut client, &dir);
+    sandbox.kill_holder(shell);
+    wait_for_revived(&mut client, shell, &dir);
+}

@@ -22,6 +22,7 @@ mod outgoing;
 pub mod peer;
 mod recipes;
 mod review;
+mod revive;
 mod setup;
 mod ship;
 mod store;

@@ -81,6 +81,7 @@ impl Daemon {
             spawn_worktree: self.worktree_at(&cwd),
             launch,
             cwd,
+            last_cwd: None,
             title: String::new(),
             history,
             workspace,
@@ -418,7 +419,8 @@ impl Daemon {
     }
 
     /// Starts `launch` in a new holder that takes an ended pane's place, its
-    /// directory, its size and its history. Returns the new pane.
+    /// directory, its size and its history, and focuses it for the client.
+    /// Returns the new pane.
     pub(crate) fn restart(
         &mut self,
         id: u64,
@@ -426,6 +428,23 @@ impl Daemon {
         launch: Launch,
         agent: crate::agents::PaneAgent,
     ) -> Option<PaneId> {
+        let (pane, tab, leaf) = self.replace_ended(old, launch, agent, None)?;
+        self.set_focus(id, tab, leaf);
+        self.apply_size(tab);
+        self.broadcast_workspace();
+        Some(pane)
+    }
+
+    /// Starts `launch` in a new holder in an ended pane's leaf, with its
+    /// size and its history above, in `cwd` or else the directory the old
+    /// pane started in. Returns the new pane, its tab and its leaf.
+    pub(crate) fn replace_ended(
+        &mut self,
+        old: PaneId,
+        launch: Launch,
+        agent: crate::agents::PaneAgent,
+        cwd: Option<String>,
+    ) -> Option<(PaneId, u64, LeafId)> {
         let entry = self.panes.get(&old)?;
         if entry.state == PaneState::Running {
             return None;
@@ -438,7 +457,8 @@ impl Daemon {
             state: PaneState::Running,
             screen: None,
             launch,
-            cwd: entry.cwd.clone(),
+            last_cwd: cwd.clone(),
+            cwd: cwd.unwrap_or_else(|| entry.cwd.clone()),
             title: String::new(),
             history: entry.history,
             workspace: entry.workspace,
@@ -455,10 +475,7 @@ impl Daemon {
         }
         self.setup_moved(old, pane);
         self.end_pane(old);
-        self.set_focus(id, tab, leaf.id);
-        self.apply_size(tab);
-        self.broadcast_workspace();
-        Some(pane)
+        Some((pane, tab, leaf.id))
     }
 
     /// Focuses a leaf for one client, and shows it: a stack expands it and the

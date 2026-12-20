@@ -86,7 +86,11 @@ pub(crate) struct Pane {
     /// The last complete screen, for a client that attaches after the exit.
     pub screen: Option<Vec<u8>>,
     pub launch: Launch,
+    /// The directory the pane started in.
     pub cwd: String,
+    /// The directory the pane's shell was last seen in, which a shell that
+    /// comes back after a reboot starts in.
+    pub last_cwd: Option<String>,
     pub title: String,
     /// Whether the pane keeps a history on disk.
     pub history: bool,
@@ -205,6 +209,8 @@ pub struct Daemon {
     pub(crate) busy: crate::adoption::Busy,
     /// Ticks since the daemon started.
     pub(crate) ticks: u64,
+    /// When each leaf last had its lost shell started again.
+    pub(crate) revived: crate::revive::Revived,
 }
 
 /// Starts the daemon and serves it until the socket closes. A daemon that
@@ -271,6 +277,7 @@ pub fn run(paths: Paths) -> Result<()> {
         loops: BTreeMap::new(),
         busy: crate::adoption::Busy::default(),
         ticks: 0,
+        revived: BTreeMap::new(),
         legacy: Vec::new(),
         config: twyx_core::config::load(&config_file).unwrap_or_else(|error| {
             eprintln!("twyx daemon: {error}");
@@ -297,6 +304,7 @@ pub fn run(paths: Paths) -> Result<()> {
     }
     daemon.restore_loops();
     daemon.reconcile();
+    daemon.revive_shells();
     daemon.save();
     spawn_ticker(events.clone())?;
     spawn_acceptor(listener, events)?;
@@ -418,6 +426,7 @@ impl Daemon {
                     screen,
                     launch: pane.launch,
                     cwd: pane.cwd,
+                    last_cwd: pane.last_cwd,
                     title: pane.title,
                     history: pane.history,
                     workspace: pane.workspace,
@@ -532,6 +541,7 @@ impl Daemon {
                     id: *id,
                     workspace: pane.workspace,
                     cwd: pane.cwd.clone(),
+                    last_cwd: pane.last_cwd.clone(),
                     spawn_worktree: pane.spawn_worktree,
                     env: pane.env.clone(),
                     launch: pane.launch.clone(),
@@ -561,6 +571,7 @@ impl Daemon {
             id: PaneId::from_raw(0),
             workspace: pane.workspace,
             cwd: pane.cwd.clone(),
+            last_cwd: None,
             spawn_worktree: pane.spawn_worktree,
             env: pane.env.clone(),
             launch: pane.launch.clone(),
@@ -613,6 +624,7 @@ impl Daemon {
                     self.check_deadlines();
                     self.retry_busy();
                     self.kill_overdue();
+                    self.look_for_directories();
                     self.ticks += 1;
                     if self.ticks.is_multiple_of(60) {
                         crate::logs::trim(&self.paths.daemon_log());
@@ -624,6 +636,7 @@ impl Daemon {
                 self.settle_inbox();
                 self.send_overview();
             }
+
             for (out, message) in self.outbox.take() {
                 let _ = out.send(message);
             }
@@ -1336,6 +1349,10 @@ impl Daemon {
             self.pane_ended(pane);
             self.check_gone(pane);
             self.ship_gone(pane);
+            // A shell comes back in its leaf, its output above.
+            if self.revive(pane, false) {
+                return;
+            }
             // A holder that went without an exit status crashed or was killed.
             if self.panes.contains_key(&pane) {
                 self.raise(pane, twyx_core::inbox::Reason::Failed);
@@ -1378,7 +1395,8 @@ impl Daemon {
             Signal::PromptMark(mark) => self.terminal(pane, Terminal::Mark(mark)),
             Signal::Foreground { pid, name } => self.foreground(pane, pid, &name),
             Signal::Screen(found) => self.screen(pane, found),
-            Signal::WorkingDirectory(_) | Signal::Link(_) => {}
+            Signal::WorkingDirectory(url) => self.working_directory(pane, &url),
+            Signal::Link(_) => {}
         }
     }
 

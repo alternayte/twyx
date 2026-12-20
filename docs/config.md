@@ -27,7 +27,7 @@ accent = "#c8401c"
 
 ## `[history]`
 
-Each pane keeps its screen and scrollback on disk, so they survive a crash, a power loss and a host restart. A pane that ended shows its history, and "Run again" puts it above the new run. Closing a pane deletes its history, and `twyx history purge` deletes all of it. The files are in `~/.local/state/twyx/history`, readable only by you.
+Each pane keeps its screen and scrollback on disk, so they survive a crash, a power loss and a host restart. A shell pane whose process is gone, after a restart or a crash, starts again by itself with its history above, in the directory the shell was last in. twyx learns that directory from OSC 7 when the shell sends it, and on Linux from the system. A command pane that ended shows its history, and "Run again" puts it above the new run; a shell that ran an agent keeps its offer to resume the agent. Closing a pane deletes its history, and `twyx history purge` deletes all of it. The files are in `~/.local/state/twyx/history`, readable only by you.
 
 | Key | Values | Default |
 |---|---|---|
