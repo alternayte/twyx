@@ -14,7 +14,7 @@ use twyx_core::layout::Axis;
 use twyx_protocol::client::{
     FromDaemon, Launch, MAJOR, MINOR, PaneState, Place, ServerHello, ToDaemon,
 };
-use twyx_protocol::holder::{CopyAction, PaneColours};
+use twyx_protocol::holder::{CopyAction, PaneColours, ToHolder};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 use twyx_protocol::wire;
 
@@ -1565,4 +1565,144 @@ fn copy_mode_stays_open_while_another_client_has_it_open() {
     second.wait_until("the pane back at its live screen", |c| {
         c.scrolled_up(pane) == 0
     });
+}
+
+/// A holder from an older build that outlived an upgrade, which welcomes
+/// the daemon at holder protocol `minor` and hands the test every message
+/// the daemon sends it.
+fn old_holder(sandbox: &Sandbox, pane: u64, minor: u16) -> std::sync::mpsc::Receiver<ToHolder> {
+    use std::os::unix::net::UnixListener;
+    use twyx_protocol::grid::{Cell, Cursor, CursorShape, Modes, Row, Screen, Snapshot, Viewport};
+    use twyx_protocol::holder::{FromHolder, Welcome};
+    std::fs::create_dir_all(sandbox.panes_dir()).expect("create the panes directory");
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(pane)));
+    let listener = UnixListener::bind(&socket).expect("listen as an old holder");
+    let (cols, rows) = (20, 4);
+    let snapshot = wire::encode_body(&Snapshot {
+        seq: 1,
+        screen: Screen {
+            cols,
+            rows,
+            cursor: Cursor {
+                col: 0,
+                row: 0,
+                shape: CursorShape::Block,
+                visible: true,
+            },
+            modes: Modes::default(),
+            title: String::new(),
+        },
+        rows: (0..rows)
+            .map(|_| Row {
+                cells: vec![Cell::blank(); usize::from(cols)],
+            })
+            .collect(),
+        links: Vec::new(),
+        scrollback: 0,
+        viewport: Viewport::default(),
+    })
+    .expect("encode a snapshot");
+    let (heard, hear) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+            let Ok(Some(ToHolder::Hello(_))) = wire::read::<ToHolder>(&mut reader) else {
+                continue;
+            };
+            let welcome = FromHolder::Welcome(Welcome {
+                major: twyx_protocol::holder::MAJOR,
+                minor,
+                pane,
+                build: "an-older-build".to_owned(),
+                snapshot: snapshot.clone(),
+            });
+            if wire::write(&mut writer, &welcome).is_err() {
+                continue;
+            }
+            while let Ok(Some(message)) = wire::read::<ToHolder>(&mut reader) {
+                if heard.send(message).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    hear
+}
+
+/// What the holder heard up to and including its first key.
+fn heard_until_input(hear: &std::sync::mpsc::Receiver<ToHolder>) -> Vec<ToHolder> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut heard = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let message = hear
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("no key reached the holder: {heard:?}"));
+        let input = matches!(message, ToHolder::Input(InputEvent::Key(_)));
+        heard.push(message);
+        if input {
+            return heard;
+        }
+    }
+}
+
+fn key(ch: char) -> InputEvent {
+    InputEvent::Key(KeyEvent::press(KeyCode::Char(ch), Modifiers::empty()))
+}
+
+#[test]
+fn a_holder_before_minor_7_is_not_scrolled_and_gets_what_a_script_sends_as_input() {
+    let mut sandbox = Sandbox::new("oldscroll");
+    let pane = 7;
+    let hear = old_holder(&sandbox, pane, 6);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    focus_pane(&mut client, pane);
+    settle(&mut client);
+    for message in [
+        ToDaemon::Scroll { pane, lines: -3 },
+        ToDaemon::Copy(CopyAction::Enter),
+        ToDaemon::SendToPane {
+            pane,
+            input: vec![key('s')],
+        },
+    ] {
+        client.send(&message).expect("send");
+    }
+    let heard = heard_until_input(&hear);
+    assert!(
+        !heard
+            .iter()
+            .any(|message| matches!(message, ToHolder::Scroll { .. } | ToHolder::Scripted(_))),
+        "{heard:?}"
+    );
+    assert!(
+        heard.contains(&ToHolder::Copy(CopyAction::Enter)),
+        "{heard:?}"
+    );
+    assert_eq!(heard.last(), Some(&ToHolder::Input(key('s'))));
+}
+
+#[test]
+fn a_holder_before_minor_1_gets_no_copy_mode() {
+    let mut sandbox = Sandbox::new("oldcopy");
+    let pane = 7;
+    let hear = old_holder(&sandbox, pane, 0);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    focus_pane(&mut client, pane);
+    settle(&mut client);
+    client
+        .send(&ToDaemon::Copy(CopyAction::Enter))
+        .expect("open copy mode");
+    client.type_text("k");
+    let heard = heard_until_input(&hear);
+    assert!(
+        !heard
+            .iter()
+            .any(|message| matches!(message, ToHolder::Copy(_))),
+        "{heard:?}"
+    );
 }
