@@ -302,20 +302,14 @@ impl Mouse {
                 .map(|_| input(InputEvent::Key(KeyEvent::press(code, Modifiers::empty()))))
                 .collect();
         }
-        // Down at the live screen, or up at the top of the history, has
-        // nowhere to go.
-        let at_end = if up {
-            view.viewport.up >= view.scrollback
-        } else {
-            view.viewport.up == 0
-        };
-        if at_end {
+        // A pane whose holder is gone has no history to scroll.
+        if !running {
             return Vec::new();
         }
         if !self.targets {
             // The old way: copy mode, which shows in the status bar and
-            // closes with its keys.
-            return if running && up {
+            // closes with its keys; only up into a history there is.
+            return if up && view.viewport.up < view.scrollback {
                 vec![
                     Action::OpenCopy,
                     Action::Send(ToDaemon::Copy(CopyAction::Scroll(lines))),
@@ -324,6 +318,10 @@ impl Mouse {
                 Vec::new()
             };
         }
+        // The holder knows where the viewport is and stops it at either
+        // end; down at the live screen moves nothing there. The viewport
+        // here is only as new as the pane's last frame, and a burst of
+        // notches, up then down, comes before the next one.
         vec![Action::Send(ToDaemon::Scroll { pane, lines })]
     }
 }
@@ -516,19 +514,29 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_down_at_the_live_screen_does_nothing() {
+    fn every_notch_reaches_the_holder_which_stops_the_viewport_at_either_end() {
+        // The viewport here is only as new as the pane's last frame: a burst
+        // of notches, up then down, all come before the next one, so none
+        // is dropped on what that frame said.
         let mut two = Two::new(shell());
         let mouse = Mouse::default();
-        assert_eq!(two.wheel(&mouse, false, LEFT), []);
-        two.views[0].viewport.up = 5;
+        assert_eq!(two.wheel(&mouse, true, LEFT), scroll(1, -3));
         assert_eq!(two.wheel(&mouse, false, LEFT), scroll(1, 3));
-        // Up at the top of the history has nowhere to go either.
         two.views[0].viewport.up = 100;
-        assert_eq!(two.wheel(&mouse, true, LEFT), []);
-        let mut empty = Two::new(View::new(8, 2));
-        assert_eq!(empty.wheel(&mouse, true, LEFT), []);
-        empty.views[0].scrollback = 1;
+        assert_eq!(two.wheel(&mouse, true, LEFT), scroll(1, -3));
+        let empty = Two::new(View::new(8, 2));
         assert_eq!(empty.wheel(&mouse, true, LEFT), scroll(1, -3));
+    }
+
+    #[test]
+    fn copy_mode_from_a_daemon_before_minor_18_opens_only_up_into_history() {
+        let old = Mouse::new(3, false);
+        let mut two = Two::new(shell());
+        two.views[1].viewport.up = 100;
+        assert_eq!(two.wheel(&old, true, RIGHT), []);
+        two.views[1] = View::new(8, 2);
+        assert_eq!(two.wheel(&old, true, RIGHT), []);
+        assert_eq!(two.wheel(&old, false, RIGHT), []);
     }
 
     #[test]
@@ -593,8 +601,9 @@ mod tests {
         let mut two = Two::new(shell());
         two.states[0] = PaneState::Lost;
         let mouse = Mouse::default();
-        // The daemon drops the scroll of a pane with no holder.
-        assert_eq!(two.wheel(&mouse, true, LEFT), scroll(1, -3));
+        // No holder keeps its history.
+        assert_eq!(two.wheel(&mouse, true, LEFT), []);
+        assert_eq!(two.wheel(&mouse, false, LEFT), []);
         two.views[0].modes.alt_screen = true;
         assert_eq!(two.wheel(&mouse, true, LEFT), []);
         two.views[0].modes.mouse = MouseMode::Click;
