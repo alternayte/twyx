@@ -628,7 +628,9 @@ fn ss3(rest: &[u8]) -> Step {
         b'F' => KeyCode::End,
         b'M' => KeyCode::Enter,
         b'P'..=b'S' => KeyCode::F(1 + last - b'P'),
-        0x40..=0x7e => return Step::Done(None, 2),
+        // No key a terminal sends: the Escape key, then `O` and the next
+        // key typed fast after it, as in vim's `esc O`.
+        0x40..=0x7e => return Step::Done(Some(key(KeyCode::Esc, KeyModifiers::NONE)), 0),
         // Not an SS3 key: ESC O was Alt with O.
         _ => {
             return Step::Done(
@@ -647,6 +649,11 @@ fn ss3(rest: &[u8]) -> Step {
 fn csi(rest: &[u8]) -> Step {
     if rest.len() == 1 {
         return Step::Partial(Wait::Introducer);
+    }
+    // A final byte straight after `[` that ends no key a terminal sends:
+    // the Escape key, then `[` and the next key typed fast after it.
+    if matches!(rest[1], 0x40..=0x7e) && !b"ABCDEFGHIMOPQRSZ[".contains(&rest[1]) {
+        return Step::Done(Some(key(KeyCode::Esc, KeyModifiers::NONE)), 0);
     }
     // The old X10 mouse: `CSI M` and three bytes of button and cell.
     if rest[1] == b'M' {
@@ -1061,6 +1068,40 @@ mod tests {
         assert_eq!(
             events,
             vec![press(KeyCode::Char('j'), KeyModifiers::CONTROL)]
+        );
+    }
+
+    #[test]
+    fn escape_typed_fast_before_o_or_a_bracket_is_never_lost() {
+        // `esc O h` or `esc [ a` in vim, typed fast or sent by a remapped
+        // key: no key a terminal sends, so the Escape key and the keys.
+        let shift = |ch| press(KeyCode::Char(ch), KeyModifiers::SHIFT);
+        let esc = press(KeyCode::Esc, KeyModifiers::NONE);
+        for (bytes, keys) in [
+            (&b"\x1bOh"[..], vec![esc.clone(), shift('O'), char('h')]),
+            (b"\x1bOhello", {
+                let mut keys = vec![esc.clone(), shift('O')];
+                keys.extend("hello".chars().map(char));
+                keys
+            }),
+            (b"\x1b[a", vec![esc.clone(), char('['), char('a')]),
+            (
+                b"\x1b[x:",
+                vec![esc.clone(), char('['), char('x'), char(':')],
+            ),
+        ] {
+            assert_eq!(events(bytes), keys, "{bytes:?}");
+            for (at, split) in split_everywhere(bytes).into_iter().enumerate() {
+                assert_eq!(split, keys, "{bytes:?} split at {}", at + 1);
+            }
+        }
+        // The keys terminals do send still are.
+        assert_eq!(
+            events(b"\x1bOA\x1b[B"),
+            vec![
+                press(KeyCode::Up, KeyModifiers::NONE),
+                press(KeyCode::Down, KeyModifiers::NONE)
+            ]
         );
     }
 
