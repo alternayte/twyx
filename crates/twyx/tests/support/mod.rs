@@ -15,7 +15,7 @@ use twyx_protocol::client::{
     ClientHello, FromDaemon, Launch, MAJOR, MINOR, PaneInfo, Place, ServerHello, ToDaemon,
     WorkspaceInfo,
 };
-use twyx_protocol::grid::{Frame, Snapshot};
+use twyx_protocol::grid::{Frame, Snapshot, Viewport};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 use twyx_protocol::wire;
 
@@ -117,6 +117,8 @@ pub struct Client {
     pub writer: UnixStream,
     pub hello: ServerHello,
     pub screens: HashMap<u64, Vec<Vec<String>>>,
+    /// Where each pane's viewport is, as its last frame said.
+    pub viewports: HashMap<u64, Viewport>,
     pub panes: HashMap<u64, PaneInfo>,
     pub workspace: Option<WorkspaceInfo>,
     pub tab: Option<u64>,
@@ -164,6 +166,7 @@ impl Client {
                 legacy: Vec::new(),
             },
             screens: HashMap::new(),
+            viewports: HashMap::new(),
             panes: HashMap::new(),
             workspace: None,
             tab: None,
@@ -238,9 +241,11 @@ impl Client {
                     .map(|row| row.cells.into_iter().map(|cell| cell.text).collect())
                     .collect();
                 self.screens.insert(*pane, rows);
+                self.viewports.insert(*pane, snapshot.viewport);
             }
             FromDaemon::Frame { pane, body, .. } => {
                 let frame: Frame = wire::decode_body(body).expect("decode a frame");
+                self.viewports.insert(*pane, frame.viewport);
                 let cols = frame.screen.cols as usize;
                 let rows = frame.screen.rows as usize;
                 let screen = self
@@ -315,6 +320,11 @@ impl Client {
             ))))
             .expect("send input");
         }
+    }
+
+    /// Lines the pane's viewport is up from its live screen.
+    pub fn scrolled_up(&self, pane: u64) -> u32 {
+        self.viewports.get(&pane).map_or(0, |viewport| viewport.up)
     }
 
     pub fn wait_until(&mut self, what: &str, mut done: impl FnMut(&Client) -> bool) {

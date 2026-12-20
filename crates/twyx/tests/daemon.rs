@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use twyx_core::keys::CopyMotion;
 use twyx_core::layout::Axis;
 use twyx_protocol::client::{
     FromDaemon, Launch, MAJOR, MINOR, PaneState, Place, ServerHello, ToDaemon,
 };
-use twyx_protocol::holder::PaneColours;
+use twyx_protocol::holder::{CopyAction, PaneColours};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 use twyx_protocol::wire;
 
@@ -1218,6 +1219,114 @@ fn moving_focus_between_panes_tells_both_panes() {
         .send(&ToDaemon::Input(InputEvent::Focus(false)))
         .expect("lose focus");
     client.wait_for_text(first, "^[[O^[[I^[[O");
+}
+
+#[test]
+fn the_wheel_scrolls_a_pane_without_the_focus_and_typing_into_it_brings_it_back() {
+    let mut sandbox = Sandbox::new("wheel");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let numbers = sh("seq 1 100; exec cat");
+    let left = new_pane_at(&mut client, &cwd, numbers, Place::Split(Axis::Row));
+    client.wait_for_text(left, "100");
+    let right = new_pane_at(&mut client, &cwd, sh("exec cat"), Place::Split(Axis::Row));
+
+    // The right pane has the focus; the wheel scrolls the left one.
+    client
+        .send(&ToDaemon::Scroll {
+            pane: left,
+            lines: -10,
+        })
+        .expect("scroll");
+    client.wait_until("the left pane scrolled", |c| c.scrolled_up(left) == 10);
+    assert!(!client.text(left).contains("100"), "{}", client.text(left));
+
+    // Keys go to the focused pane and leave the scrolled one as it is.
+    client.type_text("right-keys");
+    client.wait_for_text(right, "right-keys");
+    settle(&mut client);
+    assert_eq!(client.scrolled_up(left), 10);
+
+    // Down past the bottom stops at the live screen.
+    client
+        .send(&ToDaemon::Scroll {
+            pane: left,
+            lines: 30,
+        })
+        .expect("scroll down");
+    client.wait_until("the left pane at the bottom", |c| c.scrolled_up(left) == 0);
+
+    // A key sent to the pane under the pointer brings its viewport back.
+    client
+        .send(&ToDaemon::Scroll {
+            pane: left,
+            lines: -5,
+        })
+        .expect("scroll");
+    client.wait_until("the left pane scrolled", |c| c.scrolled_up(left) == 5);
+    client
+        .send(&ToDaemon::InputTo {
+            pane: left,
+            event: InputEvent::Key(KeyEvent::press(KeyCode::Char('z'), Modifiers::empty())),
+        })
+        .expect("a key for the left pane");
+    client.wait_until("the left pane back at the bottom", |c| {
+        c.scrolled_up(left) == 0
+    });
+    client.wait_for_text(left, "z");
+    assert!(!client.text(right).contains('z'));
+}
+
+#[test]
+fn a_client_that_goes_away_leaves_no_pane_in_copy_mode_or_scrolled() {
+    let mut sandbox = Sandbox::new("copygone");
+    sandbox.start();
+    let mut first = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let copied = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(copied, "100");
+    let scrolled = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(scrolled, "100");
+    first
+        .send(&ToDaemon::Scroll {
+            pane: scrolled,
+            lines: -10,
+        })
+        .expect("scroll");
+    focus_pane(&mut first, copied);
+    first
+        .send(&ToDaemon::Copy(CopyAction::Enter))
+        .expect("open copy mode");
+    first
+        .send(&ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
+        .expect("move up a page");
+    first.wait_until("both panes up in their history", |c| {
+        c.scrolled_up(copied) > 0 && c.scrolled_up(scrolled) == 10
+    });
+    drop(first);
+
+    let mut next = sandbox.connect(80, 12);
+    next.wait_until("both panes at their live screens", |c| {
+        c.screens.contains_key(&copied)
+            && c.screens.contains_key(&scrolled)
+            && c.scrolled_up(copied) == 0
+            && c.scrolled_up(scrolled) == 0
+    });
+    // Copy mode is closed: a key reaches the program again.
+    focus_pane(&mut next, copied);
+    next.type_text("after");
+    next.wait_for_text(copied, "after");
 }
 
 /// Reads every message the daemon sent before it handled a sync.
