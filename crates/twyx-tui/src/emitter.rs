@@ -8,7 +8,7 @@ use std::io::Write;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 
-use twyx_protocol::grid::{Attrs, Cell, Colour, Cursor, Underline};
+use twyx_protocol::grid::{Attrs, Cell, Colour, Cursor, CursorShape, Underline};
 
 /// What the outer terminal said it can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,10 +64,17 @@ impl Grid {
 pub struct Emitter<W: Write> {
     out: W,
     capabilities: Capabilities,
+    /// The frame being built; it reaches the terminal in one write.
+    frame: Vec<u8>,
     current: String,
     /// The grid on screen now; `None` until the first draw and after a
     /// resize, when every row is drawn again.
     shown: Option<Grid>,
+    /// The cursor shape last set on the terminal, if any was.
+    shape: Option<CursorShape>,
+    /// Whether the terminal's own window title is saved on its title stack,
+    /// to be put back on leave.
+    title_saved: bool,
 }
 
 impl<W: Write> std::fmt::Debug for Emitter<W> {
@@ -75,6 +82,7 @@ impl<W: Write> std::fmt::Debug for Emitter<W> {
         f.debug_struct("Emitter")
             .field("capabilities", &self.capabilities)
             .field("attributes", &self.current)
+            .field("shape", &self.shape)
             .finish_non_exhaustive()
     }
 }
@@ -84,8 +92,11 @@ impl<W: Write> Emitter<W> {
         Self {
             out,
             capabilities,
+            frame: Vec::new(),
             current: String::new(),
             shown: None,
+            shape: None,
+            title_saved: false,
         }
     }
 
@@ -103,16 +114,16 @@ impl<W: Write> Emitter<W> {
     }
 
     /// Draws the rows that differ from the grid on screen.
+    ///
+    /// The whole frame goes to the terminal in one write, inside a
+    /// synchronized update where the terminal has them, with the cursor
+    /// hidden until the frame is done; so a terminal never shows half a
+    /// frame, a cleared screen or the cursor passing over the rows.
     pub fn draw(&mut self, grid: &Grid) -> Result<()> {
         let shown = self.shown.take();
         let redraw = shown
             .as_ref()
             .is_none_or(|shown| (shown.cols, shown.rows) != (grid.cols, grid.rows));
-        if redraw {
-            // A stale screen from before a resize or a detach can hold anything.
-            write!(self.out, "\x1b[0m\x1b[H\x1b[2J").context("clear the screen")?;
-            self.current.clear();
-        }
         let rows: Vec<usize> = (0..usize::from(grid.rows))
             .filter(|row| {
                 redraw
@@ -124,29 +135,48 @@ impl<W: Write> Emitter<W> {
         let cursor_moved = shown
             .as_ref()
             .is_none_or(|shown| shown.cursor != grid.cursor);
-        if rows.is_empty() && !cursor_moved {
-            self.shown = Some(grid.clone());
-            return self.out.flush().context("flush the frame");
+        if !redraw && rows.is_empty() && !cursor_moved {
+            self.shown = shown;
+            return Ok(());
         }
 
+        self.frame.clear();
+        if !self.title_saved {
+            // The window title twyx sets goes back to the terminal's own on
+            // leave. A terminal without a title stack ignores this.
+            self.frame.extend_from_slice(b"\x1b[22;0t");
+            self.title_saved = true;
+        }
         let sync = self.capabilities.synchronized_output;
         if sync {
-            write!(self.out, "\x1b[?2026h").context("begin synchronized output")?;
+            self.frame.extend_from_slice(b"\x1b[?2026h");
+        }
+        self.frame.extend_from_slice(b"\x1b[?25l");
+        if redraw {
+            // A stale screen from before a resize or a detach can hold
+            // anything. Inside the synchronized update, the terminal shows
+            // the new frame and never the empty screen.
+            self.frame.extend_from_slice(b"\x1b[0m\x1b[H\x1b[2J");
+            self.current.clear();
         }
         for row in rows {
-            self.draw_row(grid, row)?;
+            self.draw_row(grid, row);
         }
-        self.draw_cursor(grid)?;
+        self.draw_cursor(grid);
         if sync {
-            write!(self.out, "\x1b[?2026l").context("end synchronized output")?;
+            self.frame.extend_from_slice(b"\x1b[?2026l");
         }
+        self.out.write_all(&self.frame).context("write the frame")?;
+        self.out.flush().context("flush the frame")?;
+        // Only a frame that reached the terminal is on screen; after a failed
+        // write the next draw starts again from a clear screen.
         self.shown = Some(grid.clone());
-        self.out.flush().context("flush the frame")
+        Ok(())
     }
 
-    fn draw_row(&mut self, grid: &Grid, row: usize) -> Result<()> {
+    fn draw_row(&mut self, grid: &Grid, row: usize) {
         let Some(cells) = grid.cells.get(row) else {
-            return Ok(());
+            return;
         };
         let limit = cells.len();
         let mut col = 0;
@@ -168,17 +198,16 @@ impl<W: Write> Emitter<W> {
                 end += 1;
             }
 
-            write!(self.out, "\x1b[{};{}H", row + 1, col + 1).context("position the cursor")?;
+            // Writing into a frame buffer cannot fail.
+            let _ = write!(self.frame, "\x1b[{};{}H", row + 1, col + 1);
 
             if let Some(target) = link {
-                write!(self.out, "\x1b]8;;{target}\x1b\\").context("open a link")?;
+                let _ = write!(self.frame, "\x1b]8;;{target}\x1b\\");
             }
 
             let sgr = sgr(cell);
             if sgr != self.current {
-                self.out
-                    .write_all(sgr.as_bytes())
-                    .context("set the attributes")?;
+                self.frame.extend_from_slice(sgr.as_bytes());
                 self.current.clone_from(&sgr);
             }
 
@@ -188,46 +217,57 @@ impl<W: Write> Emitter<W> {
                 let cut =
                     at + 1 == limit && cells.get(at + 1).is_some_and(|next| next.text.is_empty());
                 if cell.attrs.contains(Attrs::HIDDEN) || cut {
-                    self.out.write_all(b" ").context("write a blank cell")?;
+                    self.frame.push(b' ');
                 } else {
-                    self.out
-                        .write_all(cell.text.as_bytes())
-                        .context("write a cell")?;
+                    self.frame.extend_from_slice(cell.text.as_bytes());
                 }
             }
 
             if link.is_some() {
-                self.out
-                    .write_all(b"\x1b]8;;\x1b\\")
-                    .context("close a link")?;
+                self.frame.extend_from_slice(b"\x1b]8;;\x1b\\");
             }
             col = end;
         }
-        Ok(())
     }
 
-    fn draw_cursor(&mut self, grid: &Grid) -> Result<()> {
+    /// Places the cursor and shows it, where the grid has a visible one;
+    /// the frame started with it hidden. The shape is set only when it
+    /// changes, so the terminal keeps the user's blink setting until a pane
+    /// asks for another shape.
+    fn draw_cursor(&mut self, grid: &Grid) {
         let Some(cursor) = grid
             .cursor
             .filter(|cursor| cursor.visible && cursor.row < grid.rows && cursor.col < grid.cols)
         else {
-            return self.out.write_all(b"\x1b[?25l").context("hide the cursor");
+            return;
         };
-        write!(
-            self.out,
-            "\x1b[{};{}H\x1b[{} q\x1b[?25h",
+        if self.shape != Some(cursor.shape) {
+            let _ = write!(self.frame, "\x1b[{} q", cursor.shape.decscusr());
+            self.shape = Some(cursor.shape);
+        }
+        let _ = write!(
+            self.frame,
+            "\x1b[{};{}H\x1b[?25h",
             cursor.row + 1,
-            cursor.col + 1,
-            cursor.shape.decscusr()
-        )
-        .context("place the cursor")
+            cursor.col + 1
+        );
     }
 
-    /// Puts the terminal back the way it was found.
+    /// Puts the terminal back the way it was found: plain attributes, the
+    /// user's own cursor shown, and the window title from before twyx.
+    /// The next draw starts again from a clear screen.
     pub fn leave(&mut self) -> Result<()> {
+        self.frame.clear();
+        self.frame.extend_from_slice(b"\x1b[0m\x1b[0 q\x1b[?25h");
+        if std::mem::take(&mut self.title_saved) {
+            self.frame.extend_from_slice(b"\x1b[23;0t");
+        }
+        self.current.clear();
+        self.shown = None;
+        self.shape = None;
         self.out
-            .write_all(b"\x1b[0m\x1b[?25h\x1b[?25h")
-            .context("restore the attributes")?;
+            .write_all(&self.frame)
+            .context("restore the terminal")?;
         self.out.flush().context("flush")
     }
 }
@@ -299,7 +339,6 @@ fn push_colour(sgr: &mut String, base: u8, colour: Colour, is_foreground: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use twyx_protocol::grid::CursorShape;
 
     fn grid(rows: &[&str]) -> Grid {
         let cols = rows
@@ -328,6 +367,27 @@ mod tests {
         String::from_utf8(emitter.writer()[before..].to_vec()).expect("utf8")
     }
 
+    /// A terminal that records each write it gets.
+    #[derive(Debug, Default)]
+    struct Writes(Vec<Vec<u8>>);
+
+    impl Write for Writes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn synchronized() -> Capabilities {
+        Capabilities {
+            synchronized_output: true,
+            ..Capabilities::default()
+        }
+    }
+
     #[test]
     fn a_draw_positions_each_run_absolutely() {
         let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
@@ -335,21 +395,98 @@ mod tests {
         assert!(bytes.contains("\x1b[H\x1b[2J"), "{bytes:?}");
         assert!(bytes.contains("\x1b[1;1H"), "{bytes:?}");
         assert!(bytes.contains("\x1b[2;1H"), "{bytes:?}");
-        assert!(bytes.ends_with("\x1b[1;1H\x1b[6 q\x1b[?25h"), "{bytes:?}");
+        assert!(bytes.ends_with("\x1b[6 q\x1b[1;1H\x1b[?25h"), "{bytes:?}");
     }
 
     #[test]
     fn synchronized_output_wraps_the_draw_when_the_terminal_supports_it() {
-        let mut emitter = Emitter::new(
-            Vec::new(),
-            Capabilities {
-                synchronized_output: true,
-                ..Capabilities::default()
-            },
-        );
+        let mut emitter = Emitter::new(Vec::new(), synchronized());
         let bytes = emit(&mut emitter, &grid(&["a"]));
         assert!(bytes.contains("\x1b[?2026h"), "{bytes:?}");
-        assert!(bytes.contains("\x1b[?2026l"), "{bytes:?}");
+        assert!(bytes.ends_with("\x1b[?2026l"), "{bytes:?}");
+    }
+
+    #[test]
+    fn a_redraw_clears_the_screen_inside_the_synchronized_update() {
+        let mut emitter = Emitter::new(Vec::new(), synchronized());
+        let bytes = emit(&mut emitter, &grid(&["a"]));
+        // The title is saved first; the clear waits for the update to open.
+        let bytes = bytes.strip_prefix("\x1b[22;0t").expect("the title saved");
+        assert!(bytes.starts_with("\x1b[?2026h\x1b[?25l"), "{bytes:?}");
+        assert!(
+            bytes.find("\x1b[2J") > bytes.find("\x1b[?2026h"),
+            "{bytes:?}"
+        );
+        emitter.invalidate();
+        let bytes = emit(&mut emitter, &grid(&["a"]));
+        assert!(
+            bytes.starts_with("\x1b[?2026h\x1b[?25l\x1b[0m\x1b[H\x1b[2J"),
+            "{bytes:?}"
+        );
+    }
+
+    #[test]
+    fn each_frame_reaches_the_terminal_in_one_write() {
+        let mut emitter = Emitter::new(Writes::default(), synchronized());
+        emitter.draw(&grid(&["ab", "cd", "ef"])).expect("draw");
+        assert_eq!(emitter.writer().0.len(), 1);
+        emitter.draw(&grid(&["ab", "cX", "eY"])).expect("draw");
+        assert_eq!(emitter.writer().0.len(), 2);
+        // Nothing changed: nothing written.
+        emitter.draw(&grid(&["ab", "cX", "eY"])).expect("draw");
+        assert_eq!(emitter.writer().0.len(), 2);
+    }
+
+    #[test]
+    fn the_cursor_is_hidden_while_a_frame_draws_and_shown_after() {
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        emit(&mut emitter, &grid(&["ab", "cd"]));
+        let bytes = emit(&mut emitter, &grid(&["ab", "cX"]));
+        assert!(bytes.starts_with("\x1b[?25l\x1b[2;1H"), "{bytes:?}");
+        assert!(bytes.ends_with("\x1b[1;1H\x1b[?25h"), "{bytes:?}");
+        let mut hidden = grid(&["ab", "cY"]);
+        hidden.cursor = None;
+        let bytes = emit(&mut emitter, &hidden);
+        assert!(bytes.starts_with("\x1b[?25l"), "{bytes:?}");
+        assert!(!bytes.contains("\x1b[?25h"), "{bytes:?}");
+    }
+
+    #[test]
+    fn the_cursor_shape_is_set_only_when_it_changes() {
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        let mut shown = grid(&["ab"]);
+        let bytes = emit(&mut emitter, &shown);
+        assert!(bytes.contains("\x1b[6 q"), "{bytes:?}");
+        shown.cursor = shown.cursor.map(|cursor| Cursor { col: 1, ..cursor });
+        let bytes = emit(&mut emitter, &shown);
+        assert!(!bytes.contains(" q"), "{bytes:?}");
+        shown.cursor = shown.cursor.map(|cursor| Cursor {
+            shape: CursorShape::BlinkingUnderline,
+            ..cursor
+        });
+        assert!(emit(&mut emitter, &shown).contains("\x1b[3 q"));
+        shown.cursor = shown.cursor.map(|cursor| Cursor {
+            shape: CursorShape::Default,
+            ..cursor
+        });
+        assert!(emit(&mut emitter, &shown).contains("\x1b[0 q"));
+    }
+
+    #[test]
+    fn leaving_restores_the_cursor_and_the_title_once() {
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        emit(&mut emitter, &grid(&["a"]));
+        let before = emitter.writer().len();
+        emitter.leave().expect("leave");
+        let bytes = String::from_utf8(emitter.writer()[before..].to_vec()).expect("utf8");
+        assert_eq!(bytes, "\x1b[0m\x1b[0 q\x1b[?25h\x1b[23;0t");
+        // Back again: the title is saved again and the shape set again.
+        let bytes = emit(&mut emitter, &grid(&["a"]));
+        assert!(bytes.starts_with("\x1b[22;0t"), "{bytes:?}");
+        assert!(
+            bytes.contains("\x1b[2J") && bytes.contains("\x1b[6 q"),
+            "{bytes:?}"
+        );
     }
 
     #[test]
@@ -357,8 +494,9 @@ mod tests {
         let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
         emit(&mut emitter, &grid(&["ab", "cd"]));
         let bytes = emit(&mut emitter, &grid(&["ab", "cX"]));
-        // The first write is the changed row, not the whole screen.
-        assert!(bytes.starts_with("\x1b[2;1H"), "{bytes:?}");
+        // The first row drawn is the changed one, not the whole screen.
+        assert!(bytes.starts_with("\x1b[?25l\x1b[2;1H"), "{bytes:?}");
+        assert!(!bytes.contains("\x1b[1;1Hab"), "{bytes:?}");
         assert!(!bytes.contains("\x1b[2J"), "{bytes:?}");
         assert_eq!(emit(&mut emitter, &grid(&["ab", "cX"])), "");
     }
