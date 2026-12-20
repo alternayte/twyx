@@ -155,11 +155,16 @@ impl Daemon {
             }
             // A holder from a build too old to adopt keeps running; the user
             // decides when it goes.
-            Adoption::Legacy(legacy) => self.legacy.push(LegacyHolder {
-                socket: socket.to_string_lossy().into_owned(),
-                major: legacy.major,
-                pid: legacy.pid,
-            }),
+            Adoption::Legacy(legacy) => {
+                self.legacy.push(LegacyHolder {
+                    socket: socket.to_string_lossy().into_owned(),
+                    major: legacy.major,
+                    pid: legacy.pid,
+                });
+                if late {
+                    self.settle_unanswered(pane);
+                }
+            }
             // A holder that is stopped or stuck is alive: its socket stays.
             Adoption::Busy => {
                 eprintln!("twyx daemon: the holder of pane {pane} did not answer; asking again");
@@ -177,10 +182,24 @@ impl Daemon {
             Adoption::Gone => {
                 let _ = std::fs::remove_file(&socket);
                 if late {
+                    self.settle_unanswered(pane);
                     self.revive(pane, false);
+                    if self.panes.contains_key(&pane) && self.leaf_of(pane).is_none() {
+                        // A leafless pane start-up kept for its holder goes.
+                        self.reconcile();
+                        self.broadcast_workspace();
+                    }
                 }
             }
         }
+    }
+
+    /// A pane whose holder did not answer at start-up, and that the daemon
+    /// cannot take over after all: its check run ends and its loop step is
+    /// lost, as start-up would have decided had the answer come in time.
+    fn settle_unanswered(&mut self, pane: PaneId) {
+        self.check_gone(pane);
+        self.loop_lost(pane);
     }
 
     fn link_holder(&mut self, pane: PaneId, link: HolderLink, welcome: Welcome, late: bool) {
@@ -192,6 +211,12 @@ impl Daemon {
             entry.cols = cols;
             entry.rows = rows;
             if late {
+                if self.leaf_of(pane).is_none() {
+                    // A leafless pane start-up kept for its holder goes in
+                    // the Recovered tab, as it would have at start-up.
+                    self.reconcile();
+                    self.broadcast_workspace();
+                }
                 self.came_back(pane, welcome.snapshot);
             }
             return;

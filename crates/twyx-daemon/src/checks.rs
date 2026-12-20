@@ -534,7 +534,8 @@ impl Daemon {
     }
 
     /// Follows the runs a previous daemon left running. A run whose pane
-    /// did not survive ends as cancelled.
+    /// did not survive ends as cancelled. One whose holder has not answered
+    /// yet is followed until it does, or turns out gone.
     pub(crate) fn restore_checks(&mut self) {
         let rows = match self.store.running_checks() {
             Ok(rows) => rows,
@@ -549,6 +550,7 @@ impl Daemon {
                 self.panes
                     .get(pane)
                     .is_some_and(|entry| entry.state == PaneState::Running)
+                    || self.busy.holders.contains_key(pane)
             });
             let deadline_ms = timeout_ms.map(|timeout| run.started_ms.saturating_add(timeout));
             let mut running = Running {
