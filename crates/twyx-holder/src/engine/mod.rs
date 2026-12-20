@@ -63,8 +63,16 @@ pub fn create_after(
     let Some(mut engine) = Engine::restore(geometry, answerback, &checkpoint, &log) else {
         return create(geometry, Box::new(std::io::sink()));
     };
-    engine.advance(DIVIDER);
+    run_again(&mut engine);
     Ok(engine)
+}
+
+/// Readies a restored engine for a new program: the old program's modes
+/// ended with it, so the new one starts on the main screen with plain keys,
+/// no mouse reports and a visible cursor, below a divider.
+fn run_again(engine: &mut Engine) {
+    engine.forget_program();
+    engine.advance(DIVIDER);
 }
 
 /// The line between a pane's old history and its new run.
@@ -108,5 +116,96 @@ impl Links {
                     .map(|target| (id as u32, target.clone()))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::Entry;
+    use twyx_protocol::grid::CursorShape;
+
+    const GEOMETRY: Geometry = Geometry {
+        cols: 30,
+        rows: 6,
+        scrollback_lines: 100,
+    };
+
+    /// An engine restored from a checkpoint taken before `before` and a log
+    /// that holds it, then readied for a new program.
+    fn ran_again(before: &[u8]) -> Engine {
+        let mut old = create(GEOMETRY, Box::new(std::io::sink())).expect("starts");
+        old.advance(b"$ nvim\r\n");
+        let checkpoint = old.encode_snapshot().expect("a checkpoint");
+        let mut engine = Engine::restore(
+            GEOMETRY,
+            Box::new(std::io::sink()),
+            &checkpoint,
+            &[Entry::Output(before.to_vec())],
+        )
+        .expect("restores");
+        run_again(&mut engine);
+        engine
+    }
+
+    #[test]
+    fn a_program_that_runs_again_starts_without_the_old_ones_modes() {
+        let mut engine = ran_again(
+            b"\x1b[?1049h\x1b[>1u\x1b[>31u\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?2004h\
+              \x1b[?1h\x1b=\x1b[?1004h\x1b[?5h\x1b[?25l\x1b[2;3r\x1b[6 q\x1b[4h\x1b[?2026h",
+        );
+        assert_eq!(engine.modes(), Modes::default());
+        assert!(!engine.holding());
+        let view = engine.view();
+        assert!(view.cursor.visible);
+        assert_eq!(view.cursor.shape, CursorShape::Default);
+        // The main screen came back, with the line before the old program
+        // and the divider under it.
+        let text: Vec<String> = view
+            .rows
+            .iter()
+            .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
+            .collect();
+        assert!(text.iter().any(|row| row.starts_with("$ nvim")), "{text:?}");
+        assert!(text.iter().any(|row| row.contains("ran again")), "{text:?}");
+    }
+
+    #[test]
+    fn a_shell_that_ran_again_keeps_its_old_lines_above_the_divider() {
+        let mut engine = ran_again(b"old-run-line\r\n$ ");
+        let text: Vec<String> = engine
+            .view()
+            .rows
+            .iter()
+            .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
+            .collect();
+        let old = text.iter().position(|row| row.starts_with("old-run-line"));
+        let divider = text.iter().position(|row| row.contains("ran again"));
+        assert!(
+            old.is_some() && divider.is_some() && old < divider,
+            "{text:?}"
+        );
+        assert!(text.iter().any(|row| row.starts_with("$ nvim")), "{text:?}");
+    }
+
+    #[test]
+    fn output_after_running_again_scrolls_into_scrollback() {
+        let mut engine = ran_again(b"\x1b[?1049h\x1b[2;3r\x1b[?6h");
+        let before = engine.scrollback();
+        for n in 0..20 {
+            engine.advance(format!("shell {n}\r\n").as_bytes());
+        }
+        assert!(
+            engine.scrollback() >= before + 14,
+            "{}",
+            engine.scrollback()
+        );
+        let view = engine.view();
+        let last: String = view.rows[4]
+            .cells
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert!(last.starts_with("shell 19"), "{last:?}");
     }
 }
