@@ -16,3 +16,4 @@ pub mod probe;
 pub mod reader;
 pub mod review;
 pub mod specimen;
+pub mod terminal;
