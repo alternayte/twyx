@@ -122,3 +122,33 @@ fn a_daemon_that_goes_away_leaves_no_pane_scrolled_or_in_copy_mode() {
         pane.text().iter().any(|line| line == "after")
     });
 }
+
+/// A key as a script sends it: it reaches the program and moves no viewport.
+fn scripted(pane: &mut Pane, code: KeyCode) {
+    let text = match code {
+        KeyCode::Char(ch) => Some(ch.to_string()),
+        _ => None,
+    };
+    pane.command(ToHolder::Scripted(InputEvent::Key(KeyEvent {
+        text,
+        ..KeyEvent::press(code, Modifiers::empty())
+    })));
+}
+
+#[test]
+fn a_pane_that_ends_while_scrolled_shows_its_live_screen_last() {
+    let dir = std::env::temp_dir();
+    let argv = ["sh", "-c", "seq 1 200; read line; echo ended"]
+        .map(str::to_owned)
+        .to_vec();
+    let mut pane = Pane::start(argv, &dir, COLS, ROWS);
+    pane.wait_for("the numbers", || {
+        pane.text().iter().any(|line| line == "200")
+    });
+    scroll(&mut pane, -20, 20);
+    // No hand types after the end to bring the viewport back.
+    scripted(&mut pane, KeyCode::Enter);
+    pane.wait_for("the final screen at the live screen", || {
+        pane.viewport().up == 0 && pane.text().iter().any(|line| line == "ended")
+    });
+}

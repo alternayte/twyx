@@ -423,12 +423,18 @@ impl<'a> Scene<'a> {
 
     /// Where a pane's viewport is while it is scrolled back into its
     /// history, for its frame: the lines it is up from the live screen,
-    /// and the lines of history there are. Empty at the live screen.
+    /// and the lines of history there are. Empty at the live screen, and
+    /// for a pane that ended: no holder scrolls its history any more.
     fn badge(&self, placed: &Placed) -> String {
         let Some(view) = placed
             .leaf
             .terminal()
             .filter(|_| placed.content)
+            .filter(|pane| {
+                self.panes
+                    .get(&pane.raw())
+                    .is_some_and(|info| info.state == PaneState::Running)
+            })
             .and_then(|pane| self.views.get(&pane.raw()))
         else {
             return String::new();
@@ -957,6 +963,22 @@ mod tests {
         assert!(rows[5].contains("NORMAL"), "no mode opens: {:?}", rows[5]);
         // At the live screen the frame says nothing.
         let rows = screen(40, 6, 40, 1, [PaneState::Running, PaneState::Running]);
+        assert!(!rows[1].contains('['), "{:?}", rows[1]);
+    }
+
+    #[test]
+    fn a_pane_whose_holder_is_gone_shows_no_place_in_a_history() {
+        let mut scrolled = view(&["left", "wide"], 18, 2);
+        scrolled.viewport.up = 9;
+        scrolled.scrollback = 475;
+        let rows = texts(
+            &Two {
+                views: [scrolled, view(&["right"], 18, 2)],
+                states: [PaneState::Lost, PaneState::Running],
+                ..Two::default()
+            }
+            .compose(40, 6, 40, 1),
+        );
         assert!(!rows[1].contains('['), "{:?}", rows[1]);
     }
 

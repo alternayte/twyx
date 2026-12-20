@@ -287,6 +287,11 @@ impl Core<'_> {
                 .is_some_and(|(_, drain)| self.closed || Instant::now() >= *drain)
                 && let Some((state, _)) = self.ending.take()
             {
+                // The final screen is the live one: nothing scrolls an
+                // ended pane's viewport back, or closes its copy mode.
+                if self.engine.in_copy_mode() || self.engine.scrolled() {
+                    self.engine.copy(CopyAction::Exit);
+                }
                 self.send(FromHolder::Exited(state.clone()));
                 self.exited = Some(state);
                 self.deadline = Some(Instant::now() + self.config.exit_grace);
