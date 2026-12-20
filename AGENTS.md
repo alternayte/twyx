@@ -15,6 +15,11 @@ It runs Neovim, shells and agent CLIs unmodified, locally or over SSH, with no a
 - `just bench` measures twyx against Zellij and Herdr when they are on PATH.
 - The Neovim conformance tests need Neovim 0.11 or later on PATH.
 
+## Release
+- To release, bump `version` in the root Cargo.toml in a `chore(release): X.Y.Z` commit and add the notes as `docs/releases/X.Y.Z.md`.
+- When that commit reaches main, the Release workflow builds it, tags it `vX.Y.Z` and publishes the release with those notes. It does nothing for a version that is already tagged.
+- Pushing a tag `vX.Y.Z` by hand releases that tag the same way.
+
 ## Stack rules
 - Rust stable in one Cargo workspace, not Go.
 - The terminal engine is libghostty-vt through libghostty-rs. Only twyx-holder touches the PTY and the engine.
