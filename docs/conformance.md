@@ -69,7 +69,7 @@ Local only, because they need credentials.
 | Pane history after a holder crash | `kill -9` a holder | the restored screen equals the last write, plus any recorded gap |
 | Restore after a host restart | restart the machine | layouts restore; shell panes run again in their last directory with their history above; command panes show as ended with history |
 | A shell survives its holder | `kill -9` a shell pane's holder | a new shell runs in the same leaf and directory, the old output above |
-| No pane stays in copy mode or scrolled back without a client | a client in copy mode goes away, the last client goes away, the daemon goes away | the next client finds every pane at its live screen and out of copy mode (`crates/twyx/tests/daemon.rs`, `crates/twyx-holder/tests/scroll.rs`) |
+| No pane stays in copy mode or scrolled back without a client | a client in copy mode goes away, the last client goes away, the daemon goes away; the focus moves while a client is in copy mode | the next client finds every pane at its live screen and out of copy mode; copy mode another client still has open stays open; Esc closes copy mode in the pane it opened in (`crates/twyx/tests/daemon.rs`, `crates/twyx-holder/tests/scroll.rs`) |
 
 ## Running the items
 

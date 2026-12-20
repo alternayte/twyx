@@ -1488,3 +1488,81 @@ fn a_shell_whose_stopped_holder_dies_comes_back_in_its_leaf() {
     sandbox.kill_holder(shell);
     wait_for_revived(&mut client, shell, &dir);
 }
+
+#[test]
+fn copy_mode_keys_reach_the_pane_it_opened_in_after_the_focus_moves() {
+    let mut sandbox = Sandbox::new("copyfocus");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let copied = new_pane_at(
+        &mut client,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(copied, "100");
+    let other = new_pane_at(&mut client, &cwd, sh("exec cat"), Place::Split(Axis::Row));
+    focus_pane(&mut client, copied);
+    client
+        .send(&ToDaemon::Copy(CopyAction::Enter))
+        .expect("open copy mode");
+    client
+        .send(&ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
+        .expect("move up a page");
+    client.wait_until("copy mode up in the history", |c| c.scrolled_up(copied) > 0);
+
+    // The focus moves without the client's keymap, as `twyx pane focus` or
+    // a jump to the inbox moves it; the client's Esc still closes copy mode
+    // where it is open.
+    focus_pane(&mut client, other);
+    client
+        .send(&ToDaemon::Copy(CopyAction::Exit))
+        .expect("close copy mode");
+    client.wait_until("the pane back at its live screen", |c| {
+        c.scrolled_up(copied) == 0
+    });
+    focus_pane(&mut client, copied);
+    client.type_text("after");
+    client.wait_for_text(copied, "after");
+    assert!(!client.text(other).contains("after"));
+}
+
+#[test]
+fn copy_mode_stays_open_while_another_client_has_it_open() {
+    let mut sandbox = Sandbox::new("copyshared");
+    sandbox.start();
+    let mut first = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let pane = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(pane, "100");
+    let mut second = sandbox.connect(80, 12);
+    focus_pane(&mut first, pane);
+    focus_pane(&mut second, pane);
+    for client in [&mut first, &mut second] {
+        client
+            .send(&ToDaemon::Copy(CopyAction::Enter))
+            .expect("open copy mode");
+        settle(client);
+    }
+    first
+        .send(&ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
+        .expect("move up a page");
+    second.wait_until("copy mode up in the history", |c| c.scrolled_up(pane) > 0);
+    let up = second.scrolled_up(pane);
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    settle(&mut second);
+    assert_eq!(second.scrolled_up(pane), up, "copy mode is still open");
+    second
+        .send(&ToDaemon::Copy(CopyAction::Exit))
+        .expect("close copy mode");
+    second.wait_until("the pane back at its live screen", |c| {
+        c.scrolled_up(pane) == 0
+    });
+}

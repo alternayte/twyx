@@ -1026,7 +1026,14 @@ impl Daemon {
                 }
             }
             ToDaemon::Copy(action) => {
-                let Some(pane) = self.focused_pane(id) else {
+                // Copy mode stays in the pane it opened in, wherever the
+                // focus went since, so its keys and its Esc reach that pane.
+                let copying = self.client(id).and_then(|client| client.copying);
+                let pane = match copying {
+                    Some(pane) if action != CopyAction::Enter => Some(pane),
+                    _ => self.focused_pane(id),
+                };
+                let Some(pane) = pane else {
                     return;
                 };
                 if let Some(client) = self.clients.get_mut(&id) {
@@ -1034,6 +1041,12 @@ impl Daemon {
                         CopyAction::Exit | CopyAction::Yank => None,
                         _ => Some(pane),
                     };
+                }
+                // Copy mode opened again elsewhere closes where it was.
+                if let Some(left) = copying
+                    && left != pane
+                {
+                    self.release_copy(left);
                 }
                 if let Some(entry) = self.panes.get(&pane)
                     && let Some(link) = &entry.link
@@ -1214,6 +1227,18 @@ impl Daemon {
         }
     }
 
+    /// Closes copy mode in a pane that no client has open any more. Copy
+    /// mode is the pane's, shared by every client that opened it there.
+    fn release_copy(&self, pane: PaneId) {
+        if !self
+            .clients
+            .values()
+            .any(|client| client.copying == Some(pane))
+        {
+            self.close_copy(pane);
+        }
+    }
+
     /// Closes copy mode in a pane, in a holder that has it.
     fn close_copy(&self, pane: PaneId) {
         if let Some(link) = self.panes.get(&pane).and_then(|entry| entry.link.as_ref())
@@ -1236,7 +1261,7 @@ impl Daemon {
         // copy mode or scrolled into its history: the next client to attach
         // finds every pane at its live screen.
         if let Some(pane) = gone.copying {
-            self.close_copy(pane);
+            self.release_copy(pane);
         }
         if !self.clients.values().any(|client| client.interactive) {
             let panes: Vec<PaneId> = self.panes.keys().copied().collect();
