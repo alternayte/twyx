@@ -16,6 +16,7 @@ use twyx_core::theme::Rgb;
 use twyx_protocol::client::{
     FromDaemon, Launch, PaneInfo, Place, ToDaemon, WorkspaceInfo, request,
 };
+use twyx_protocol::dialog::Dialog;
 use twyx_protocol::grid::{Frame, Snapshot};
 use twyx_protocol::holder::CopyAction;
 use twyx_protocol::input::InputEvent;
@@ -457,6 +458,11 @@ fn run(
     let mut copy_open = false;
     // The first client to start offers the agent integrations.
     let mut overlay: Option<Overlay> = twyx_protocol::offers::first_run(paths).map(Overlay::Dialog);
+    // Until it is answered, typing that finds the offer open goes to the
+    // pane and leaves the offer to the palette.
+    let mut unasked = overlay
+        .is_some()
+        .then(|| input::Unasked::new(Instant::now()));
     let mut workspaces = Workspaces::new(false, Some(crate::chrome::dialog::fits));
     let mut reviews = crate::review::Reviews::default();
     let mut documents = Documents::default();
@@ -901,6 +907,20 @@ fn run(
                 }
                 dirty = true;
                 workspaces.message = None;
+                if let (Some(guard), Some(chord)) = (unasked.as_mut(), chord) {
+                    let keys = match &overlay {
+                        Some(Overlay::Dialog(Dialog::Confirm { keys, .. })) => {
+                            keys.iter().map(|(key, _)| *key).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let answers = guard.answers(&chord, &keys, at);
+                    unasked = None;
+                    if !answers && overlay.is_some() {
+                        overlay = None;
+                        workspaces.message = Some(offer_left(&keymap));
+                    }
+                }
                 let mode_before = keymap.mode();
                 let had_overlay = overlay.is_some();
                 // Where the press goes; what twyx takes, it takes once
@@ -1287,6 +1307,11 @@ fn run(
                 }
             }
             Event::Paste(text) => {
+                // A paste is for the pane, not for an offer nobody asked for.
+                if unasked.take().is_some() && overlay.is_some() {
+                    overlay = None;
+                    workspaces.message = Some(offer_left(&keymap));
+                }
                 // A paste past what one message carries is cut, and says so.
                 let (text, cut) = capped(text);
                 if cut {
@@ -1307,6 +1332,14 @@ fn run(
                 }
             }
         }
+    }
+}
+
+/// Where the offer of the agent integrations is once typing closed it.
+fn offer_left(keymap: &twyx_core::keys::Keymap) -> String {
+    match keymap.keys_for(Command::Palette) {
+        Some(keys) => format!("the agent integrations are in the palette, {keys}"),
+        None => "the agent integrations are in the palette".to_owned(),
     }
 }
 

@@ -284,6 +284,53 @@ fn same_key(code: KeyCode) -> KeyCode {
     }
 }
 
+/// Keeps a question twyx asks unbidden, such as the first run's offer of
+/// the agent integrations, from taking keys typed for the pane.
+///
+/// Someone who starts typing as twyx starts types into the pane, not into
+/// a dialog they have not read: the `y` of `echo hey` must not install
+/// anything. A key counts as an answer only when it is `esc`, or the
+/// dialog's own key pressed on its own: after the dialog has been up a
+/// moment and not in a run of typing. Any other key closes the dialog and
+/// goes on to the pane.
+#[derive(Debug, Clone, Copy)]
+pub struct Unasked {
+    shown: Instant,
+    last: Option<Instant>,
+}
+
+impl Unasked {
+    /// How long after the dialog appears keys are still typing begun
+    /// before it.
+    pub const SETTLE: Duration = Duration::from_millis(1000);
+
+    /// Keys closer together than this are typing, not an answer.
+    pub const PAUSE: Duration = Duration::from_millis(500);
+
+    pub fn new(shown: Instant) -> Self {
+        Self { shown, last: None }
+    }
+
+    /// Whether `chord`, which a read made `at` brought, answers the dialog
+    /// whose keys are `keys`; if not, it is the pane's.
+    pub fn answers(&mut self, chord: &twyx_core::keys::Chord, keys: &[char], at: Instant) -> bool {
+        use twyx_core::keys::Key;
+        let typing = at < self.shown + Self::SETTLE
+            || self
+                .last
+                .is_some_and(|last| at.saturating_duration_since(last) < Self::PAUSE);
+        self.last = Some(at);
+        if chord.ctrl || chord.alt {
+            return false;
+        }
+        match chord.key {
+            Key::Escape => true,
+            Key::Char(ch) => !typing && keys.contains(&ch),
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,6 +499,30 @@ mod tests {
                 held.pressed(code, Modifiers::empty(), route, at);
             }
         }
+    }
+
+    #[test]
+    fn typing_never_answers_a_question_twyx_asked_unbidden() {
+        use twyx_core::keys::Chord;
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let y: Chord = "y".parse().expect("a key");
+        // Typed as twyx starts.
+        assert!(!Unasked::new(start).answers(&y, &['y'], at(200)));
+        // The `y` of `echo hey`, typed at a person's pace later on.
+        let mut unasked = Unasked::new(start);
+        for (n, ch) in "echo hey".chars().enumerate() {
+            let key = Chord::plain(twyx_core::keys::Key::Char(ch));
+            let ms = 3000 + 150 * n as u64;
+            assert!(!unasked.answers(&key, &['y'], at(ms)), "{ch}");
+        }
+        // Any key but the answer is the pane's.
+        let e: Chord = "e".parse().expect("a key");
+        assert!(!Unasked::new(start).answers(&e, &['y'], at(3000)));
+        // `y` on its own once the dialog is up, and `esc` any time, answer.
+        assert!(Unasked::new(start).answers(&y, &['y'], at(3000)));
+        let esc: Chord = "esc".parse().expect("a key");
+        assert!(Unasked::new(start).answers(&esc, &['y'], at(10)));
     }
 
     #[test]
