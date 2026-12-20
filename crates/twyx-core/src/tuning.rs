@@ -10,12 +10,17 @@ pub const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 /// The largest message either side accepts on a socket.
 pub const MAX_MESSAGE_BYTES: usize = 16 << 20;
 
-/// The most scrollback one pane may hold, in bytes.
-pub const PANE_SCROLLBACK_BYTES: usize = 8 << 20;
+/// The most scrollback one pane may hold, in bytes of the engine's memory.
+/// It keeps about 11,000 lines of 120 columns.
+pub const PANE_SCROLLBACK_BYTES: usize = 12 << 20;
 
-/// The bytes one scrollback cell is budgeted at. A generous bound, so a wide
-/// cell cannot exceed the pane's budget.
-pub const SCROLLBACK_CELL_BYTES: usize = 64;
+/// The most scrollback lines one pane keeps, as many as Zellij keeps.
+pub const PANE_SCROLLBACK_LINES: u32 = 10_000;
+
+/// The bytes one scrollback cell of plain text takes in the engine. The
+/// engine enforces the byte budget itself; this only sets a line limit that
+/// a narrow pane reaches before the budget.
+pub const SCROLLBACK_CELL_BYTES: usize = 8;
 
 /// The most scrollback all panes may hold together, in bytes.
 pub const SCROLLBACK_BYTES: usize = 512 << 20;
