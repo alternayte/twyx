@@ -173,7 +173,9 @@ pub const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CLIENT_SCREEN_BYTES: usize = 4 << 20;
 
 /// The most messages other than frames the daemon queues for a client that
-/// does not read; past this the client is dropped and reconnects.
+/// does not read; past this the client is dropped and reconnects. Past as
+/// many queued frames, the frames are coalesced as past
+/// [`CLIENT_SCREEN_BYTES`].
 pub const CLIENT_QUEUE_MESSAGES: usize = 20_000;
 
 /// How long a write to a client may block before the client counts as
