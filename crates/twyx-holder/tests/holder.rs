@@ -223,6 +223,11 @@ fn invariant_7_a_holder_exits_at_the_end_of_the_grace_period_without_an_acknowle
     handle.join().expect("the holder exits on its own");
 }
 
+/// Linux fails a write to a Unix socket whose other end shut its read side,
+/// which is how this test makes a link that reads but cannot be written to.
+/// macOS takes such writes and drops them, so there the link stays whole and
+/// only closes when the daemon's end does, which the reader sees too.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_daemon_the_holder_cannot_write_to_is_disconnected() {
     let (fixture, handle) = Fixture::new("exec sleep 30", Duration::from_secs(5));
