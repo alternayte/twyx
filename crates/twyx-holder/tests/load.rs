@@ -30,6 +30,8 @@ const ROWS: u16 = 24;
 /// A holder on its own named thread, and a daemon's end of its socket.
 struct Holder {
     dir: PathBuf,
+    /// The holder thread's name, by which `sleeps` finds it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     thread: String,
     writer: UnixStream,
     messages: Receiver<(Instant, FromHolder)>,
@@ -155,7 +157,8 @@ impl Holder {
     }
 
     /// The holder thread's voluntary context switches so far: how often it
-    /// went to sleep.
+    /// went to sleep. Only Linux counts them per thread outside Mach calls.
+    #[cfg(target_os = "linux")]
     fn sleeps(&self) -> u64 {
         for task in std::fs::read_dir("/proc/self/task").expect("read the tasks") {
             let task = task.expect("a task").path();
@@ -224,12 +227,27 @@ fn frame_text(body: &[u8]) -> String {
 }
 
 /// The resident memory of this process, which runs the holder, in KiB.
+#[cfg(target_os = "linux")]
 fn resident_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .expect("read status")
         .lines()
         .find_map(|line| line.strip_prefix("VmRSS:"))
         .and_then(|value| value.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("a resident size")
+}
+
+/// The resident memory of this process, which runs the holder, in KiB, as
+/// `ps` reports it where there is no `/proc`.
+#[cfg(not(target_os = "linux"))]
+fn resident_kib() -> u64 {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("run ps");
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
         .expect("a resident size")
 }
 
@@ -354,6 +372,9 @@ fn a_kill_reaches_a_pane_that_floods_at_once() {
         .expect("the holder ends");
 }
 
+/// Counts the holder thread's sleeps, which only Linux reports per thread;
+/// the code that decides when the holder wakes is the same everywhere.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_idle_pane_lets_its_holder_sleep() {
     let holder = Holder::start("printf ready; exec sleep 60");
