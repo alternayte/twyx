@@ -145,7 +145,6 @@ impl<W: Write> Emitter<W> {
             // The window title twyx sets goes back to the terminal's own on
             // leave. A terminal without a title stack ignores this.
             self.frame.extend_from_slice(b"\x1b[22;0t");
-            self.title_saved = true;
         }
         let sync = self.capabilities.synchronized_output;
         if sync {
@@ -162,16 +161,30 @@ impl<W: Write> Emitter<W> {
         for row in rows {
             self.draw_row(grid, row);
         }
-        self.draw_cursor(grid);
+        let shape = self.draw_cursor(grid);
         if sync {
             self.frame.extend_from_slice(b"\x1b[?2026l");
         }
-        self.out.write_all(&self.frame).context("write the frame")?;
-        self.out.flush().context("flush the frame")?;
-        // Only a frame that reached the terminal is on screen; after a failed
-        // write the next draw starts again from a clear screen.
+        if let Err(error) = self.write_frame() {
+            // The terminal got some of the frame, or none. The next draw
+            // starts again from a clear screen and sets the cursor shape
+            // again; the title is saved again, as a terminal that missed the
+            // save would otherwise lose an entry of its own on leave.
+            self.shape = None;
+            return Err(error);
+        }
+        // Only a frame that reached the terminal is on screen.
+        self.title_saved = true;
+        if shape.is_some() {
+            self.shape = shape;
+        }
         self.shown = Some(grid.clone());
         Ok(())
+    }
+
+    fn write_frame(&mut self) -> Result<()> {
+        self.out.write_all(&self.frame).context("write the frame")?;
+        self.out.flush().context("flush the frame")
     }
 
     fn draw_row(&mut self, grid: &Grid, row: usize) {
@@ -213,15 +226,7 @@ impl<W: Write> Emitter<W> {
             }
 
             for (offset, cell) in cells[col..end].iter().enumerate() {
-                // A wide cell in the last column has no room for its second
-                // half: the terminal would wrap it to the next row, and from
-                // the bottom row scroll the whole screen.
-                let cut = col + offset + 1 == limit && width(&cell.text) > 1;
-                if cell.attrs.contains(Attrs::HIDDEN) || cut {
-                    self.frame.push(b' ');
-                } else {
-                    self.frame.extend_from_slice(cell.text.as_bytes());
-                }
+                self.draw_cell(cell, limit - (col + offset));
             }
 
             if link.is_some() {
@@ -231,20 +236,44 @@ impl<W: Write> Emitter<W> {
         }
     }
 
+    /// Writes one cell where the cursor is, with `room` columns left in the
+    /// row.
+    fn draw_cell(&mut self, cell: &Cell, room: usize) {
+        let columns = width(&cell.text);
+        // A wide cell in the last column has no room for its second half:
+        // the terminal would wrap it to the next row, and from the bottom row
+        // scroll the whole screen.
+        if columns > room {
+            self.frame.push(b' ');
+            return;
+        }
+        // Concealed text still takes its columns, the spacer's included,
+        // which no run draws.
+        if cell.attrs.contains(Attrs::HIDDEN) {
+            self.frame.extend(std::iter::repeat_n(b' ', columns.max(1)));
+            return;
+        }
+        // A terminal that draws an emoji sequence narrower than the pane did
+        // would leave the old glyph in the spacer's column: both columns are
+        // erased first, without moving the cursor.
+        if columns > 1 && ends_run(cell) {
+            let _ = write!(self.frame, "\x1b[{columns}X");
+        }
+        self.frame.extend_from_slice(cell.text.as_bytes());
+    }
+
     /// Places the cursor and shows it, where the grid has a visible one;
     /// the frame started with it hidden. The shape is set only when it
     /// changes, so the terminal keeps the user's blink setting until a pane
-    /// asks for another shape.
-    fn draw_cursor(&mut self, grid: &Grid) {
-        let Some(cursor) = grid
+    /// asks for another shape. Returns the shape set, which is the
+    /// terminal's once the frame is written.
+    fn draw_cursor(&mut self, grid: &Grid) -> Option<CursorShape> {
+        let cursor = grid
             .cursor
-            .filter(|cursor| cursor.visible && cursor.row < grid.rows && cursor.col < grid.cols)
-        else {
-            return;
-        };
-        if self.shape != Some(cursor.shape) {
-            let _ = write!(self.frame, "\x1b[{} q", cursor.shape.decscusr());
-            self.shape = Some(cursor.shape);
+            .filter(|cursor| cursor.visible && cursor.row < grid.rows && cursor.col < grid.cols)?;
+        let set = (self.shape != Some(cursor.shape)).then_some(cursor.shape);
+        if let Some(shape) = set {
+            let _ = write!(self.frame, "\x1b[{} q", shape.decscusr());
         }
         let _ = write!(
             self.frame,
@@ -252,6 +281,7 @@ impl<W: Write> Emitter<W> {
             cursor.row + 1,
             cursor.col + 1
         );
+        set
     }
 
     /// Puts the terminal back the way it was found: plain attributes, the
@@ -563,6 +593,108 @@ mod tests {
         assert!(bytes.contains(&format!("{flag}\x1b[1;9Hz")), "{bytes:?}");
         // A single accented letter keeps the run going.
         assert!(bytes.contains("\x1b[1;9Hzéw"), "{bytes:?}");
+    }
+
+    #[test]
+    fn an_emoji_sequence_erases_both_its_columns_before_it_is_drawn() {
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        emit(&mut emitter, &cells(&["a", "b", "c"]));
+        let heart = "\u{2764}\u{FE0F}";
+        let bytes = emit(&mut emitter, &cells(&[heart, "", "c"]));
+        // A terminal that draws the heart one column wide shows a blank
+        // where the "b" was, not the "b".
+        assert!(
+            bytes.contains(&format!("\x1b[1;1H\x1b[2X{heart}")),
+            "{bytes:?}"
+        );
+        // A plain wide letter needs no erase: every terminal draws it wide.
+        let bytes = emit(&mut emitter, &cells(&["字", "", "c"]));
+        assert!(!bytes.contains("\x1b[2X"), "{bytes:?}");
+    }
+
+    #[test]
+    fn a_concealed_wide_cell_blanks_both_its_columns() {
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        emit(&mut emitter, &cells(&["a", "b", "c"]));
+        let mut concealed = cells(&["字", "", "c"]);
+        concealed.cells[0][0].attrs = Attrs::HIDDEN;
+        concealed.cells[0][1].attrs = Attrs::HIDDEN;
+        let bytes = emit(&mut emitter, &concealed);
+        assert!(bytes.contains("\x1b[1;1H  \x1b[1;3H"), "{bytes:?}");
+        assert!(!bytes.contains('字'), "{bytes:?}");
+    }
+
+    /// A terminal whose writes fail until it is told otherwise.
+    #[derive(Debug, Default)]
+    struct Flaky {
+        failing: bool,
+        bytes: Vec<u8>,
+    }
+
+    impl Write for Flaky {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.failing {
+                return Err(std::io::Error::other("the terminal went away"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_frame_that_failed_to_write_sets_the_shape_and_title_again() {
+        let mut emitter = Emitter::new(
+            Flaky {
+                failing: true,
+                ..Flaky::default()
+            },
+            Capabilities::default(),
+        );
+        assert!(emitter.draw(&grid(&["a"])).is_err());
+        emitter.out.failing = false;
+        emitter.draw(&grid(&["a"])).expect("draw");
+        let bytes = String::from_utf8(std::mem::take(&mut emitter.out.bytes)).expect("utf8");
+        assert!(bytes.starts_with("\x1b[22;0t"), "{bytes:?}");
+        assert!(
+            bytes.contains("\x1b[2J") && bytes.contains("\x1b[6 q"),
+            "{bytes:?}"
+        );
+
+        // A frame that changed the shape and failed: the next one sets it.
+        let mut beam = grid(&["b"]);
+        beam.cursor = beam.cursor.map(|cursor| Cursor {
+            shape: CursorShape::BlinkingBeam,
+            ..cursor
+        });
+        emitter.out.failing = true;
+        assert!(emitter.draw(&beam).is_err());
+        emitter.out.failing = false;
+        emitter.draw(&beam).expect("draw");
+        let bytes = String::from_utf8(std::mem::take(&mut emitter.out.bytes)).expect("utf8");
+        assert!(!bytes.contains("\x1b[22;0t"), "{bytes:?}");
+        assert!(bytes.contains("\x1b[5 q"), "{bytes:?}");
+        emitter.leave().expect("leave");
+        let bytes = String::from_utf8(std::mem::take(&mut emitter.out.bytes)).expect("utf8");
+        assert!(bytes.ends_with("\x1b[23;0t"), "{bytes:?}");
+    }
+
+    #[test]
+    fn leaving_before_any_frame_reached_the_terminal_pops_no_title() {
+        let mut emitter = Emitter::new(
+            Flaky {
+                failing: true,
+                ..Flaky::default()
+            },
+            Capabilities::default(),
+        );
+        assert!(emitter.draw(&grid(&["a"])).is_err());
+        emitter.out.failing = false;
+        emitter.leave().expect("leave");
+        let bytes = String::from_utf8(emitter.out.bytes.clone()).expect("utf8");
+        assert!(!bytes.contains("\x1b[23;0t"), "{bytes:?}");
     }
 
     #[test]
