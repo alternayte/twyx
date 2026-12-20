@@ -1,4 +1,5 @@
-//! Turns outer terminal events into the input events a pane receives.
+//! Turns outer terminal events into the input events a pane receives, and
+//! keeps each held key's repeats and release with whatever took its press.
 
 use crossterm::event::{
     Event, KeyCode as CrosstermCode, KeyEvent as CrosstermKey, KeyEventKind as CrosstermKind,
@@ -140,9 +141,175 @@ fn mouse_button(button: CrosstermButton) -> MouseButton {
     }
 }
 
+/// Where a key's press went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// To this pane: its release goes there too.
+    Pane(u64),
+    /// To twyx, which would do the same again: a key held in a sticky mode,
+    /// in an overlay that stays open, or in a review or document leaf.
+    Again,
+    /// To twyx, once: the prefix, or a key that ran a command and changed
+    /// the mode. Holding it does nothing more.
+    Once,
+}
+
+/// What becomes of a key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Handle it as a press.
+    Press,
+    /// A release for this pane, which took the press.
+    Pane(u64),
+    /// Nothing: a repeat or release of a key twyx took.
+    Drop,
+}
+
+/// The keys held now and where each one's press went, so a key twyx takes
+/// is all twyx's: its repeats do not toggle a mode back, and its release
+/// does not reach a pane as a stray key.
+#[derive(Debug, Default)]
+pub struct Held {
+    keys: Vec<(KeyCode, Route)>,
+}
+
+impl Held {
+    /// The most keys held at once that are remembered.
+    const LIMIT: usize = 32;
+
+    /// What to do with `key`, before it is handled.
+    pub fn next(&mut self, key: &KeyEvent) -> Next {
+        let code = same_key(key.code);
+        match key.kind {
+            KeyKind::Press => Next::Press,
+            // A repeat whose press is unknown, say from before a
+            // reconnect, is a press.
+            KeyKind::Repeat => match self.route(code) {
+                Some(Route::Once) => Next::Drop,
+                _ => Next::Press,
+            },
+            KeyKind::Release => {
+                let route = self.route(code);
+                self.keys.retain(|(held, _)| *held != code);
+                match route {
+                    Some(Route::Pane(pane)) => Next::Pane(pane),
+                    _ => Next::Drop,
+                }
+            }
+        }
+    }
+
+    /// Notes where a press or repeat of `code` went.
+    pub fn pressed(&mut self, code: KeyCode, route: Route) {
+        let code = same_key(code);
+        self.keys.retain(|(held, _)| *held != code);
+        if self.keys.len() == Self::LIMIT {
+            self.keys.remove(0);
+        }
+        self.keys.push((code, route));
+    }
+
+    /// Forgets every held key, when the keys' targets are gone.
+    pub fn clear(&mut self) {
+        self.keys.clear();
+    }
+
+    fn route(&self, code: KeyCode) -> Option<Route> {
+        self.keys
+            .iter()
+            .find(|(held, _)| *held == code)
+            .map(|(_, route)| *route)
+    }
+}
+
+/// The key as presses and releases both name it: a shifted letter is sent
+/// as its capital when pressed and as its small letter when released.
+fn same_key(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(ch) => KeyCode::Char(ch.to_ascii_lowercase()),
+        code => code,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kitty(code: KeyCode, kind: KeyKind) -> KeyEvent {
+        KeyEvent {
+            code,
+            mods: Modifiers::empty(),
+            kind,
+            text: None,
+            shifted: None,
+            base: None,
+        }
+    }
+
+    #[test]
+    fn a_key_the_keymap_took_once_sends_no_repeat_and_no_release() {
+        let mut held = Held::default();
+        let g = KeyCode::Char('g');
+        assert_eq!(held.next(&kitty(g, KeyKind::Press)), Next::Press);
+        held.pressed(g, Route::Once);
+        assert_eq!(held.next(&kitty(g, KeyKind::Repeat)), Next::Drop);
+        assert_eq!(held.next(&kitty(g, KeyKind::Release)), Next::Drop);
+        // Released, it is a fresh key again.
+        assert_eq!(held.next(&kitty(g, KeyKind::Repeat)), Next::Press);
+    }
+
+    #[test]
+    fn a_key_a_pane_took_is_released_to_that_pane() {
+        let mut held = Held::default();
+        let j = KeyCode::Char('j');
+        held.pressed(j, Route::Pane(7));
+        assert_eq!(held.next(&kitty(j, KeyKind::Repeat)), Next::Press);
+        held.pressed(j, Route::Pane(7));
+        assert_eq!(held.next(&kitty(j, KeyKind::Release)), Next::Pane(7));
+        assert_eq!(held.next(&kitty(j, KeyKind::Release)), Next::Drop);
+    }
+
+    #[test]
+    fn a_key_held_in_a_sticky_mode_repeats_but_is_not_released_to_a_pane() {
+        let mut held = Held::default();
+        let h = KeyCode::Char('h');
+        held.pressed(h, Route::Again);
+        assert_eq!(held.next(&kitty(h, KeyKind::Repeat)), Next::Press);
+        assert_eq!(held.next(&kitty(h, KeyKind::Release)), Next::Drop);
+    }
+
+    #[test]
+    fn a_release_nobody_saw_pressed_is_dropped() {
+        let mut held = Held::default();
+        assert_eq!(
+            held.next(&kitty(KeyCode::Char('z'), KeyKind::Release)),
+            Next::Drop
+        );
+    }
+
+    #[test]
+    fn a_shifted_letter_is_released_by_its_small_letter() {
+        let mut held = Held::default();
+        held.pressed(KeyCode::Char('A'), Route::Pane(1));
+        assert_eq!(
+            held.next(&kitty(KeyCode::Char('a'), KeyKind::Release)),
+            Next::Pane(1)
+        );
+    }
+
+    #[test]
+    fn only_the_last_keys_are_remembered() {
+        let mut held = Held::default();
+        for ch in ('a'..='z').chain('0'..='9') {
+            held.pressed(KeyCode::Char(ch), Route::Once);
+        }
+        assert_eq!(held.keys.len(), Held::LIMIT);
+        held.clear();
+        assert_eq!(
+            held.next(&kitty(KeyCode::Char('9'), KeyKind::Repeat)),
+            Next::Press
+        );
+    }
 
     #[test]
     fn a_plain_key_carries_the_text_a_pane_would_insert() {
