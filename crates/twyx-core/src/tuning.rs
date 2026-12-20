@@ -136,6 +136,13 @@ pub const DAEMON_WELCOME_TIMEOUT: Duration = Duration::from_secs(5);
 /// again later.
 pub const HOLDER_WELCOME_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long the daemon waits for a holder it just started to listen.
+pub const HOLDER_LISTEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the daemon waits for the welcome of a holder it just started,
+/// which may first replay a long history.
+pub const HOLDER_START_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How often the daemon tries again to adopt a holder that did not answer.
 pub const HOLDER_ADOPT_RETRY: Duration = Duration::from_secs(5);
 

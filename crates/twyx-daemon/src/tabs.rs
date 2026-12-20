@@ -292,6 +292,8 @@ impl Daemon {
         self.loop_pane_gone(pane);
         let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
         let entry = self.panes.remove(&pane);
+        // A holder that has not answered yet is told to end when it does.
+        self.forsake_busy(pane);
         self.check_gone(pane);
         self.ship_gone(pane);
         if let Some(entry) = entry

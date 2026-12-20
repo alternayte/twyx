@@ -14,17 +14,28 @@ use std::time::Instant;
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
 use twyx_protocol::client::{FromDaemon, Launch, LegacyHolder, PaneState};
-use twyx_protocol::holder::Welcome;
+use twyx_protocol::holder::{ToHolder, Welcome};
 
 use crate::daemon::{Daemon, Event, Pane};
 use crate::holders::{self, Adoption, HolderLink};
 use crate::store::SavedPane;
 
-/// Holders that did not answer, by pane, and whether one is being asked.
+/// Holders that did not answer, by pane.
 #[derive(Debug, Default)]
 pub(crate) struct Busy {
-    pub holders: BTreeMap<PaneId, (PathBuf, bool)>,
+    pub holders: BTreeMap<PaneId, BusyHolder>,
     pub last_try: Option<Instant>,
+}
+
+/// A holder that did not answer.
+#[derive(Debug)]
+pub(crate) struct BusyHolder {
+    pub socket: PathBuf,
+    /// Whether a thread is asking it now.
+    pub asking: bool,
+    /// The user closed its pane, or ran it again, in the meantime: if it
+    /// ever answers, it is told to end.
+    pub closed: bool,
 }
 
 impl Daemon {
@@ -44,18 +55,16 @@ impl Daemon {
             else {
                 continue;
             };
-            let (build, events, socket) = (self.build.clone(), self.events.clone(), path.clone());
+            let (build, socket) = (self.build.clone(), path.clone());
             let asking = thread::Builder::new()
                 .name(format!("twyx-adopt-{pane}"))
-                .spawn(move || holders::adopt(socket, pane, build, events));
+                .spawn(move || holders::adopt(&socket, pane, build));
             asked.push((pane, path, asking));
         }
         for (pane, path, asking) in asked {
             let adoption = match asking {
                 Ok(handle) => handle.join().unwrap_or(Adoption::Busy),
-                Err(_) => {
-                    holders::adopt(path.clone(), pane, self.build.clone(), self.events.clone())
-                }
+                Err(_) => holders::adopt(&path, pane, self.build.clone()),
             };
             self.take_adoption(pane, path, adoption, false);
         }
@@ -72,41 +81,78 @@ impl Daemon {
             return;
         }
         self.busy.last_try = Some(Instant::now());
-        for (pane, (socket, asking)) in &mut self.busy.holders {
-            if *asking {
+        for (pane, busy) in &mut self.busy.holders {
+            if busy.asking {
                 continue;
             }
-            let (pane, socket) = (*pane, socket.clone());
+            let (pane, socket) = (*pane, busy.socket.clone());
             let (build, events) = (self.build.clone(), self.events.clone());
+            // The holder's messages are read only once the daemon has put
+            // the link in place, so none of them finds the pane unlinked.
             let asked = thread::Builder::new()
                 .name(format!("twyx-adopt-{pane}"))
                 .spawn(move || {
-                    let adoption = holders::adopt(socket.clone(), pane, build, events.clone());
+                    let adoption = holders::adopt(&socket, pane, build);
                     let _ = events.send(Event::Adopted {
                         pane,
                         socket,
                         adoption,
                     });
                 });
-            *asking = asked.is_ok();
+            busy.asking = asked.is_ok();
         }
     }
 
     /// A holder asked again answered, or did not.
     pub(crate) fn adopted_later(&mut self, pane: PaneId, socket: PathBuf, adoption: Adoption) {
-        if let Some((_, asking)) = self.busy.holders.get_mut(&pane) {
-            *asking = false;
+        if let Some(busy) = self.busy.holders.get_mut(&pane) {
+            busy.asking = false;
         }
         if matches!(adoption, Adoption::Busy) {
             return;
         }
-        self.busy.holders.remove(&pane);
+        let closed = self
+            .busy
+            .holders
+            .remove(&pane)
+            .is_some_and(|busy| busy.closed);
+        if closed {
+            self.end_closed(pane, &socket, adoption);
+            return;
+        }
         self.take_adoption(pane, socket, adoption, true);
+    }
+
+    /// Notes that a pane whose holder has not answered was closed or run
+    /// again, so the holder is told to end if it answers.
+    pub(crate) fn forsake_busy(&mut self, pane: PaneId) {
+        if let Some(busy) = self.busy.holders.get_mut(&pane) {
+            busy.closed = true;
+        }
+    }
+
+    /// A holder whose pane went while it did not answer: it is told to end,
+    /// and killed if it does not, like any closed pane's holder.
+    fn end_closed(&mut self, pane: PaneId, socket: &std::path::Path, adoption: Adoption) {
+        match adoption {
+            Adoption::Linked(link, _, reader) => {
+                link.send(ToHolder::Kill);
+                self.closing.insert(pane, (link, Instant::now()));
+                reader.start(self.events.clone());
+            }
+            Adoption::Gone => {
+                let _ = std::fs::remove_file(socket);
+            }
+            Adoption::Busy | Adoption::Legacy(_) => {}
+        }
     }
 
     fn take_adoption(&mut self, pane: PaneId, socket: PathBuf, adoption: Adoption, late: bool) {
         match adoption {
-            Adoption::Linked(link, welcome) => self.link_holder(pane, link, *welcome, late),
+            Adoption::Linked(link, welcome, reader) => {
+                self.link_holder(pane, link, *welcome, late);
+                reader.start(self.events.clone());
+            }
             // A holder from a build too old to adopt keeps running; the user
             // decides when it goes.
             Adoption::Legacy(legacy) => self.legacy.push(LegacyHolder {
@@ -117,11 +163,22 @@ impl Daemon {
             // A holder that is stopped or stuck is alive: its socket stays.
             Adoption::Busy => {
                 eprintln!("twyx daemon: the holder of pane {pane} did not answer; asking again");
-                self.busy.holders.insert(pane, (socket, false));
+                self.busy.holders.insert(
+                    pane,
+                    BusyHolder {
+                        socket,
+                        asking: false,
+                        closed: false,
+                    },
+                );
             }
-            // Nothing listens: the socket is stale.
+            // Nothing listens: the socket is stale. A shell whose holder
+            // turned out dead after start-up comes back now.
             Adoption::Gone => {
                 let _ = std::fs::remove_file(&socket);
+                if late {
+                    self.revive(pane, false);
+                }
             }
         }
     }

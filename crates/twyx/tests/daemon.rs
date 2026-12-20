@@ -1219,3 +1219,152 @@ fn moving_focus_between_panes_tells_both_panes() {
         .expect("lose focus");
     client.wait_for_text(first, "^[[O^[[I^[[O");
 }
+
+/// Reads every message the daemon sent before it handled a sync.
+fn settle(client: &mut Client) {
+    client
+        .send(&ToDaemon::Sync { token: 4242 })
+        .expect("send a sync");
+    client.expect("the sync", |message| {
+        matches!(message, FromDaemon::Synced { token: 4242 }).then_some(())
+    });
+}
+
+/// Focuses the leaf that shows a pane, for the client.
+fn focus_pane(client: &mut Client, pane: u64) {
+    let leaf_of = |client: &Client| {
+        client.workspace.as_ref().and_then(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.layout.leaves())
+                .find(|leaf| leaf.terminal().map(|shown| shown.raw()) == Some(pane))
+        })
+    };
+    client.wait_until("the pane's leaf", |c| leaf_of(c).is_some());
+    let leaf = leaf_of(client).expect("the pane's leaf");
+    client
+        .send(&ToDaemon::FocusLeaf { leaf: leaf.id })
+        .expect("focus the pane");
+}
+
+/// Restarts the daemon with the holder of `pane` stopped, so the pane
+/// waits, lost, for its holder to answer.
+fn restart_with_stopped_holder(sandbox: &mut Sandbox, pane: u64) -> Client {
+    sandbox.kill();
+    sandbox.signal_holder(pane, "STOP");
+    sandbox.start();
+    let client = sandbox.connect(80, 12);
+    assert_eq!(client.panes[&pane].state, PaneState::Lost);
+    client
+}
+
+#[test]
+fn a_holder_adopted_late_reports_the_end_it_saw_while_stopped() {
+    let mut sandbox = Sandbox::new("lateexit");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let job = sandbox.root.join("lateexit-job");
+    std::fs::write(&job, "sleep 300\n").expect("write the job");
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh(&format!(
+            "echo late-ready; exec /bin/sh '{}'",
+            job.display()
+        )),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(pane, "late-ready");
+    drop(client);
+    let mut client = restart_with_stopped_holder(&mut sandbox, pane);
+    let before = client.panes.len();
+
+    // The command ends while its holder cannot say so. The holder wakes
+    // between two of the daemon's tries, so when it next answers, its
+    // welcome and the end come at once.
+    std::thread::sleep(twyx_core::tuning::HOLDER_WELCOME_TIMEOUT + Duration::from_millis(500));
+    // Anchored, so the holder, whose arguments name the job too, is spared.
+    let status = Command::new("pkill")
+        .arg("-f")
+        .arg(format!("^/bin/sh {}", job.display()))
+        .status()
+        .expect("run pkill");
+    assert!(status.success(), "the job was not running");
+    sandbox.signal_holder(pane, "CONT");
+    client.wait_until("the end the holder saw", |c| {
+        matches!(
+            c.panes.get(&pane).map(|info| &info.state),
+            Some(PaneState::Killed { .. } | PaneState::Exited { .. })
+        )
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    settle(&mut client);
+    assert_eq!(
+        client.panes.len(),
+        before,
+        "a pane appeared: {:?}",
+        client.panes
+    );
+    assert!(matches!(
+        client.panes[&pane].state,
+        PaneState::Killed { .. } | PaneState::Exited { .. }
+    ));
+}
+
+#[test]
+fn a_pane_closed_before_its_holder_answers_does_not_come_back() {
+    let mut sandbox = Sandbox::new("lateclose");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("echo close-me; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(pane, "close-me");
+    drop(client);
+    let mut client = restart_with_stopped_holder(&mut sandbox, pane);
+    focus_pane(&mut client, pane);
+    client.send(&ToDaemon::ClosePane).expect("close the pane");
+    client.wait_until("the pane closed", |c| !c.panes.contains_key(&pane));
+
+    // Once the holder answers it is told to end, and its pane stays closed.
+    sandbox.signal_holder(pane, "CONT");
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(pane)));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let alive = Command::new("pgrep")
+            .arg("-f")
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run pgrep")
+            .success();
+        if !alive {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the holder outlived its pane");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    settle(&mut client);
+    assert!(
+        !client.panes.contains_key(&pane),
+        "the closed pane came back"
+    );
+}
+
+#[test]
+fn a_shell_whose_stopped_holder_dies_comes_back_in_its_leaf() {
+    let mut sandbox = Sandbox::new("latedead");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("waited-here");
+    let shell = shell_in(&sandbox, &mut client, &dir);
+    drop(client);
+    let mut client = restart_with_stopped_holder(&mut sandbox, shell);
+    sandbox.kill_holder(shell);
+    wait_for_revived(&mut client, shell, &dir);
+}
