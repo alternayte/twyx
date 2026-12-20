@@ -345,7 +345,8 @@ impl Client {
     }
 
     pub fn wait_until(&mut self, what: &str, mut done: impl FnMut(&Client) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // As long as a wait could take when each read had its own timeout.
         while !done(self) {
             if !self.pump_before(deadline) {
                 panic!("timed out waiting: {what}");
@@ -418,7 +419,8 @@ impl Client {
     }
 
     pub fn wait_for_text(&mut self, pane: u64, needle: &str) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // As long as a wait could take when each read had its own timeout.
         while !self.text(pane).contains(needle) {
             if !self.pump_before(deadline) {
                 panic!(
