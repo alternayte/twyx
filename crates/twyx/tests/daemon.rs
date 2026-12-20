@@ -1706,3 +1706,57 @@ fn a_holder_before_minor_1_gets_no_copy_mode() {
         "{heard:?}"
     );
 }
+
+#[test]
+fn the_wheel_and_keys_for_a_pane_in_another_tab_reach_nothing() {
+    let mut sandbox = Sandbox::new("othertab");
+    sandbox.start();
+    let mut first = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let hidden = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(hidden, "100");
+    let shown = new_pane_at(&mut first, &cwd, sh("exec cat"), Place::NewTab);
+    let mut second = sandbox.connect(80, 12);
+    let second_id = second.hello.client;
+    focus_pane(&mut second, shown);
+    second.type_text("x");
+    first.wait_for_lease(Some(second_id));
+
+    // The first client shows the new tab, not the pane's.
+    first
+        .send(&ToDaemon::Scroll {
+            pane: hidden,
+            lines: -10,
+        })
+        .expect("scroll");
+    first
+        .send(&ToDaemon::InputTo {
+            pane: hidden,
+            event: key('y'),
+        })
+        .expect("a key");
+    settle(&mut first);
+    assert_eq!(first.lease(), Some(second_id), "no lease for nothing sent");
+
+    focus_pane(&mut first, hidden);
+    first
+        .send(&ToDaemon::Scroll {
+            pane: hidden,
+            lines: -5,
+        })
+        .expect("scroll");
+    first.wait_until("the pane scrolled once", |c| c.scrolled_up(hidden) == 5);
+    first
+        .send(&ToDaemon::InputTo {
+            pane: hidden,
+            event: key('z'),
+        })
+        .expect("a key");
+    first.wait_for_text(hidden, "z");
+    assert!(!first.text(hidden).contains('y'), "{}", first.text(hidden));
+}

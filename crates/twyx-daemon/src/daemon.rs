@@ -950,8 +950,12 @@ impl Daemon {
             ToDaemon::InputTo { pane, event } => {
                 self.input(id, Some(PaneId::from_raw(pane)), event);
             }
+            // Only a pane of the tab the client shows: the viewport is the
+            // pane's, so a scroll moves it for every client.
             ToDaemon::Scroll { pane, lines } => {
-                if let Some(entry) = self.panes.get(&PaneId::from_raw(pane))
+                let pane = PaneId::from_raw(pane);
+                if self.shows(id, pane)
+                    && let Some(entry) = self.panes.get(&pane)
                     && let Some(link) = &entry.link
                     && link.scrolls()
                 {
@@ -1190,16 +1194,10 @@ impl Daemon {
         };
         let pane = match to {
             None => self.focused_pane(id),
-            Some(pane) => self
-                .tab(tab)
-                .is_some_and(|entry| {
-                    entry
-                        .layout
-                        .leaves()
-                        .iter()
-                        .any(|leaf| leaf.terminal() == Some(pane))
-                })
-                .then_some(pane),
+            // A pane the client does not show gets nothing, and the input
+            // takes no lease.
+            Some(pane) if !self.shows(id, pane) => return,
+            Some(pane) => Some(pane),
         };
         // Input from an interactive client takes the lease before the
         // input reaches the pane.
@@ -1225,6 +1223,20 @@ impl Daemon {
                 self.input_changed |= self.user_input(pane);
             }
         }
+    }
+
+    /// Whether a pane is in the tab the client shows.
+    fn shows(&self, id: u64, pane: PaneId) -> bool {
+        self.client(id)
+            .and_then(|client| client.tab)
+            .and_then(|tab| self.tab(tab))
+            .is_some_and(|entry| {
+                entry
+                    .layout
+                    .leaves()
+                    .iter()
+                    .any(|leaf| leaf.terminal() == Some(pane))
+            })
     }
 
     /// Closes copy mode in a pane that no client has open any more. Copy
