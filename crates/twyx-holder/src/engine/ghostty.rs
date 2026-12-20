@@ -125,6 +125,11 @@ impl Ghostty {
         // engine keeps the unfinished input so the snapshot can carry it.
         term.set_continuation_max_bytes(tuning::MAX_OSC_BYTES)
             .ok()?;
+        // Graphemes are clustered as in Ghostty, Kitty and WezTerm, so an
+        // emoji with a variation selector, a flag or a joined sequence takes
+        // the two columns the program and the outer terminal give it. A full
+        // reset keeps it on.
+        term.set_default_mode(Mode::GRAPHEME_CLUSTER, true).ok()?;
         let signals: Rc<RefCell<Vec<EngineSignal>>> = Rc::default();
         let sink = Rc::clone(&signals);
         term.on_bell(move |_| sink.borrow_mut().push(EngineSignal::Bell))
@@ -1076,6 +1081,49 @@ mod tests {
         assert_eq!(view.rows[0].cells[0].text, "字");
         assert_eq!(view.rows[0].cells[1].text, "");
         assert_eq!(view.cursor.col, 2);
+    }
+
+    #[test]
+    fn clustered_emoji_take_the_two_columns_programs_give_them() {
+        for emoji in [
+            "\u{2764}\u{fe0f}",
+            "\u{1f1eb}\u{1f1f7}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+        ] {
+            for restored in [false, true] {
+                let mut engine = engine();
+                // A checkpoint from a build that did not cluster restores
+                // into an engine that does; a full reset keeps it.
+                engine.advance(b"\x1b[?2027l");
+                if restored {
+                    let checkpoint = engine.encode_snapshot().expect("a checkpoint");
+                    engine = Ghostty::restore(
+                        Geometry {
+                            cols: 20,
+                            rows: 5,
+                            scrollback_lines: 100,
+                        },
+                        Box::new(std::io::sink()),
+                        &checkpoint,
+                        &[],
+                    )
+                    .expect("restores");
+                }
+                engine.advance(b"\x1bc");
+                engine.advance(format!("a{emoji}b").as_bytes());
+                let view = engine.view();
+                let cells: Vec<&str> = view.rows[0].cells[..4]
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect();
+                assert_eq!(
+                    cells,
+                    ["a", emoji, "", "b"],
+                    "{emoji:?}, restored {restored}"
+                );
+                assert_eq!(view.cursor.col, 4);
+            }
+        }
     }
 
     #[test]
