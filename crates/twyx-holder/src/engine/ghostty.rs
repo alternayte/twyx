@@ -31,6 +31,17 @@ use twyx_core::tuning;
 use super::{EngineSignal, Geometry, Links, View};
 use crate::history::Entry;
 
+/// What [`Ghostty::forget_program`] resets: a held frame, an open link,
+/// kitty key flags, mouse and focus reports, bracketed paste, application
+/// keys, reverse video, colour scheme and resize reports, then a soft reset
+/// for the scroll region, origin, insert mode, character sets, attributes
+/// and the hidden cursor, and the default cursor shape.
+const FRESH_START: &[u8] = b"\x1b[?2026l\x1b]8;;\x1b\\\
+\x1b[<99u\x1b[=0;1u\
+\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\
+\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[?5l\x1b[?2031l\x1b[?2048l\
+\x1b[!p\x1b(B\x0f\x1b[0m\x1b[?25h\x1b[0 q";
+
 /// What a restored pane shows where its history writer fell behind.
 const GAP_MARK: &[u8] = b"\r\n\x1b[2m-- output missing here --\x1b[0m\r\n";
 
@@ -115,6 +126,11 @@ impl Ghostty {
         // engine keeps the unfinished input so the snapshot can carry it.
         term.set_continuation_max_bytes(tuning::MAX_OSC_BYTES)
             .ok()?;
+        // Graphemes are clustered as in Ghostty, Kitty and WezTerm, so an
+        // emoji with a variation selector, a flag or a joined sequence takes
+        // the two columns the program and the outer terminal give it. A full
+        // reset keeps it on.
+        term.set_default_mode(Mode::GRAPHEME_CLUSTER, true).ok()?;
         let signals: Rc<RefCell<Vec<EngineSignal>>> = Rc::default();
         let sink = Rc::clone(&signals);
         term.on_bell(move |_| sink.borrow_mut().push(EngineSignal::Bell))
@@ -232,6 +248,29 @@ impl Ghostty {
     pub fn advance(&mut self, bytes: &[u8]) -> Vec<EngineSignal> {
         self.term.vt_write(bytes);
         std::mem::take(&mut *self.signals.borrow_mut())
+    }
+
+    /// Clears what a program that ended may have left switched on, for the
+    /// next program in the pane: the alternate screen, then everything
+    /// [`FRESH_START`] resets. The cursor stays where the old output left it.
+    pub fn forget_program(&mut self) {
+        // Each alternate screen is left the way it was entered, so 1049
+        // puts back the cursor it saved.
+        for (mode, leave) in [
+            (Mode::ALT_SCREEN_SAVE, &b"\x1b[?1049l"[..]),
+            (Mode::ALT_SCREEN, b"\x1b[?1047l"),
+            (Mode::ALT_SCREEN_LEGACY, b"\x1b[?47l"),
+        ] {
+            if self.term.mode(mode).unwrap_or(false) {
+                self.term.vt_write(leave);
+            }
+        }
+        let x = self.term.cursor_x().unwrap_or(0);
+        let y = self.term.cursor_y().unwrap_or(0);
+        self.term.vt_write(FRESH_START);
+        self.term
+            .vt_write(format!("\x1b[{};{}H", u32::from(y) + 1, u32::from(x) + 1).as_bytes());
+        self.signals.borrow_mut().clear();
     }
 
     /// Whether the pane holds its screen with synchronized output (mode
@@ -1126,6 +1165,49 @@ mod tests {
         assert_eq!(view.rows[0].cells[0].text, "字");
         assert_eq!(view.rows[0].cells[1].text, "");
         assert_eq!(view.cursor.col, 2);
+    }
+
+    #[test]
+    fn clustered_emoji_take_the_two_columns_programs_give_them() {
+        for emoji in [
+            "\u{2764}\u{fe0f}",
+            "\u{1f1eb}\u{1f1f7}",
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+        ] {
+            for restored in [false, true] {
+                let mut engine = engine();
+                // A checkpoint from a build that did not cluster restores
+                // into an engine that does; a full reset keeps it.
+                engine.advance(b"\x1b[?2027l");
+                if restored {
+                    let checkpoint = engine.encode_snapshot().expect("a checkpoint");
+                    engine = Ghostty::restore(
+                        Geometry {
+                            cols: 20,
+                            rows: 5,
+                            scrollback_lines: 100,
+                        },
+                        Box::new(std::io::sink()),
+                        &checkpoint,
+                        &[],
+                    )
+                    .expect("restores");
+                }
+                engine.advance(b"\x1bc");
+                engine.advance(format!("a{emoji}b").as_bytes());
+                let view = engine.view();
+                let cells: Vec<&str> = view.rows[0].cells[..4]
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect();
+                assert_eq!(
+                    cells,
+                    ["a", emoji, "", "b"],
+                    "{emoji:?}, restored {restored}"
+                );
+                assert_eq!(view.cursor.col, 4);
+            }
+        }
     }
 
     #[test]

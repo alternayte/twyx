@@ -169,6 +169,8 @@ struct Queue {
     messages: VecDeque<FromDaemon>,
     /// The bytes of queued frame and snapshot bodies.
     screen_bytes: usize,
+    /// How many frames and snapshots are queued.
+    screens: usize,
     /// Panes whose frames were dropped. Their frames are dropped until a
     /// snapshot of the pane comes.
     stale: BTreeSet<u64>,
@@ -190,8 +192,14 @@ impl Queue {
             FromDaemon::Frame { pane, .. } if self.stale.contains(&pane) => {}
             FromDaemon::Frame { ref body, .. } => {
                 self.screen_bytes += body.len();
+                self.screens += 1;
                 self.messages.push_back(message);
-                if self.screen_bytes > tuning::CLIENT_SCREEN_BYTES {
+                // Many small frames are coalesced as a few large ones are,
+                // so a pane that ticks fast never counts against the cap on
+                // other messages.
+                if self.screen_bytes > tuning::CLIENT_SCREEN_BYTES
+                    || self.screens > tuning::CLIENT_QUEUE_MESSAGES
+                {
                     self.drop_frames();
                 }
             }
@@ -201,6 +209,7 @@ impl Queue {
                 self.stale.remove(&pane);
                 self.asked.remove(&pane);
                 self.screen_bytes += body.len();
+                self.screens += 1;
                 self.messages.push_back(message);
             }
             // Messages that carry their whole state replace a queued one of
@@ -217,7 +226,7 @@ impl Queue {
             }
             message => self.messages.push_back(message),
         }
-        self.messages.len() <= tuning::CLIENT_QUEUE_MESSAGES
+        self.messages.len() - self.screens <= tuning::CLIENT_QUEUE_MESSAGES
     }
 
     /// Drops every queued frame, and marks its pane stale.
@@ -246,14 +255,16 @@ impl Queue {
     }
 
     fn count_screens(&mut self) {
-        self.screen_bytes = self
+        (self.screens, self.screen_bytes) = self
             .messages
             .iter()
-            .map(|message| match message {
-                FromDaemon::Frame { body, .. } | FromDaemon::Snapshot { body, .. } => body.len(),
-                _ => 0,
+            .filter_map(|message| match message {
+                FromDaemon::Frame { body, .. } | FromDaemon::Snapshot { body, .. } => {
+                    Some(body.len())
+                }
+                _ => None,
             })
-            .sum();
+            .fold((0, 0), |(count, bytes), len| (count + 1, bytes + len));
     }
 
     /// The next message to write, or the stale panes to ask for once the
@@ -262,6 +273,7 @@ impl Queue {
         if let Some(message) = self.messages.pop_front() {
             if let FromDaemon::Frame { body, .. } | FromDaemon::Snapshot { body, .. } = &message {
                 self.screen_bytes = self.screen_bytes.saturating_sub(body.len());
+                self.screens = self.screens.saturating_sub(1);
             }
             return Some(Step::Write(Box::new(message)));
         }
@@ -380,6 +392,27 @@ mod tests {
         assert_eq!(next, Some(FromDaemon::Synced { token: 9 }));
         thread::sleep(tuning::CLIENT_STALL + std::time::Duration::from_millis(100));
         assert!(!watch.stalled(), "an idle client counted as stalled");
+    }
+
+    #[test]
+    fn a_flood_of_small_frames_is_coalesced_and_never_drops_the_client() {
+        let mut queue = Queue::default();
+        for _ in 0..3 * tuning::CLIENT_QUEUE_MESSAGES {
+            assert!(queue.push(frame(1, 60)), "the client was dropped");
+        }
+        assert!(queue.messages.len() <= tuning::CLIENT_QUEUE_MESSAGES);
+        assert!(queue.stale.contains(&1));
+        writes(&mut queue);
+        match queue.next() {
+            Some(Step::Resync(panes)) => assert_eq!(panes, vec![PaneId::from_raw(1)]),
+            _ => panic!("the pane was not asked for again"),
+        }
+        // Other messages still have their own cap.
+        for token in 0..tuning::CLIENT_QUEUE_MESSAGES as u64 {
+            assert!(queue.push(FromDaemon::Synced { token }));
+        }
+        assert!(queue.push(snapshot(1)));
+        assert!(!queue.push(FromDaemon::Synced { token: 0 }));
     }
 
     #[test]

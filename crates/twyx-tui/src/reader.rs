@@ -97,7 +97,9 @@ impl Timings {
 /// What the reader thread reports.
 #[derive(Debug)]
 pub enum Input {
-    Event(Event),
+    /// An event, and when the read that completed it was made: every event
+    /// of one read has the same instant.
+    Event(Event, Instant),
     /// The terminal is gone: end of file, or a read error other than an
     /// interruption.
     Ended(std::io::Error),
@@ -150,8 +152,9 @@ fn read_loop(
         let events = if ready {
             match tty.read(&mut buffer) {
                 Ok(0) => {
-                    for event in framer.expire(Instant::now() + timings.paste) {
-                        let _ = sink(Input::Event(event));
+                    let read = Instant::now();
+                    for event in framer.expire(read + timings.paste) {
+                        let _ = sink(Input::Event(event, read));
                     }
                     return std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -172,8 +175,10 @@ fn read_loop(
         } else {
             framer.expire(Instant::now())
         };
+        // Every event of one read or one wait shares its instant.
+        let read = Instant::now();
         for event in events {
-            if !sink(Input::Event(event)) {
+            if !sink(Input::Event(event, read)) {
                 return std::io::Error::other("the client stopped reading");
             }
         }

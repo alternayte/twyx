@@ -486,6 +486,9 @@ impl Daemon {
                 .is_some_and(|entry| entry.link.is_some())
             {
                 recovered.push(pane);
+            } else if self.busy.holders.contains_key(&pane) {
+                // Its holder has not answered yet: the pane keeps its row
+                // and is placed, or dropped, once the holder answers.
             } else {
                 self.panes.remove(&pane);
             }

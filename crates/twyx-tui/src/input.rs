@@ -176,8 +176,10 @@ pub const REPEAT_GAP: Duration = Duration::from_millis(80);
 #[derive(Debug, Clone, Copy)]
 struct Key {
     code: KeyCode,
+    /// The modifiers its last press or repeat was made with.
+    mods: Modifiers,
     route: Route,
-    /// When its last press or repeat arrived.
+    /// When the read that brought its last press or repeat was made.
     at: Instant,
 }
 
@@ -191,6 +193,10 @@ struct Key {
 /// took once that come faster than a person types are taken as repeats.
 /// The first repeat comes after the terminal's repeat delay and looks like
 /// a second press, so it is still handled as one.
+///
+/// Times are those of the reads that brought the keys. Presses that came in
+/// one read were typed or sent together, such as the prefix twice over a
+/// slow link, so each counts; so does the same key with other modifiers.
 #[derive(Debug, Default)]
 pub struct Held {
     keys: Vec<Key>,
@@ -200,14 +206,18 @@ impl Held {
     /// The most keys held at once that are remembered.
     const LIMIT: usize = 32;
 
-    /// What to do with `key`, which arrived `at`, before it is handled.
+    /// What to do with `key`, which a read made `at` brought, before it is
+    /// handled.
     pub fn next(&mut self, key: &KeyEvent, at: Instant) -> Next {
         let code = same_key(key.code);
+        let mods = chord_mods(key.mods);
         match key.kind {
             KeyKind::Press => match self.keys.iter_mut().find(|held| held.code == code) {
                 Some(held)
                     if held.route == Route::Once
-                        && at.saturating_duration_since(held.at) < REPEAT_GAP =>
+                        && held.mods == mods
+                        && at > held.at
+                        && at.duration_since(held.at) < REPEAT_GAP =>
                 {
                     held.at = at;
                     Next::Drop
@@ -231,14 +241,20 @@ impl Held {
         }
     }
 
-    /// Notes where a press or repeat of `code`, which arrived `at`, went.
-    pub fn pressed(&mut self, code: KeyCode, route: Route, at: Instant) {
+    /// Notes where a press or repeat of `code` with `mods`, which a read
+    /// made `at` brought, went.
+    pub fn pressed(&mut self, code: KeyCode, mods: Modifiers, route: Route, at: Instant) {
         let code = same_key(code);
         self.keys.retain(|held| held.code != code);
         if self.keys.len() == Self::LIMIT {
             self.keys.remove(0);
         }
-        self.keys.push(Key { code, route, at });
+        self.keys.push(Key {
+            code,
+            mods: chord_mods(mods),
+            route,
+            at,
+        });
     }
 
     /// Forgets every held key, when the keys' targets are gone.
@@ -252,6 +268,11 @@ impl Held {
             .find(|held| held.code == code)
             .map(|held| held.route)
     }
+}
+
+/// The modifiers that make a chord, without the lock keys.
+fn chord_mods(mods: Modifiers) -> Modifiers {
+    mods - (Modifiers::CAPS_LOCK | Modifiers::NUM_LOCK)
 }
 
 /// The key as presses and releases both name it: a shifted letter is sent
@@ -284,7 +305,7 @@ mod tests {
         let now = Instant::now();
         let g = KeyCode::Char('g');
         assert_eq!(held.next(&kitty(g, KeyKind::Press), now), Next::Press);
-        held.pressed(g, Route::Once, now);
+        held.pressed(g, Modifiers::empty(), Route::Once, now);
         assert_eq!(held.next(&kitty(g, KeyKind::Repeat), now), Next::Drop);
         assert_eq!(held.next(&kitty(g, KeyKind::Release), now), Next::Drop);
         // Released, it is a fresh key again.
@@ -296,9 +317,9 @@ mod tests {
         let mut held = Held::default();
         let now = Instant::now();
         let j = KeyCode::Char('j');
-        held.pressed(j, Route::Pane(7), now);
+        held.pressed(j, Modifiers::empty(), Route::Pane(7), now);
         assert_eq!(held.next(&kitty(j, KeyKind::Repeat), now), Next::Press);
-        held.pressed(j, Route::Pane(7), now);
+        held.pressed(j, Modifiers::empty(), Route::Pane(7), now);
         assert_eq!(held.next(&kitty(j, KeyKind::Release), now), Next::Pane(7));
         assert_eq!(held.next(&kitty(j, KeyKind::Release), now), Next::Drop);
     }
@@ -308,7 +329,7 @@ mod tests {
         let mut held = Held::default();
         let now = Instant::now();
         let h = KeyCode::Char('h');
-        held.pressed(h, Route::Again, now);
+        held.pressed(h, Modifiers::empty(), Route::Again, now);
         assert_eq!(held.next(&kitty(h, KeyKind::Repeat), now), Next::Press);
         assert_eq!(held.next(&kitty(h, KeyKind::Release), now), Next::Drop);
     }
@@ -327,7 +348,7 @@ mod tests {
     fn a_shifted_letter_is_released_by_its_small_letter() {
         let mut held = Held::default();
         let now = Instant::now();
-        held.pressed(KeyCode::Char('A'), Route::Pane(1), now);
+        held.pressed(KeyCode::Char('A'), Modifiers::empty(), Route::Pane(1), now);
         assert_eq!(
             held.next(&kitty(KeyCode::Char('a'), KeyKind::Release), now),
             Next::Pane(1)
@@ -339,7 +360,7 @@ mod tests {
         let mut held = Held::default();
         let now = Instant::now();
         for ch in ('a'..='z').chain('0'..='9') {
-            held.pressed(KeyCode::Char(ch), Route::Once, now);
+            held.pressed(KeyCode::Char(ch), Modifiers::empty(), Route::Once, now);
         }
         assert_eq!(held.keys.len(), Held::LIMIT);
         held.clear();
@@ -359,14 +380,14 @@ mod tests {
         let g = KeyCode::Char('g');
         let press = kitty(g, KeyKind::Press);
         assert_eq!(held.next(&press, at(0)), Next::Press);
-        held.pressed(g, Route::Once, at(0));
+        held.pressed(g, Modifiers::empty(), Route::Once, at(0));
         // The first repeat looks like a second press: the prefix twice,
         // which sends it to the pane.
         assert_eq!(held.next(&press, at(500)), Next::Press);
-        held.pressed(g, Route::Pane(1), at(500));
+        held.pressed(g, Modifiers::empty(), Route::Pane(1), at(500));
         // The next opens command mode again, and the rest do nothing.
         assert_eq!(held.next(&press, at(530)), Next::Press);
-        held.pressed(g, Route::Once, at(530));
+        held.pressed(g, Modifiers::empty(), Route::Once, at(530));
         for ms in (560..2000).step_by(30) {
             assert_eq!(held.next(&press, at(ms)), Next::Drop, "at {ms} ms");
         }
@@ -379,9 +400,42 @@ mod tests {
         let mut held = Held::default();
         let start = Instant::now();
         let g = KeyCode::Char('g');
-        held.pressed(g, Route::Once, start);
+        held.pressed(g, Modifiers::empty(), Route::Once, start);
         let again = start + Duration::from_millis(150);
         assert_eq!(held.next(&kitty(g, KeyKind::Press), again), Next::Press);
+    }
+
+    #[test]
+    fn presses_that_came_in_one_read_each_count() {
+        // The prefix twice in one read, over a slow link: the second sends
+        // the prefix to the pane, and the next key is the pane's.
+        let mut held = Held::default();
+        let read = Instant::now();
+        let g = KeyCode::Char('g');
+        let mut prefix = kitty(g, KeyKind::Press);
+        prefix.mods = Modifiers::CTRL;
+        assert_eq!(held.next(&prefix, read), Next::Press);
+        held.pressed(g, Modifiers::CTRL, Route::Once, read);
+        assert_eq!(held.next(&prefix, read), Next::Press);
+        // A read a moment later is auto-repeat again.
+        held.pressed(g, Modifiers::CTRL, Route::Once, read);
+        let later = read + Duration::from_millis(30);
+        assert_eq!(held.next(&prefix, later), Next::Drop);
+    }
+
+    #[test]
+    fn the_same_key_with_other_modifiers_is_another_key() {
+        let mut held = Held::default();
+        let start = Instant::now();
+        let g = KeyCode::Char('g');
+        held.pressed(g, Modifiers::CTRL, Route::Once, start);
+        let soon = start + Duration::from_millis(20);
+        assert_eq!(held.next(&kitty(g, KeyKind::Press), soon), Next::Press);
+        // Caps lock is not a modifier of the chord.
+        let mut locked = kitty(g, KeyKind::Press);
+        locked.mods = Modifiers::CTRL | Modifiers::CAPS_LOCK;
+        held.pressed(g, Modifiers::CTRL, Route::Once, start);
+        assert_eq!(held.next(&locked, soon), Next::Drop);
     }
 
     #[test]
@@ -395,7 +449,7 @@ mod tests {
             for ms in (0..300).step_by(30) {
                 let at = start + Duration::from_millis(ms);
                 assert_eq!(held.next(&kitty(code, KeyKind::Press), at), Next::Press);
-                held.pressed(code, route, at);
+                held.pressed(code, Modifiers::empty(), route, at);
             }
         }
     }

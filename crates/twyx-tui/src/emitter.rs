@@ -105,6 +105,13 @@ impl<W: Write> Emitter<W> {
         self.shown = None;
     }
 
+    /// Forgets what the terminal shows and its cursor shape, after a stop
+    /// twyx may not have seen: the next draw sends both whole.
+    pub fn forget_terminal(&mut self) {
+        self.shown = None;
+        self.shape = None;
+    }
+
     pub fn writer(&self) -> &W {
         &self.out
     }
@@ -204,7 +211,7 @@ impl<W: Write> Emitter<W> {
             let link = grid.link(cell);
             let mut end = col + 1;
             while end < limit
-                && !ends_run(&cells[end - 1])
+                && !breaks_after_narrow(&cells[end - 1])
                 && !cells[end].text.is_empty()
                 && grid.link(&cells[end]) == link
                 && same_attributes(cell, &cells[end])
@@ -225,8 +232,18 @@ impl<W: Write> Emitter<W> {
                 self.current.clone_from(&sgr);
             }
 
-            for (offset, cell) in cells[col..end].iter().enumerate() {
-                self.draw_cell(cell, limit - (col + offset));
+            for (index, cell) in cells.iter().enumerate().take(end).skip(col) {
+                // The pane decided the cell's columns: a wide one has an
+                // empty spacer after it.
+                let columns = if cells
+                    .get(index + 1)
+                    .is_some_and(|next| next.text.is_empty())
+                {
+                    2
+                } else {
+                    1
+                };
+                self.draw_cell(cell, columns, limit - index);
             }
 
             if link.is_some() {
@@ -236,27 +253,27 @@ impl<W: Write> Emitter<W> {
         }
     }
 
-    /// Writes one cell where the cursor is, with `room` columns left in the
-    /// row.
-    fn draw_cell(&mut self, cell: &Cell, room: usize) {
-        let columns = width(&cell.text);
-        // A wide cell in the last column has no room for its second half:
-        // the terminal would wrap it to the next row, and from the bottom row
-        // scroll the whole screen.
-        if columns > room {
+    /// Writes one cell where the cursor is: a cell the pane gave `columns`
+    /// columns, with `room` columns left in the row.
+    fn draw_cell(&mut self, cell: &Cell, columns: usize, room: usize) {
+        let drawn = width(&cell.text);
+        // A cell the terminal would draw wider than the room left has no
+        // room for its second half: the terminal would wrap it to the next
+        // row, and from the bottom row scroll the whole screen.
+        if columns.max(drawn) > room {
             self.frame.push(b' ');
             return;
         }
         // Concealed text still takes its columns, the spacer's included,
         // which no run draws.
         if cell.attrs.contains(Attrs::HIDDEN) {
-            self.frame.extend(std::iter::repeat_n(b' ', columns.max(1)));
+            self.frame.extend(std::iter::repeat_n(b' ', columns));
             return;
         }
-        // A terminal that draws an emoji sequence narrower than the pane did
-        // would leave the old glyph in the spacer's column: both columns are
+        // A terminal that draws a wide cell narrower than the pane did would
+        // leave the old glyph in the spacer's column: both columns are
         // erased first, without moving the cursor.
-        if columns > 1 && ends_run(cell) {
+        if columns > 1 && (ends_run(cell) || drawn < columns) {
             let _ = write!(self.frame, "\x1b[{columns}X");
         }
         self.frame.extend_from_slice(cell.text.as_bytes());
@@ -312,10 +329,18 @@ pub(crate) fn width(text: &str) -> usize {
 /// did: emoji sequences, flags, and anything with a variation selector or
 /// combining marks, whose width tables differ between terminals. The run
 /// ends after such a cell, so the next one is placed absolutely and a
-/// disagreement never shifts the rest of the row.
+/// disagreement never shifts the rest of the row. A cell the pane made
+/// narrow that the terminal is likely to draw wide keeps the run going:
+/// placing the next cell on its second half would erase it.
 fn ends_run(cell: &Cell) -> bool {
     let text = &cell.text;
     !text.is_ascii() && (text.chars().nth(1).is_some() || text.contains('\u{FE0F}'))
+}
+
+/// Whether the cell after `cell`, which the pane made narrow, is placed
+/// absolutely rather than written where the terminal's cursor stopped.
+fn breaks_after_narrow(cell: &Cell) -> bool {
+    ends_run(cell) && width(&cell.text) <= 1
 }
 
 fn same_attributes(a: &Cell, b: &Cell) -> bool {
@@ -622,6 +647,40 @@ mod tests {
         let bytes = emit(&mut emitter, &concealed);
         assert!(bytes.contains("\x1b[1;1H  \x1b[1;3H"), "{bytes:?}");
         assert!(!bytes.contains('字'), "{bytes:?}");
+    }
+
+    #[test]
+    fn an_emoji_the_pane_made_narrow_is_not_cut_by_the_next_cell() {
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        let heart = "\u{2764}\u{FE0F}";
+        let bytes = emit(&mut emitter, &cells(&["a", heart, "b", "c"]));
+        // Placing "b" in the third column would land on the second half of
+        // the heart a clustering terminal draws, and erase it.
+        assert!(bytes.contains(&format!("a{heart}bc")), "{bytes:?}");
+        assert!(!bytes.contains("\x1b[2X"), "{bytes:?}");
+        // In the last column it has no room, as a wide cell would not.
+        let bytes = emit(&mut emitter, &cells(&["a", "b", heart]));
+        assert!(!bytes.contains(heart), "{bytes:?}");
+    }
+
+    #[test]
+    fn a_cell_takes_the_columns_the_pane_gave_it() {
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        emit(&mut emitter, &cells(&["a", "b", "c"]));
+        // A lone regional indicator is narrow to unicode-width and wide in
+        // the pane: concealed, both its columns are blanked.
+        let flag = "\u{1F1EB}";
+        let mut concealed = cells(&[flag, "", "c"]);
+        concealed.cells[0][0].attrs = Attrs::HIDDEN;
+        concealed.cells[0][1].attrs = Attrs::HIDDEN;
+        let bytes = emit(&mut emitter, &concealed);
+        assert!(bytes.contains("\x1b[1;1H  \x1b[1;3H"), "{bytes:?}");
+        // Shown, both columns are erased before it is drawn.
+        let bytes = emit(&mut emitter, &cells(&[flag, "", "c"]));
+        assert!(
+            bytes.contains(&format!("\x1b[1;1H\x1b[2X{flag}")),
+            "{bytes:?}"
+        );
     }
 
     /// A terminal whose writes fail until it is told otherwise.

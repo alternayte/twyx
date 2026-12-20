@@ -94,33 +94,37 @@ fn disambiguation_needed(key: &KeyEvent) -> bool {
 }
 
 fn encode_legacy(key: &KeyEvent, out: &mut Vec<u8>) {
-    let alt = key.mods.contains(Modifiers::ALT);
-    if alt {
+    let payload = if let Some(byte) = control_byte(key) {
+        vec![byte]
+    } else if key.code == KeyCode::Tab && key.mods.contains(Modifiers::SHIFT) {
+        b"\x1b[Z".to_vec()
+    } else if let Some(text) = key_text(key) {
+        text.into_bytes()
+    } else {
+        // Alt alone would reach the pane as an escape press.
+        return;
+    };
+    if key.mods.contains(Modifiers::ALT) {
         out.push(0x1b);
     }
-
-    if let Some(byte) = control_byte(key) {
-        out.push(byte);
-        return;
-    }
-
-    if key.code == KeyCode::Tab && key.mods.contains(Modifiers::SHIFT) {
-        out.extend_from_slice(b"\x1b[Z");
-        return;
-    }
-
-    if let Some(text) = key_text(key) {
-        out.extend_from_slice(text.as_bytes());
-    }
+    out.extend_from_slice(&payload);
 }
 
-/// The text a legacy terminal would send for this key.
+/// The text a legacy terminal would send for this key. A character with
+/// ctrl and no control byte, such as `ctrl-1`, is the character, as xterm
+/// and Ghostty send it.
 fn key_text(key: &KeyEvent) -> Option<String> {
     if key
         .mods
-        .intersects(Modifiers::CTRL | Modifiers::SUPER | Modifiers::HYPER | Modifiers::META)
+        .intersects(Modifiers::SUPER | Modifiers::HYPER | Modifiers::META)
     {
         return None;
+    }
+    if key.mods.contains(Modifiers::CTRL) {
+        return match key.code {
+            KeyCode::Char(c) => Some(c.to_string()),
+            _ => None,
+        };
     }
     match key.code {
         KeyCode::Char(c) => Some(
@@ -176,9 +180,11 @@ fn encode_kitty(key: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) {
 
     let mut sequence = format!("\x1b[{code}");
     if kitty & KITTY_ALTERNATE_KEYS != 0 {
-        // A shifted letter that typed text is its own shifted key.
+        // A shifted letter that typed text is its own shifted key, and so
+        // is one shift lowered above, whatever else was held: the client
+        // gives no text with alt or ctrl.
         let typed = match key.code {
-            KeyCode::Char(c) if key.text.is_some() => Some(c),
+            KeyCode::Char(c) if key.text.is_some() || u32::from(c) != code => Some(c),
             _ => None,
         };
         let shifted = key.shifted.or(typed).filter(|c| u32::from(*c) != code);
@@ -198,7 +204,8 @@ fn encode_kitty(key: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) {
     let modifiers = modifier_parameter(key.mods);
     let event = (kitty & KITTY_EVENT_TYPES != 0 && key.kind != KeyKind::Press)
         .then(|| event_type(key.kind));
-    let text = (kitty & KITTY_TEXT != 0)
+    // A release types nothing, so it carries no text, as in kitty and Ghostty.
+    let text = (kitty & KITTY_TEXT != 0 && key.kind != KeyKind::Release)
         .then(|| key.text.as_deref().filter(|text| !text.is_empty()))
         .flatten()
         .map(codepoints);
@@ -272,6 +279,11 @@ fn function_key(key: &KeyEvent, modes: &Modes) -> Option<Vec<u8>> {
         KeyCode::PageDown => ("", Some(6)),
         KeyCode::F(1) => ("P", None),
         KeyCode::F(2) => ("Q", None),
+        // CSI R is a cursor position report to the program, so F3 with a
+        // modifier or under the kitty protocol has the number kitty gave it.
+        KeyCode::F(3) if modes.kitty_keyboard != 0 || modifier_parameter(key.mods) != "1" => {
+            ("", Some(13))
+        }
         KeyCode::F(3) => ("R", None),
         KeyCode::F(4) => ("S", None),
         KeyCode::F(5) => ("", Some(15)),
@@ -522,6 +534,55 @@ mod tests {
     }
 
     #[test]
+    fn f3_is_never_sent_as_a_cursor_position_report() {
+        let mut modes = modes();
+        assert_eq!(
+            encode_one(&key(KeyCode::F(3), Modifiers::empty()), &modes),
+            b"\x1bOR"
+        );
+        assert_eq!(
+            encode_one(&key(KeyCode::F(3), Modifiers::CTRL), &modes),
+            b"\x1b[13;5~"
+        );
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE;
+        assert_eq!(
+            encode_one(&key(KeyCode::F(3), Modifiers::empty()), &modes),
+            b"\x1b[13~"
+        );
+        assert_eq!(
+            encode_one(&key(KeyCode::F(3), Modifiers::CTRL), &modes),
+            b"\x1b[13;5~"
+        );
+    }
+
+    #[test]
+    fn ctrl_with_a_key_that_has_no_control_byte_sends_the_key() {
+        // Alt with nothing after it would be an escape press.
+        for (c, bytes) in [('1', &b"\x1b1"[..]), ('-', b"\x1b-"), ('.', b"\x1b.")] {
+            assert_eq!(
+                encode_one(
+                    &key(KeyCode::Char(c), Modifiers::CTRL | Modifiers::ALT),
+                    &modes()
+                ),
+                bytes,
+                "{c:?}"
+            );
+            assert_eq!(
+                encode_one(&key(KeyCode::Char(c), Modifiers::CTRL), &modes()),
+                &bytes[1..],
+                "{c:?}"
+            );
+        }
+        assert!(
+            encode_one(
+                &key(KeyCode::Char('x'), Modifiers::SUPER | Modifiers::ALT),
+                &modes()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn kitty_disambiguation_keeps_legacy_enter_tab_and_backspace() {
         // What Neovim 0.11 pushes: disambiguate alone. Kitty and Ghostty send
         // these three as their legacy bytes until a modifier is held.
@@ -709,6 +770,15 @@ mod tests {
                     Mods::CTRL | Mods::SHIFT,
                     'a',
                 ),
+                // As the client sends it: no text with alt held.
+                (
+                    KeyCode::Char('A'),
+                    Modifiers::ALT | Modifiers::SHIFT,
+                    None,
+                    Key::A,
+                    Mods::ALT | Mods::SHIFT,
+                    'a',
+                ),
                 (
                     KeyCode::Char('A'),
                     Modifiers::SHIFT,
@@ -721,9 +791,16 @@ mod tests {
             for (code, mods, text, gkey, gmods, unshifted) in cases {
                 let mut event = KeyEvent::press(code, mods);
                 event.text = text.map(str::to_owned);
+                // The client gives no text with ctrl or alt, where a
+                // terminal's layout still gives Ghostty the shifted letter.
+                let typed = match code {
+                    KeyCode::Char(c) if mods.contains(Modifiers::SHIFT) => Some(c.to_string()),
+                    _ => None,
+                };
+                let gtext = text.or(typed.as_deref());
                 assert_eq!(
                     String::from_utf8_lossy(&encode_one(&InputEvent::Key(event), &modes)),
-                    String::from_utf8_lossy(&ghostty_press(gkey, gmods, text, unshifted, flags)),
+                    String::from_utf8_lossy(&ghostty_press(gkey, gmods, gtext, unshifted, flags)),
                     "{code:?} {mods:?} under flags {flags}"
                 );
             }
@@ -788,6 +865,13 @@ mod tests {
             KITTY_EVENT_TYPES,
             KITTY_DISAMBIGUATE | KITTY_EVENT_TYPES,
             KITTY_DISAMBIGUATE | KITTY_EVENT_TYPES | KITTY_ALTERNATE_KEYS,
+            // With associated text, a release still carries none.
+            KITTY_EVENT_TYPES | KITTY_TEXT,
+            KITTY_DISAMBIGUATE
+                | KITTY_EVENT_TYPES
+                | KITTY_ALTERNATE_KEYS
+                | KITTY_ALL_KEYS
+                | KITTY_TEXT,
         ] {
             modes.kitty_keyboard = flags;
             assert_eq!(
