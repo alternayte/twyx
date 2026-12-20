@@ -80,7 +80,18 @@ impl HolderLink {
             .name(format!("twyx-holder-out-{pane}"))
             .spawn(move || {
                 for message in queued {
-                    if wire::write(&mut writer, &message).is_err() {
+                    // A message too large to send, such as a huge paste, is
+                    // left out; the link stays good for the next key.
+                    let framed = match wire::encode(&message) {
+                        Ok(framed) => framed,
+                        Err(error) => {
+                            eprintln!("twyx daemon: a message to pane {pane}: {error:#}");
+                            continue;
+                        }
+                    };
+                    // A socket that fails is closed at the holder's end too;
+                    // the reader sees that.
+                    if wire::write_encoded(&mut writer, &framed).is_err() {
                         break;
                     }
                 }
