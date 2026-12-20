@@ -7,6 +7,26 @@ use std::time::Duration;
 /// How long the holder collects output before it publishes one frame.
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 
+/// The PTY output chunks a holder reads ahead of its engine. A pane that
+/// writes faster than the engine parses waits in `write`, as it would on a
+/// slow terminal, so a flood costs no memory.
+pub const OUTPUT_QUEUE_CHUNKS: usize = 8;
+
+/// The most bytes the holder reads from the PTY at once.
+pub const OUTPUT_CHUNK_BYTES: usize = 64 << 10;
+
+/// The output the holder parses before it serves commands and publishes a
+/// frame again, in bytes and in time, so keys, kills and frames keep
+/// coming while a pane floods.
+pub const OUTPUT_BUDGET_BYTES: usize = 256 << 10;
+
+/// See `OUTPUT_BUDGET_BYTES`.
+pub const OUTPUT_BUDGET_TIME: Duration = Duration::from_millis(8);
+
+/// The frames a holder hands to a daemon that has not read them yet. Past
+/// this the holder waits and sends one frame with every change since.
+pub const FRAMES_IN_FLIGHT: usize = 4;
+
 /// The largest message either side accepts on a socket.
 pub const MAX_MESSAGE_BYTES: usize = 16 << 20;
 

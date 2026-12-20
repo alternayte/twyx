@@ -2,13 +2,22 @@
 //!
 //! Threads: the reader pulls PTY output, the waiter collects the exit status,
 //! the acceptor serves the daemon's socket, and this thread owns the engine.
+//!
+//! Output and commands travel apart. The reader hands output to a short
+//! bounded queue, so a pane that writes faster than the engine parses waits
+//! in `write`, as it would on a slow terminal. Commands, the exit status and
+//! daemons that attach come on a queue of their own, and this thread serves
+//! them before each share of output, so keys and kills reach a pane that
+//! floods, and frames keep coming while it does.
 
 use std::io::{BufReader, BufWriter, Read};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use portable_pty::{Child, ChildKiller};
@@ -36,18 +45,67 @@ pub struct Config {
     pub build: String,
     pub spawn: Spawn,
     pub scrollback_lines: u32,
-    pub exit_grace: std::time::Duration,
+    pub exit_grace: Duration,
     /// Where the pane's history goes; `None` writes none.
     pub history: Option<PathBuf>,
 }
 
+/// What wakes the engine thread.
 enum Event {
+    /// Output waits in the output queue.
+    Output,
+    Exit(ExitState),
+    Attach(Hello, Outbox),
+    Command(ToHolder, Outbox),
+}
+
+/// What the reader hands the engine thread, in the order the PTY gave it.
+enum Chunk {
     Output(Vec<u8>),
     /// The pty has no more output.
     Closed,
-    Exit(ExitState),
-    Attach(Hello, Sender<FromHolder>),
-    Command(ToHolder, Sender<FromHolder>),
+}
+
+/// Wakes the engine thread for output, once until it looks at the queue.
+#[derive(Clone)]
+struct Waker {
+    events: Sender<Event>,
+    pending: Arc<AtomicBool>,
+}
+
+impl Waker {
+    fn wake(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            let _ = self.events.send(Event::Output);
+        }
+    }
+}
+
+/// A frame count that marks a link whose writer stopped.
+const LINK_CLOSED: usize = usize::MAX / 2;
+
+/// The holder's end of one daemon's link: messages for its writer thread,
+/// and how many frames the writer has not written yet.
+#[derive(Clone)]
+struct Outbox {
+    sender: Sender<FromHolder>,
+    frames: Arc<AtomicUsize>,
+}
+
+impl Outbox {
+    fn new(sender: Sender<FromHolder>) -> Self {
+        Self {
+            sender,
+            frames: Arc::default(),
+        }
+    }
+
+    /// Whether the writer has room for another frame; `None` once it
+    /// stopped.
+    fn frame_room(&self) -> Option<bool> {
+        let frames = self.frames.load(Ordering::Acquire);
+        (frames < LINK_CLOSED).then_some(frames < tuning::FRAMES_IN_FLIGHT)
+    }
 }
 
 pub fn run(
@@ -56,6 +114,12 @@ pub fn run(
 ) -> Result<()> {
     let listener = listen(&config.socket)?;
     let (events, inbound) = mpsc::channel::<Event>();
+    let (chunks, output) = mpsc::sync_channel::<Chunk>(tuning::OUTPUT_QUEUE_CHUNKS);
+    let waker = Waker {
+        events: events.clone(),
+        pending: Arc::default(),
+    };
+    let woken = Arc::clone(&waker.pending);
 
     let pty = Pty::spawn(&config.spawn)?;
     let (master, child) = pty.split();
@@ -66,7 +130,7 @@ pub fn run(
     let input = InputQueue::start(master.writer()?)?;
     let engine = make_engine(Box::new(QueueWriter::new(input.clone())))?;
 
-    spawn_reader(master.reader()?, events.clone())?;
+    spawn_reader(master.reader()?, chunks, waker)?;
     spawn_waiter(child, events.clone())?;
     spawn_acceptor(listener, events)?;
 
@@ -86,6 +150,15 @@ pub fn run(
         builder: FrameBuilder::new(config.spawn.cols, config.spawn.rows),
         scanner: Scanner::default(),
         watch: Watch::new(),
+        output,
+        woken,
+        out: None,
+        dirty: true,
+        last_frame: Instant::now(),
+        exited: None,
+        ending: None,
+        closed: false,
+        deadline: None,
     }
     .run(&inbound)
 }
@@ -101,6 +174,23 @@ struct Core<'a> {
     builder: FrameBuilder,
     scanner: Scanner,
     watch: Watch,
+    output: Receiver<Chunk>,
+    /// Cleared before the output queue is read, so the reader wakes this
+    /// thread again for output that comes after.
+    woken: Arc<AtomicBool>,
+    /// The daemon that attached last.
+    out: Option<Outbox>,
+    /// The screen changed since the last frame.
+    dirty: bool,
+    /// When a frame was last sent, or last held back for a daemon that is
+    /// behind.
+    last_frame: Instant,
+    exited: Option<ExitState>,
+    /// The child's exit, held until the pty has given its last output.
+    ending: Option<(ExitState, Instant)>,
+    closed: bool,
+    /// When a finished pane stops waiting for the daemon's acknowledgement.
+    deadline: Option<Instant>,
 }
 
 /// What the holder watches for the daemon's agent state: the foreground
@@ -119,7 +209,9 @@ struct Watch {
 
 impl Watch {
     fn new() -> Self {
-        let long_ago = Instant::now() - tuning::FOREGROUND_POLL;
+        let long_ago = Instant::now()
+            .checked_sub(tuning::FOREGROUND_POLL)
+            .unwrap_or_else(Instant::now);
         Self {
             foreground: None,
             polled: long_ago,
@@ -130,115 +222,73 @@ impl Watch {
             read: Instant::now(),
         }
     }
+
+    /// When the screen is next read: once output pauses, or at the latest
+    /// a while after the last read while it keeps changing.
+    fn next_read(&self) -> Option<Instant> {
+        (self.agent.is_some() && self.changed)
+            .then(|| (self.output + tuning::SCREEN_SETTLE).min(self.read + tuning::SCREEN_READ_MAX))
+    }
 }
 
 impl Core<'_> {
     fn run(mut self, inbound: &Receiver<Event>) -> Result<()> {
-        let mut out: Option<Sender<FromHolder>> = None;
-        let mut dirty = true;
-        let mut last_frame = Instant::now();
-        let mut exited: Option<ExitState> = None;
-        let mut deadline: Option<Instant> = None;
-        // The child's exit, held until the pty has given its last output.
-        let mut ending: Option<(ExitState, Instant)> = None;
-        let mut closed = false;
-
+        // Output was left in the queue when the last share ran out.
+        let mut more = false;
         loop {
             // A pane that ended writes no more history; its log has it all.
-            if exited.is_none() {
+            if self.exited.is_none() {
                 self.checkpoint();
             }
-            let mut events = Vec::new();
-            match inbound.recv_timeout(tuning::FRAME_INTERVAL) {
-                Ok(event) => events.push(event),
+
+            // Commands first: every one that waits is served before more
+            // output is parsed.
+            let wait = if more {
+                Duration::ZERO
+            } else {
+                tuning::FRAME_INTERVAL
+            };
+            match inbound.recv_timeout(wait) {
+                Ok(event) => {
+                    if let Some(result) = self.event(event) {
+                        return result;
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             while let Ok(event) = inbound.try_recv() {
-                events.push(event);
-            }
-
-            for event in events {
-                match event {
-                    Event::Output(bytes) => {
-                        if exited.is_some() {
-                            continue;
-                        }
-                        self.output(&bytes, &mut out);
-                        dirty = true;
-                    }
-                    Event::Closed => closed = true,
-                    Event::Exit(state) => {
-                        if exited.is_none() && ending.is_none() {
-                            ending = Some((state, Instant::now() + tuning::EXIT_DRAIN));
-                        }
-                    }
-                    Event::Attach(hello, sender) => {
-                        if hello.major != MAJOR {
-                            let _ = sender.send(FromHolder::Unsupported {
-                                major: MAJOR,
-                                minor: MINOR,
-                            });
-                            continue;
-                        }
-                        self.builder.reset_consumer();
-                        let view = self.engine.view();
-                        let snapshot = self.builder.snapshot(&view);
-                        let welcome = Welcome {
-                            major: MAJOR,
-                            minor: MINOR,
-                            pane: self.config.pane.raw(),
-                            build: self.config.build.clone(),
-                            snapshot: wire::encode_body(&snapshot)?,
-                        };
-                        let _ = sender.send(FromHolder::Welcome(welcome));
-                        out = Some(sender);
-                        // A pane that ended before the daemon attached still
-                        // owes it the exit status.
-                        if let Some(state) = &exited {
-                            send(&mut out, FromHolder::Exited(state.clone()));
-                        }
-                        self.resend_watch(&mut out);
-                        dirty = true;
-                        last_frame = Instant::now() - tuning::FRAME_INTERVAL;
-                    }
-                    Event::Command(command, sender) => {
-                        if out.is_none() {
-                            out = Some(sender);
-                        }
-                        if let Some(result) = self.command(command, &mut out, &mut dirty, &exited) {
-                            return result;
-                        }
-                    }
+                if let Some(result) = self.event(event) {
+                    return result;
                 }
             }
 
+            more = self.parse_output();
+
             // Output still in the pty when the child exits belongs to its
             // final screen.
-            if ending
+            if self
+                .ending
                 .as_ref()
-                .is_some_and(|(_, drain)| closed || Instant::now() >= *drain)
-                && let Some((state, _)) = ending.take()
+                .is_some_and(|(_, drain)| self.closed || Instant::now() >= *drain)
+                && let Some((state, _)) = self.ending.take()
             {
-                send(&mut out, FromHolder::Exited(state.clone()));
-                exited = Some(state);
-                deadline = Some(Instant::now() + self.config.exit_grace);
-                dirty = true;
+                self.send(FromHolder::Exited(state.clone()));
+                self.exited = Some(state);
+                self.deadline = Some(Instant::now() + self.config.exit_grace);
+                self.dirty = true;
             }
 
-            if exited.is_none() {
-                self.poll_foreground(&mut out);
-                self.read_screen(&mut out);
+            if self.exited.is_none() {
+                self.poll_foreground();
+                self.read_screen();
             }
 
-            if dirty && last_frame.elapsed() >= tuning::FRAME_INTERVAL {
-                self.publish_frame(&mut out);
-                dirty = false;
-                last_frame = Instant::now();
-            }
+            self.publish_due(Instant::now());
 
-            if let Some(deadline) = deadline
-                && Instant::now() >= deadline
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
             {
                 return Ok(());
             }
@@ -247,39 +297,130 @@ impl Core<'_> {
         Ok(())
     }
 
+    fn event(&mut self, event: Event) -> Option<Result<()>> {
+        match event {
+            Event::Output => {}
+            Event::Exit(state) => {
+                if self.exited.is_none() && self.ending.is_none() {
+                    self.ending = Some((state, Instant::now() + tuning::EXIT_DRAIN));
+                }
+            }
+            Event::Attach(hello, out) => return self.attach(&hello, out).err().map(Err),
+            Event::Command(command, sender) => {
+                if self.out.is_none() {
+                    self.out = Some(sender);
+                }
+                return self.command(command);
+            }
+        }
+        None
+    }
+
+    fn attach(&mut self, hello: &Hello, out: Outbox) -> Result<()> {
+        if hello.major != MAJOR {
+            let _ = out.sender.send(FromHolder::Unsupported {
+                major: MAJOR,
+                minor: MINOR,
+            });
+            return Ok(());
+        }
+        self.builder.reset_consumer();
+        let view = self.engine.view();
+        let snapshot = self.builder.snapshot(&view);
+        let welcome = Welcome {
+            major: MAJOR,
+            minor: MINOR,
+            pane: self.config.pane.raw(),
+            build: self.config.build.clone(),
+            snapshot: wire::encode_body(&snapshot)?,
+        };
+        let _ = out.sender.send(FromHolder::Welcome(welcome));
+        self.out = Some(out);
+        // A pane that ended before the daemon attached still owes it the
+        // exit status.
+        if let Some(state) = self.exited.clone() {
+            self.send(FromHolder::Exited(state));
+        }
+        self.resend_watch();
+        self.dirty = true;
+        self.last_frame = Instant::now()
+            .checked_sub(tuning::FRAME_INTERVAL)
+            .unwrap_or_else(Instant::now);
+        Ok(())
+    }
+
+    /// Parses the output that waits, up to one share. Returns whether more
+    /// may be waiting.
+    fn parse_output(&mut self) -> bool {
+        self.woken.store(false, Ordering::Release);
+        let started = Instant::now();
+        let mut parsed = 0;
+        while parsed < tuning::OUTPUT_BUDGET_BYTES && started.elapsed() < tuning::OUTPUT_BUDGET_TIME
+        {
+            match self.output.try_recv() {
+                Ok(Chunk::Output(bytes)) => {
+                    parsed += bytes.len();
+                    // The output of a pane that ended is not its screen.
+                    if self.exited.is_none() {
+                        self.parse(&bytes);
+                    }
+                }
+                Ok(Chunk::Closed) | Err(TryRecvError::Disconnected) => {
+                    self.closed = true;
+                    return false;
+                }
+                Err(TryRecvError::Empty) => return false,
+            }
+        }
+        true
+    }
+
+    /// Feeds output to the engine, and publishes a frame when one is due.
+    fn parse(&mut self, bytes: &[u8]) {
+        self.output(bytes);
+        self.dirty = true;
+        self.publish_due(Instant::now());
+    }
+
+    /// Publishes a frame when one is due, a frame interval after the last.
+    fn publish_due(&mut self, now: Instant) {
+        if !self.dirty || now.saturating_duration_since(self.last_frame) < tuning::FRAME_INTERVAL {
+            return;
+        }
+        self.last_frame = now;
+        if self.publish_frame() {
+            self.dirty = false;
+        }
+    }
+
     /// Writes a checkpoint when one is due. Encoding happens here, on the
     /// engine's thread; the disk is the writer's.
     fn checkpoint(&mut self) {
         let Some(history) = &mut self.history else {
             return;
         };
-        if history.due()
-            && let Some(snapshot) = self.engine.encode_snapshot()
-        {
-            history.checkpoint(snapshot);
+        if !history.due() {
+            return;
+        }
+        match self.engine.encode_snapshot() {
+            Some(snapshot) => history.checkpoint(snapshot),
+            None => history.postpone(),
         }
     }
 
     /// A daemon that attaches learns what an earlier one was told.
-    fn resend_watch(&mut self, out: &mut Option<Sender<FromHolder>>) {
-        if let Some((pid, name)) = &self.watch.foreground {
-            send(
-                out,
-                FromHolder::Signal(Signal::Foreground {
-                    pid: *pid,
-                    name: name.clone(),
-                }),
-            );
+    fn resend_watch(&mut self) {
+        if let Some((pid, name)) = self.watch.foreground.clone() {
+            self.send(FromHolder::Signal(Signal::Foreground { pid, name }));
         }
         if self.watch.screen.is_some() {
-            send(
-                out,
-                FromHolder::Signal(Signal::Screen(self.watch.screen.clone())),
-            );
+            self.send(FromHolder::Signal(Signal::Screen(
+                self.watch.screen.clone(),
+            )));
         }
     }
 
-    fn poll_foreground(&mut self, out: &mut Option<Sender<FromHolder>>) {
+    fn poll_foreground(&mut self) {
         if self.watch.polled.elapsed() < tuning::FOREGROUND_POLL {
             return;
         }
@@ -305,22 +446,29 @@ impl Core<'_> {
             return;
         }
         self.watch.foreground = Some((pid, name.clone()));
-        send(out, FromHolder::Signal(Signal::Foreground { pid, name }));
+        self.send(FromHolder::Signal(Signal::Foreground { pid, name }));
+    }
+
+    /// Whether the screen is worth reading for the agent's rules: not in
+    /// copy mode.
+    fn screen_readable(&self) -> bool {
+        !self.engine.in_copy_mode()
     }
 
     /// Reads the screen once output pauses, or at least every so often while
     /// it keeps changing.
-    fn read_screen(&mut self, out: &mut Option<Sender<FromHolder>>) {
-        let Some(agent) = &self.watch.agent else {
-            return;
-        };
-        if !self.watch.changed
-            || self.engine.in_copy_mode()
-            || (self.watch.output.elapsed() < tuning::SCREEN_SETTLE
-                && self.watch.read.elapsed() < tuning::SCREEN_READ_MAX)
+    fn read_screen(&mut self) {
+        if !self
+            .watch
+            .next_read()
+            .is_some_and(|when| Instant::now() >= when)
+            || !self.screen_readable()
         {
             return;
         }
+        let Some(agent) = &self.watch.agent else {
+            return;
+        };
         let rows = screen_rows(&mut self.engine);
         let found = agent.read_screen(&rows).map(|rule| ScreenMatch {
             state: rule.state,
@@ -330,11 +478,11 @@ impl Core<'_> {
         self.watch.read = Instant::now();
         if found != self.watch.screen {
             self.watch.screen = found.clone();
-            send(out, FromHolder::Signal(Signal::Screen(found)));
+            self.send(FromHolder::Signal(Signal::Screen(found)));
         }
     }
 
-    fn agent(&mut self, rules: Option<AgentRules>, out: &mut Option<Sender<FromHolder>>) {
+    fn agent(&mut self, rules: Option<AgentRules>) {
         self.watch.agent = rules.and_then(|rules| {
             AgentKind::from_source(&rules.kind, &rules.rules)
                 .inspect_err(|error| eprintln!("twyx holder: agent rules: {error}"))
@@ -342,11 +490,11 @@ impl Core<'_> {
         });
         self.watch.changed = true;
         if self.watch.agent.is_none() && self.watch.screen.take().is_some() {
-            send(out, FromHolder::Signal(Signal::Screen(None)));
+            self.send(FromHolder::Signal(Signal::Screen(None)));
         }
     }
 
-    fn output(&mut self, bytes: &[u8], out: &mut Option<Sender<FromHolder>>) {
+    fn output(&mut self, bytes: &[u8]) {
         self.watch.changed = true;
         self.watch.output = Instant::now();
         if let Some(history) = &mut self.history {
@@ -362,49 +510,33 @@ impl Core<'_> {
                 PaneSignal::WorkingDirectory(directory) => Signal::WorkingDirectory(directory),
                 PaneSignal::Link(target) => Signal::Link(target),
             };
-            send(out, FromHolder::Signal(signal));
+            self.send(FromHolder::Signal(signal));
         }
 
         for signal in self.engine.advance(bytes) {
-            match signal {
-                EngineSignal::Title(title) => {
-                    send(out, FromHolder::Signal(Signal::Title(trim(&title))));
-                }
-                EngineSignal::Bell => send(out, FromHolder::Signal(Signal::Bell)),
+            let signal = match signal {
+                EngineSignal::Title(title) => Signal::Title(trim(&title)),
+                EngineSignal::Bell => Signal::Bell,
                 EngineSignal::ClipboardWrite(text) => {
-                    send(
-                        out,
-                        FromHolder::Signal(Signal::ClipboardWrite(trim_to(
-                            &text,
-                            tuning::CLIPBOARD_CHARS,
-                        ))),
-                    );
+                    Signal::ClipboardWrite(trim_to(&text, tuning::CLIPBOARD_CHARS))
                 }
-            }
+            };
+            self.send(FromHolder::Signal(signal));
         }
     }
 
-    fn command(
-        &mut self,
-        command: ToHolder,
-        out: &mut Option<Sender<FromHolder>>,
-        dirty: &mut bool,
-        exited: &Option<ExitState>,
-    ) -> Option<Result<()>> {
+    fn command(&mut self, command: ToHolder) -> Option<Result<()>> {
         match command {
             ToHolder::Hello(hello) => {
                 if hello.major != MAJOR {
-                    send(
-                        out,
-                        FromHolder::Unsupported {
-                            major: MAJOR,
-                            minor: MINOR,
-                        },
-                    );
+                    self.send(FromHolder::Unsupported {
+                        major: MAJOR,
+                        minor: MINOR,
+                    });
                 }
             }
             ToHolder::Input(event) => {
-                if exited.is_none() {
+                if self.exited.is_none() {
                     let mut bytes = Vec::new();
                     encode::encode(&event, &self.engine.modes(), &mut bytes);
                     self.input.send(bytes);
@@ -415,7 +547,7 @@ impl Core<'_> {
                 if let Err(error) = self.master.resize(cols, rows) {
                     return Some(Err(error));
                 }
-                *dirty = true;
+                self.dirty = true;
                 self.watch.changed = true;
             }
             ToHolder::Snapshot => {
@@ -423,18 +555,15 @@ impl Core<'_> {
                 let view = self.engine.view();
                 let snapshot = self.builder.snapshot(&view);
                 match wire::encode_body(&snapshot) {
-                    Ok(body) => send(
-                        out,
-                        FromHolder::Snapshot {
-                            seq: snapshot.seq,
-                            body,
-                        },
-                    ),
+                    Ok(body) => self.send(FromHolder::Snapshot {
+                        seq: snapshot.seq,
+                        body,
+                    }),
                     Err(error) => return Some(Err(error)),
                 }
             }
             ToHolder::AckExit => {
-                if exited.is_some() {
+                if self.exited.is_some() {
                     return Some(Ok(()));
                 }
             }
@@ -463,9 +592,9 @@ impl Core<'_> {
                     .take(usize::from(lines))
                     .collect();
                 rows.reverse();
-                send(out, FromHolder::Tail(rows.join("\n")));
+                self.send(FromHolder::Tail(rows.join("\n")));
             }
-            ToHolder::Ping => send(out, FromHolder::Pong),
+            ToHolder::Ping => self.send(FromHolder::Pong),
             ToHolder::Colours(colours) => {
                 let rgb = |[r, g, b]: [u8; 3]| twyx_core::theme::Rgb { r, g, b };
                 self.engine
@@ -473,18 +602,18 @@ impl Core<'_> {
             }
             ToHolder::Copy(action) => {
                 if let Some(text) = self.engine.copy(action) {
-                    send(out, FromHolder::Copied(text));
+                    self.send(FromHolder::Copied(text));
                 }
-                *dirty = true;
+                self.dirty = true;
                 self.watch.changed = true;
             }
-            ToHolder::Agent(rules) => self.agent(rules, out),
+            ToHolder::Agent(rules) => self.agent(rules),
             ToHolder::Inject { id, text } => {
-                let result = match exited {
+                let result = match self.exited {
                     Some(_) => Err("the pane ended".to_owned()),
                     None => self.inject(&text),
                 };
-                send(out, FromHolder::Injected { id, result });
+                self.send(FromHolder::Injected { id, result });
             }
         }
         None
@@ -513,23 +642,41 @@ impl Core<'_> {
         Ok(())
     }
 
-    fn publish_frame(&mut self, out: &mut Option<Sender<FromHolder>>) {
+    /// Sends a frame with every change since the last one. Returns false
+    /// when the daemon has not read the frames before it; the change then
+    /// goes in a later frame.
+    fn publish_frame(&mut self) -> bool {
+        let Some(out) = &self.out else {
+            // A daemon that attaches gets a snapshot.
+            return true;
+        };
+        match out.frame_room() {
+            Some(true) => {}
+            Some(false) => return false,
+            None => {
+                self.out = None;
+                return true;
+            }
+        }
         let view = self.engine.view();
         let frame = self.builder.frame(&view);
-        let Some(sender) = out else {
-            return;
-        };
         let Ok(body) = wire::encode_body(&frame) else {
-            return;
+            return true;
         };
-        if sender
-            .send(FromHolder::Frame {
-                seq: frame.seq,
-                body,
-            })
-            .is_err()
+        out.frames.fetch_add(1, Ordering::AcqRel);
+        self.send(FromHolder::Frame {
+            seq: frame.seq,
+            body,
+        });
+        true
+    }
+
+    /// Sends a message to the daemon, and forgets a daemon that is gone.
+    fn send(&mut self, message: FromHolder) {
+        if let Some(out) = &self.out
+            && out.sender.send(message).is_err()
         {
-            *out = None;
+            self.out = None;
         }
     }
 }
@@ -537,14 +684,6 @@ impl Core<'_> {
 /// A build stamp, so a client can tell a stale holder from a fresh one.
 pub fn build_id() -> String {
     twyx_protocol::BUILD_ID.to_owned()
-}
-
-fn send(out: &mut Option<Sender<FromHolder>>, message: FromHolder) {
-    if let Some(sender) = out
-        && sender.send(message).is_err()
-    {
-        *out = None;
-    }
 }
 
 fn trim(text: &str) -> String {
@@ -579,28 +718,36 @@ fn screen_rows(engine: &mut Engine) -> Vec<String> {
         .collect()
 }
 
-fn spawn_reader(mut reader: Box<dyn Read + Send>, events: Sender<Event>) -> Result<()> {
+fn spawn_reader(
+    mut reader: Box<dyn Read + Send>,
+    chunks: SyncSender<Chunk>,
+    waker: Waker,
+) -> Result<()> {
     thread::Builder::new()
         .name("twyx-pty-reader".to_owned())
         .spawn(move || {
-            let mut buffer = vec![0_u8; 64 * 1024];
+            let mut buffer = vec![0_u8; tuning::OUTPUT_CHUNK_BYTES];
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(count) => {
-                        if events
-                            .send(Event::Output(buffer[..count].to_vec()))
+                        // A full queue waits here, and the pane waits in
+                        // `write` until the engine catches up.
+                        if chunks
+                            .send(Chunk::Output(buffer[..count].to_vec()))
                             .is_err()
                         {
                             break;
                         }
+                        waker.wake();
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     // EIO once the child's side of the pty is gone.
                     Err(_) => break,
                 }
             }
-            let _ = events.send(Event::Closed);
+            let _ = chunks.send(Chunk::Closed);
+            waker.wake();
         })
         .context("start the pty reader")?;
     Ok(())
@@ -645,7 +792,7 @@ fn spawn_acceptor(listener: UnixListener, events: Sender<Event>) -> Result<()> {
     Ok(())
 }
 
-fn serve_daemon(stream: std::os::unix::net::UnixStream, events: Sender<Event>) {
+fn serve_daemon(stream: UnixStream, events: Sender<Event>) {
     let Ok(reader_stream) = stream.try_clone() else {
         return;
     };
@@ -666,14 +813,22 @@ fn serve_daemon(stream: std::os::unix::net::UnixStream, events: Sender<Event>) {
         return;
     }
 
-    let (out, queued) = mpsc::channel::<FromHolder>();
+    let (sender, queued) = mpsc::channel::<FromHolder>();
+    let out = Outbox::new(sender);
+    let frames = Arc::clone(&out.frames);
     let mut writer = BufWriter::new(stream);
     thread::spawn(move || {
         for message in queued {
-            if wire::write(&mut writer, &message).is_err() {
+            let frame = matches!(message, FromHolder::Frame { .. });
+            let written = wire::write(&mut writer, &message).is_ok();
+            if frame {
+                frames.fetch_sub(1, Ordering::AcqRel);
+            }
+            if !written {
                 break;
             }
         }
+        frames.store(LINK_CLOSED, Ordering::Release);
     });
 
     if events.send(Event::Attach(hello, out.clone())).is_err() {

@@ -1,0 +1,282 @@
+//! The holder under load: a pane that floods still gets its frames, keys
+//! and kills through.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::io::BufReader;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use twyx_core::pane::PaneId;
+use twyx_holder::engine::{self, Geometry};
+use twyx_holder::pty::Spawn;
+use twyx_holder::runtime::{self, Config};
+use twyx_protocol::grid::{Frame, Row};
+use twyx_protocol::holder::{FromHolder, Hello, MAJOR, MINOR, ToHolder};
+use twyx_protocol::wire;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const COLS: u16 = 80;
+const ROWS: u16 = 24;
+
+/// A holder on its own named thread, and a daemon's end of its socket.
+struct Holder {
+    dir: PathBuf,
+    writer: UnixStream,
+    messages: Receiver<(Instant, FromHolder)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Holder {
+    fn start(script: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("twyx-load-{}-{id}", std::process::id()));
+        let socket = dir.join("pane.sock");
+        let config = Config {
+            socket: socket.clone(),
+            pane: PaneId::from_raw(1),
+            build: "test".to_owned(),
+            spawn: Spawn {
+                argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), script.to_owned()],
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+                cols: COLS,
+                rows: ROWS,
+            },
+            scrollback_lines: 1000,
+            exit_grace: Duration::from_secs(5),
+            history: None,
+        };
+        let geometry = Geometry {
+            cols: COLS,
+            rows: ROWS,
+            scrollback_lines: 1000,
+        };
+        let thread = format!("holder-load-{id}");
+        let handle = thread::Builder::new()
+            .name(thread.clone())
+            .spawn(move || {
+                runtime::run(config, move |answerback| {
+                    engine::create(geometry, answerback)
+                })
+                .expect("the holder runs");
+            })
+            .expect("start the holder thread");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            if let Ok(stream) = UnixStream::connect(&socket) {
+                break stream;
+            }
+            assert!(Instant::now() < deadline, "the holder never listened");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let mut writer = stream.try_clone().expect("clone the stream");
+        wire::write(
+            &mut writer,
+            &ToHolder::Hello(Hello {
+                major: MAJOR,
+                minor: MINOR,
+                pane: 1,
+                build: "test".to_owned(),
+            }),
+        )
+        .expect("send the hello");
+
+        let (sink, messages) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stream);
+            while let Ok(Some(message)) = wire::read::<FromHolder>(&mut reader) {
+                if sink.send((Instant::now(), message)).is_err() {
+                    return;
+                }
+            }
+        });
+        let holder = Self {
+            dir,
+            writer,
+            messages,
+            handle: Some(handle),
+        };
+        match holder.next(Duration::from_secs(5)) {
+            Some((_, FromHolder::Welcome(_))) => {}
+            other => panic!("expected a welcome, got {other:?}"),
+        }
+        holder
+    }
+
+    fn send(&mut self, command: &ToHolder) {
+        wire::write(&mut self.writer, command).expect("send a command");
+    }
+
+    fn next(&self, limit: Duration) -> Option<(Instant, FromHolder)> {
+        match self.messages.recv_timeout(limit) {
+            Ok(message) => Some(message),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => panic!("the holder closed the socket"),
+        }
+    }
+
+    /// Kills the pane and waits for the holder to end.
+    fn finish(mut self) {
+        self.send(&ToHolder::KillGroup);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "the pane never exited");
+            if let Some((_, FromHolder::Exited(_))) = self.next(Duration::from_secs(1)) {
+                break;
+            }
+        }
+        self.send(&ToHolder::AckExit);
+        self.handle
+            .take()
+            .expect("a running holder")
+            .join()
+            .expect("the holder exits after the acknowledgement");
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn text(rows: &[Row]) -> String {
+    rows.iter()
+        .map(|row| {
+            row.cells
+                .iter()
+                .map(|cell| cell.text.as_str())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn frame_text(body: &[u8]) -> String {
+    let frame: Frame = wire::decode_body(body).expect("decode a frame");
+    text(
+        &frame
+            .changed
+            .into_iter()
+            .map(|update| Row {
+                cells: update.cells,
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The resident memory of this process, which runs the holder, in KiB.
+fn resident_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .expect("read status")
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| value.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("a resident size")
+}
+
+#[test]
+fn a_pane_that_floods_still_gets_frames_and_commands_through_in_bounded_memory() {
+    // Fifty megabytes as fast as the pane can write them, then a marker.
+    let mut holder = Holder::start(
+        "yes 'twyx flood 0123456789 abcdefghijklmnopqrstuvwxyz' | head -c 50000000; \
+         printf '\\nflood done\\n'; exec sleep 60",
+    );
+    let started = Instant::now();
+    let baseline = resident_kib();
+    let mut peak = baseline;
+    let mut last_frame: Option<Instant> = None;
+    let mut longest_gap = Duration::ZERO;
+    let mut frames = 0_u32;
+    let mut slowest_pong = Duration::ZERO;
+    let mut pings = 0_u32;
+
+    'flood: loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "the flood never ended"
+        );
+        let sent = Instant::now();
+        holder.send(&ToHolder::Ping);
+        pings += 1;
+        loop {
+            let (at, message) = holder
+                .next(Duration::from_secs(5))
+                .expect("the holder answers within seconds during a flood");
+            match message {
+                FromHolder::Frame { body, .. } => {
+                    frames += 1;
+                    if let Some(last) = last_frame {
+                        longest_gap = longest_gap.max(at - last);
+                    }
+                    last_frame = Some(at);
+                    if frame_text(&body).contains("flood done") {
+                        break 'flood;
+                    }
+                }
+                FromHolder::Pong => {
+                    slowest_pong = slowest_pong.max(at - sent);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        peak = peak.max(resident_kib());
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let took = started.elapsed();
+    eprintln!(
+        "flood of 50 MB: {took:?}, {frames} frames, longest gap {longest_gap:?}, \
+         {pings} pings, slowest pong {slowest_pong:?}, memory {baseline} KiB to {peak} KiB"
+    );
+    assert!(
+        slowest_pong < Duration::from_millis(500),
+        "a command waited {slowest_pong:?} behind output"
+    );
+    assert!(
+        longest_gap < Duration::from_millis(250),
+        "no frame for {longest_gap:?} during the flood"
+    );
+    assert!(
+        peak < baseline + 64 * 1024,
+        "memory grew from {baseline} KiB to {peak} KiB"
+    );
+    holder.finish();
+}
+
+#[test]
+fn a_kill_reaches_a_pane_that_floods_at_once() {
+    let mut holder = Holder::start("exec yes 'twyx flood'");
+    // Let the flood fill every queue on the way.
+    let flooding = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < flooding {
+        holder.next(Duration::from_millis(100));
+    }
+    let sent = Instant::now();
+    holder.send(&ToHolder::KillGroup);
+    loop {
+        let (at, message) = holder
+            .next(Duration::from_secs(5))
+            .expect("the pane exits within seconds of the kill");
+        if let FromHolder::Exited(_) = message {
+            let took = at - sent;
+            assert!(took < Duration::from_secs(1), "the kill took {took:?}");
+            break;
+        }
+    }
+    holder.send(&ToHolder::AckExit);
+    holder
+        .handle
+        .take()
+        .unwrap()
+        .join()
+        .expect("the holder ends");
+}
