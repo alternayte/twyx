@@ -5,10 +5,18 @@
 //! right corner it resizes it. Over the focused pane, a program that asked
 //! for the mouse gets it; otherwise a drag selects text, and the release
 //! copies it. Shift always selects.
+//!
+//! The wheel goes to the pane under the pointer, focused or not, and moves
+//! no focus. A program that asked for the mouse gets the wheel; on the
+//! alternate screen a program gets arrow keys, unless it turned alternate
+//! scroll off; anywhere else the wheel scrolls the pane's viewport through
+//! its history, with no mode to leave: the next key typed into the pane
+//! brings it back.
 
 use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use twyx_core::layout::{Cells, Fractions, LeafId, Side, rule_at, under};
-use twyx_protocol::client::ToDaemon;
+use twyx_core::keys::Mode;
+use twyx_core::layout::{Cells, Fractions, LeafId, Placed, Side, rule_at, under};
+use twyx_protocol::client::{PaneState, ToDaemon};
 use twyx_protocol::grid::MouseMode;
 use twyx_protocol::holder::CopyAction;
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
@@ -39,18 +47,39 @@ enum Drag {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Send(ToDaemon),
-    /// The wheel scrolled a pane back: the client is in copy mode now.
+    /// The wheel scrolled the focused pane back in copy mode, as a daemon
+    /// from before client protocol minor 18 has it: the client is in copy
+    /// mode now.
     OpenCopy,
     /// Put this text on the outer terminal's clipboard.
     Copy(String),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Mouse {
     drag: Option<Drag>,
+    /// Lines one notch of the wheel scrolls.
+    pub notch: u16,
+    /// Whether the daemon scrolls and sends input to a pane that does not
+    /// have the focus: client protocol minor 18 or later.
+    pub targets: bool,
+}
+
+impl Default for Mouse {
+    fn default() -> Self {
+        Self::new(twyx_core::config::SCROLL_LINES, true)
+    }
 }
 
 impl Mouse {
+    pub fn new(notch: u16, targets: bool) -> Self {
+        Self {
+            drag: None,
+            notch,
+            targets,
+        }
+    }
+
     pub fn selection(&self) -> Option<Selection> {
         match self.drag {
             Some(Drag::Select(selection)) => Some(selection),
@@ -64,7 +93,7 @@ impl Mouse {
             MouseEventKind::Down(MouseButton::Left) => self.press(scene, mouse),
             MouseEventKind::Drag(MouseButton::Left) => self.drag(scene, mouse, at),
             MouseEventKind::Up(MouseButton::Left) => self.release(scene, mouse),
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => wheel(scene, mouse),
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.wheel(scene, mouse),
             _ => to_focused(scene, mouse).into_iter().collect(),
         }
     }
@@ -219,53 +248,84 @@ impl Mouse {
             Some(_) => Vec::new(),
         }
     }
-}
 
-/// The wheel scrolls a program that asked for the mouse. A full-screen
-/// program that did not gets arrow keys, as most terminals send.
-fn wheel(scene: &Scene<'_>, mouse: MouseEvent) -> Vec<Action> {
-    let placed = scene.placed();
-    let Some(target) = under(&placed, mouse.column, mouse.row) else {
-        return Vec::new();
-    };
-    if Some(target.leaf.id) != scene.focus {
-        return Vec::new();
-    }
-    let Some(pane) = target.leaf.terminal().map(|pane| pane.raw()) else {
-        return Vec::new();
-    };
-    if wants_mouse(scene, pane) {
-        return to_focused(scene, mouse).into_iter().collect();
-    }
-    if !scene
-        .views
-        .get(&pane)
-        .is_some_and(|view| view.modes.alt_screen)
-    {
-        // A shell's history scrolls in copy mode, as in tmux.
-        let lines = if mouse.kind == MouseEventKind::ScrollUp {
-            -3
-        } else {
-            3
+    /// The wheel over the pane under the pointer.
+    fn wheel(&self, scene: &Scene<'_>, mouse: MouseEvent) -> Vec<Action> {
+        let placed = scene.placed();
+        let Some(target) = under(&placed, mouse.column, mouse.row).filter(|p| p.content) else {
+            return Vec::new();
         };
-        return vec![
-            Action::OpenCopy,
-            Action::Send(ToDaemon::Copy(CopyAction::Scroll(lines))),
-        ];
+        let Some(pane) = target.leaf.terminal().map(|pane| pane.raw()) else {
+            return Vec::new();
+        };
+        let Some(view) = scene.views.get(&pane) else {
+            return Vec::new();
+        };
+        let focused = Some(target.leaf.id) == scene.focus;
+        let up = mouse.kind == MouseEventKind::ScrollUp;
+        let notch = i32::from(self.notch.max(1));
+        let lines = if up { -notch } else { notch };
+        // Copy mode the user opened scrolls its own cursor, as it always did.
+        if focused && scene.keymap.mode() == Mode::Copy {
+            return vec![Action::Send(ToDaemon::Copy(CopyAction::Scroll(lines)))];
+        }
+        let running = scene
+            .panes
+            .get(&pane)
+            .is_some_and(|info| info.state == PaneState::Running);
+        // A daemon from before minor 18 reaches only the focused pane.
+        if !self.targets && !focused {
+            return Vec::new();
+        }
+        let input = |event: InputEvent| {
+            Action::Send(if focused {
+                ToDaemon::Input(event)
+            } else {
+                ToDaemon::InputTo { pane, event }
+            })
+        };
+        if running && view.modes.mouse != MouseMode::Off {
+            return local(target, mouse)
+                .and_then(|local| input::to_input(Event::Mouse(local)))
+                .map(input)
+                .into_iter()
+                .collect();
+        }
+        if view.modes.alt_screen {
+            // Alternate scroll (DECSET 1007), on unless the program turned it
+            // off: the program gets arrow keys, as a terminal sends them.
+            if !running || !view.viewport.alternate_scroll {
+                return Vec::new();
+            }
+            let code = if up { KeyCode::Up } else { KeyCode::Down };
+            return (0..notch)
+                .map(|_| input(InputEvent::Key(KeyEvent::press(code, Modifiers::empty()))))
+                .collect();
+        }
+        // Down at the live screen, or up at the top of the history, has
+        // nowhere to go.
+        let at_end = if up {
+            view.viewport.up >= view.scrollback
+        } else {
+            view.viewport.up == 0
+        };
+        if at_end {
+            return Vec::new();
+        }
+        if !self.targets {
+            // The old way: copy mode, which shows in the status bar and
+            // closes with its keys.
+            return if running && up {
+                vec![
+                    Action::OpenCopy,
+                    Action::Send(ToDaemon::Copy(CopyAction::Scroll(lines))),
+                ]
+            } else {
+                Vec::new()
+            };
+        }
+        vec![Action::Send(ToDaemon::Scroll { pane, lines })]
     }
-    let code = if mouse.kind == MouseEventKind::ScrollUp {
-        KeyCode::Up
-    } else {
-        KeyCode::Down
-    };
-    (0..3)
-        .map(|_| {
-            Action::Send(ToDaemon::Input(InputEvent::Key(KeyEvent::press(
-                code,
-                Modifiers::empty(),
-            ))))
-        })
-        .collect()
 }
 
 fn wants_mouse(scene: &Scene<'_>, pane: u64) -> bool {
@@ -281,16 +341,21 @@ fn to_focused(scene: &Scene<'_>, mouse: MouseEvent) -> Option<Action> {
     let target = placed
         .iter()
         .find(|p| Some(p.leaf.id) == scene.focus && p.content)?;
+    input::to_input(Event::Mouse(local(target, mouse)?))
+        .map(|event| Action::Send(ToDaemon::Input(event)))
+}
+
+/// The event in a pane's own cells, cut to its edges.
+fn local(target: &Placed, mouse: MouseEvent) -> Option<MouseEvent> {
     let inner = target.inner;
     if inner.width == 0 || inner.height == 0 {
         return None;
     }
-    let local = MouseEvent {
+    Some(MouseEvent {
         column: mouse.column.clamp(inner.x, inner.right() - 1) - inner.x,
         row: mouse.row.clamp(inner.y, inner.bottom() - 1) - inner.y,
         ..mouse
-    };
-    input::to_input(Event::Mouse(local)).map(|event| Action::Send(ToDaemon::Input(event)))
+    })
 }
 
 /// The area the scene placed the tab's leaves in.
@@ -302,4 +367,263 @@ fn tab_area(scene: &Scene<'_>) -> Option<Cells> {
         width: cols,
         height: rows,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use crossterm::event::KeyModifiers;
+    use twyx_core::keys::Keymap;
+    use twyx_core::layout::{Axis, Layout, Leaf};
+    use twyx_core::pane::PaneId;
+    use twyx_core::theme::{Theme, Variant};
+    use twyx_protocol::client::{Launch, PaneInfo, TabInfo, WorkspaceInfo};
+    use twyx_protocol::input::{MouseAction, MouseButton as Button};
+    use twyx_protocol::view::View;
+
+    use super::*;
+    use crate::chrome::{Depth, Pen};
+    use crate::document::{Documents, Tops};
+    use crate::review::Reviews;
+
+    /// Two panes side by side, as `"╭─ p1 ───╮ ╭─ p2 ──╮"`: pane 1's cells
+    /// start at column 1 and pane 2's at column 12, both on rows 2 and 3.
+    /// Pane 2 has the focus.
+    struct Two {
+        views: [View; 2],
+        states: [PaneState; 2],
+        keymap: Keymap,
+    }
+
+    /// A shell's screen with 100 lines of history, at its live screen.
+    fn shell() -> View {
+        let mut view = View::new(8, 2);
+        view.scrollback = 100;
+        view
+    }
+
+    impl Two {
+        fn new(left: View) -> Self {
+            Self {
+                views: [left, shell()],
+                states: [PaneState::Running, PaneState::Running],
+                keymap: Keymap::default(),
+            }
+        }
+
+        fn wheel(&self, mouse: &Mouse, up: bool, column: u16) -> Vec<Action> {
+            let leaf = |n: u64| Leaf::pane(LeafId(n), PaneId::from_raw(n));
+            let mut layout = Layout::default();
+            layout.split(None, leaf(1), Axis::Row);
+            layout.split(Some(LeafId(1)), leaf(2), Axis::Row);
+            let workspace = WorkspaceInfo {
+                workspace: 1,
+                name: "default".to_owned(),
+                directory: "/home/n/project".to_owned(),
+                worktree: None,
+                tabs: vec![TabInfo {
+                    tab: 7,
+                    name: "main".to_owned(),
+                    layout,
+                    lease: Some(1),
+                    cols: 20,
+                    rows: 4,
+                }],
+            };
+            let info = |pane: u64, state: PaneState| PaneInfo {
+                pane,
+                cols: 8,
+                rows: 2,
+                state,
+                launch: Launch::Shell,
+                cwd: "/home/n/project".to_owned(),
+                title: String::new(),
+                agent: None,
+                resume: None,
+            };
+            let [first, second] = self.states.clone();
+            let panes = HashMap::from([(1, info(1, first)), (2, info(2, second))]);
+            let [left, right] = self.views.clone();
+            let views = HashMap::from([(1, left), (2, right)]);
+            let pen = Pen::on_paper(Theme::sheet(Variant::Dark), Depth::Truecolor);
+            let scene = Scene {
+                pen: &pen,
+                cols: 20,
+                rows: 6,
+                client: 1,
+                workspace: Some(&workspace),
+                tab: Some(7),
+                focus: Some(LeafId(2)),
+                panes: &panes,
+                views: &views,
+                keymap: &self.keymap,
+                selection: None,
+                overlay: None,
+                notice: None,
+                overview: None,
+                inbox: &[],
+                reviews: &Reviews::default(),
+                documents: &Documents::default(),
+                tops: &Tops::default(),
+                checks: None,
+                files: &[],
+                files_error: None,
+                sidebar: None,
+            };
+            let mut mouse_state = Mouse::new(mouse.notch, mouse.targets);
+            mouse_state.handle(
+                &scene,
+                MouseEvent {
+                    kind: if up {
+                        MouseEventKind::ScrollUp
+                    } else {
+                        MouseEventKind::ScrollDown
+                    },
+                    column,
+                    row: 2,
+                    modifiers: KeyModifiers::NONE,
+                },
+            )
+        }
+    }
+
+    const LEFT: u16 = 3;
+    const RIGHT: u16 = 14;
+
+    fn scroll(pane: u64, lines: i32) -> Vec<Action> {
+        vec![Action::Send(ToDaemon::Scroll { pane, lines })]
+    }
+
+    fn keys(code: KeyCode, to: Option<u64>) -> Vec<Action> {
+        let event = InputEvent::Key(KeyEvent::press(code, Modifiers::empty()));
+        let request = match to {
+            Some(pane) => ToDaemon::InputTo {
+                pane,
+                event: event.clone(),
+            },
+            None => ToDaemon::Input(event),
+        };
+        vec![Action::Send(request); 3]
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_pane_under_the_pointer_without_copy_mode_or_focus() {
+        let two = Two::new(shell());
+        let mouse = Mouse::default();
+        assert_eq!(two.wheel(&mouse, true, LEFT), scroll(1, -3));
+        assert_eq!(two.wheel(&mouse, true, RIGHT), scroll(2, -3));
+    }
+
+    #[test]
+    fn the_wheel_down_at_the_live_screen_does_nothing() {
+        let mut two = Two::new(shell());
+        let mouse = Mouse::default();
+        assert_eq!(two.wheel(&mouse, false, LEFT), []);
+        two.views[0].viewport.up = 5;
+        assert_eq!(two.wheel(&mouse, false, LEFT), scroll(1, 3));
+        // Up at the top of the history has nowhere to go either.
+        two.views[0].viewport.up = 100;
+        assert_eq!(two.wheel(&mouse, true, LEFT), []);
+        let mut empty = Two::new(View::new(8, 2));
+        assert_eq!(empty.wheel(&mouse, true, LEFT), []);
+        empty.views[0].scrollback = 1;
+        assert_eq!(empty.wheel(&mouse, true, LEFT), scroll(1, -3));
+    }
+
+    #[test]
+    fn the_wheel_on_the_alternate_screen_sends_arrows_while_alternate_scroll_is_on() {
+        let mut two = Two::new(shell());
+        two.views[0].modes.alt_screen = true;
+        two.views[1].modes.alt_screen = true;
+        let mouse = Mouse::default();
+        assert_eq!(two.wheel(&mouse, true, LEFT), keys(KeyCode::Up, Some(1)));
+        assert_eq!(two.wheel(&mouse, false, RIGHT), keys(KeyCode::Down, None));
+        two.views[0].viewport.alternate_scroll = false;
+        assert_eq!(two.wheel(&mouse, true, LEFT), []);
+        assert_eq!(two.wheel(&mouse, false, LEFT), []);
+    }
+
+    #[test]
+    fn a_program_that_asked_for_the_mouse_gets_the_wheel_in_its_own_cells() {
+        let mut two = Two::new(shell());
+        two.views[0].modes.mouse = MouseMode::Click;
+        two.views[1].modes.mouse = MouseMode::Click;
+        two.views[1].modes.alt_screen = true;
+        let mouse = Mouse::default();
+        let wheel = |button, col| {
+            InputEvent::Mouse(twyx_protocol::input::MouseEvent {
+                col,
+                row: 0,
+                button,
+                action: MouseAction::Press,
+                mods: Modifiers::empty(),
+                pixel_col: None,
+                pixel_row: None,
+            })
+        };
+        assert_eq!(
+            two.wheel(&mouse, true, LEFT),
+            [Action::Send(ToDaemon::InputTo {
+                pane: 1,
+                event: wheel(Button::WheelUp, 2),
+            })]
+        );
+        assert_eq!(
+            two.wheel(&mouse, false, RIGHT),
+            [Action::Send(ToDaemon::Input(wheel(Button::WheelDown, 2)))]
+        );
+    }
+
+    #[test]
+    fn copy_mode_the_user_opened_scrolls_as_it_did() {
+        let mut two = Two::new(shell());
+        two.keymap.open(Mode::Copy);
+        let mouse = Mouse::default();
+        assert_eq!(
+            two.wheel(&mouse, true, RIGHT),
+            [Action::Send(ToDaemon::Copy(CopyAction::Scroll(-3)))]
+        );
+        // Another pane scrolls without copy mode.
+        assert_eq!(two.wheel(&mouse, true, LEFT), scroll(1, -3));
+    }
+
+    #[test]
+    fn a_pane_whose_holder_is_gone_never_opens_copy_mode() {
+        let mut two = Two::new(shell());
+        two.states[0] = PaneState::Lost;
+        let mouse = Mouse::default();
+        // The daemon drops the scroll of a pane with no holder.
+        assert_eq!(two.wheel(&mouse, true, LEFT), scroll(1, -3));
+        two.views[0].modes.alt_screen = true;
+        assert_eq!(two.wheel(&mouse, true, LEFT), []);
+        two.views[0].modes.mouse = MouseMode::Click;
+        assert_eq!(two.wheel(&mouse, true, LEFT), []);
+
+        let old = Mouse::new(3, false);
+        let mut focused = Two::new(shell());
+        focused.states[1] = PaneState::Exited { code: 0 };
+        assert_eq!(focused.wheel(&old, true, RIGHT), []);
+    }
+
+    #[test]
+    fn a_daemon_before_minor_18_keeps_the_wheel_on_the_focused_pane_in_copy_mode() {
+        let two = Two::new(shell());
+        let old = Mouse::new(3, false);
+        assert_eq!(two.wheel(&old, true, LEFT), []);
+        assert_eq!(
+            two.wheel(&old, true, RIGHT),
+            [
+                Action::OpenCopy,
+                Action::Send(ToDaemon::Copy(CopyAction::Scroll(-3)))
+            ]
+        );
+        assert_eq!(two.wheel(&old, false, RIGHT), []);
+    }
+
+    #[test]
+    fn a_notch_scrolls_the_lines_the_config_gives() {
+        let two = Two::new(shell());
+        assert_eq!(two.wheel(&Mouse::new(5, true), true, LEFT), scroll(1, -5));
+    }
 }

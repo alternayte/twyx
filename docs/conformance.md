@@ -35,6 +35,9 @@ notes carry the measured results.
 | Focus gained and lost | switching windows, and moving between panes, tabs and workspaces | Neovim's `FocusGained` and `FocusLost` autocmds fire |
 | Mouse drag resizes a Neovim split | a drag on a split border | Neovim's window layout after the drag |
 | Mouse wheel scrolls a TUI | wheel events in a pager | the visible line range |
+| Alternate scroll (DECSET 1007) | the wheel over `less`, and over a program that sent `CSI ? 1007 l` | three arrow keys a notch reach the program, and none once it turned alternate scroll off (`crates/twyx-tui/src/mouse.rs` tests) |
+| The wheel scrolls a shell's history without copy mode | the wheel over a shell after `seq 1 3000`, down at the bottom, then a typed command | the pane shows older lines and its frame says how far; the status bar stays in normal mode; the typed command runs and the pane is back at the bottom (`crates/twyx/tests/terminal.rs`, `crates/twyx-holder/tests/scroll.rs`) |
+| The wheel reaches the pane under the pointer | the wheel over a pane without the focus | that pane scrolls and the focus stays; output while scrolled leaves the pane on its text; focus reports and key releases do not bring it back (`crates/twyx/tests/daemon.rs`, `crates/twyx-holder/tests/scroll.rs`) |
 
 ## Agent CLIs
 
@@ -66,6 +69,7 @@ Local only, because they need credentials.
 | Pane history after a holder crash | `kill -9` a holder | the restored screen equals the last write, plus any recorded gap |
 | Restore after a host restart | restart the machine | layouts restore; shell panes run again in their last directory with their history above; command panes show as ended with history |
 | A shell survives its holder | `kill -9` a shell pane's holder | a new shell runs in the same leaf and directory, the old output above |
+| No pane stays in copy mode or scrolled back without a client | a client in copy mode goes away, the last client goes away, the daemon goes away | the next client finds every pane at its live screen and out of copy mode (`crates/twyx/tests/daemon.rs`, `crates/twyx-holder/tests/scroll.rs`) |
 
 ## Running the items
 

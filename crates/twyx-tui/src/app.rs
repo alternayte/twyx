@@ -451,7 +451,11 @@ fn run(
     let mut dirty = true;
     // Terminal events handled since the screen was last drawn.
     let mut batched = 0;
-    let mut mouse = Mouse::default();
+    let mut mouse = Mouse::new(config.scroll_lines, daemon.hello.minor >= 18);
+    // Whether the focused pane's holder was told to open copy mode and not
+    // yet to close it. A keymap that leaves copy mode any other way, as on
+    // a reconnect or a config reload, closes it there too.
+    let mut copy_open = false;
     // The first client to start offers the agent integrations.
     let mut overlay: Option<Overlay> = twyx_protocol::offers::first_run(paths).map(Overlay::Dialog);
     let mut workspaces = Workspaces::new(false, Some(crate::chrome::dialog::fits));
@@ -735,6 +739,7 @@ fn run(
             }
             sidebar_told = false;
             client_id = daemon.hello.client;
+            mouse.targets = daemon.hello.minor >= 18;
             keymap.reset();
             known(&mut panes, &daemon.hello.panes);
             views.clear();
@@ -793,6 +798,7 @@ fn run(
             match reloaded {
                 Ok(config) => {
                     keymap = config.keymap;
+                    mouse.notch = config.scroll_lines;
                     screen.retheme(config.theme);
                     screen.emitter.invalidate();
                     notice = None;
@@ -801,6 +807,13 @@ fn run(
                 Err(error) => notice = Some(error.brief()),
             }
             dirty = true;
+        }
+
+        // Copy mode the keymap left without saying so closes in the pane, so
+        // no pane stays in a copy mode the user can no longer see or leave.
+        if copy_open && keymap.mode() != Mode::Copy {
+            copy_open = false;
+            let _ = daemon.outgoing.send(ToDaemon::Copy(CopyAction::Exit));
         }
 
         for request in reviews.wanted(&follow.shown_reviews(), workspaces.overview.as_ref()) {
@@ -999,6 +1012,7 @@ fn run(
                         } else {
                             CopyAction::Exit
                         };
+                        copy_open = after == Mode::Copy;
                         let _ = daemon.outgoing.send(ToDaemon::Copy(action));
                     }
                     if before != after && after == Mode::Workspace {
@@ -1186,6 +1200,7 @@ fn run(
                     Some(Command::CopyYank) => {
                         // The holder leaves copy mode once it has copied.
                         let _ = daemon.outgoing.send(ToDaemon::Copy(CopyAction::Yank));
+                        copy_open = false;
                         keymap.reset();
                     }
                     Some(Command::RenameTab) => {
@@ -1256,10 +1271,14 @@ fn run(
                         && matches!(action, Action::Send(ToDaemon::FocusLeaf { .. }))
                     {
                         let _ = daemon.outgoing.send(ToDaemon::Copy(CopyAction::Exit));
+                        copy_open = false;
                         keymap.reset();
                     }
                     match action {
-                        Action::OpenCopy => keymap.open(Mode::Copy),
+                        Action::OpenCopy => {
+                            keymap.open(Mode::Copy);
+                            copy_open = true;
+                        }
                         Action::Send(request) => {
                             let _ = daemon.outgoing.send(request);
                         }

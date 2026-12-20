@@ -71,6 +71,7 @@ impl Widget for Palette<'_> {
             frames: &[Frame {
                 outer,
                 title: self.title,
+                badge: "",
             }],
             focused: Some(0),
         }
