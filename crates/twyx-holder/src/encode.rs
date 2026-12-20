@@ -30,7 +30,9 @@ fn encode_paste(text: &str, modes: &Modes, out: &mut Vec<u8>) {
         out.extend_from_slice(text.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
     } else {
-        out.extend_from_slice(text.as_bytes());
+        // Line ends as the Enter key sends them, as xterm and Ghostty paste
+        // into a program that did not ask for bracketed paste.
+        out.extend_from_slice(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
     }
 }
 
@@ -975,7 +977,10 @@ mod tests {
     fn a_paste_is_wrapped_only_while_bracketed_paste_is_on() {
         let mut modes = modes();
         let paste = InputEvent::Paste("hi\nthere".to_owned());
-        assert_eq!(encode_one(&paste, &modes), b"hi\nthere");
+        // Unbracketed, every line end is a carriage return, as Enter sends.
+        assert_eq!(encode_one(&paste, &modes), b"hi\rthere");
+        let crlf = InputEvent::Paste("a\r\nb\nc\r".to_owned());
+        assert_eq!(encode_one(&crlf, &modes), b"a\rb\rc\r");
         modes.bracketed_paste = true;
         assert_eq!(encode_one(&paste, &modes), b"\x1b[200~hi\nthere\x1b[201~");
     }
