@@ -181,6 +181,9 @@ struct Key {
     route: Route,
     /// When the read that brought its last press or repeat was made.
     at: Instant,
+    /// Whether that press came as fast as auto-repeat after the one
+    /// before: the key is held and repeating, not pressed twice.
+    fast: bool,
 }
 
 /// The keys held now and where each one's press went, so a key twyx takes
@@ -190,9 +193,10 @@ struct Key {
 /// A terminal that reports event types says which events are repeats and
 /// releases. One that does not, such as one with only the kitty protocol's
 /// disambiguation, sends a held key as more presses; presses of a key twyx
-/// took once that come faster than a person types are taken as repeats.
-/// The first repeat comes after the terminal's repeat delay and looks like
-/// a second press, so it is still handled as one.
+/// took once that come as fast as auto-repeat, once the key is repeating,
+/// are taken as repeats. The first repeat comes after the terminal's repeat
+/// delay and looks like a second press, so it is still handled as one, and
+/// so is a quick second tap of a key that was not repeating.
 ///
 /// Times are those of the reads that brought the keys. Presses that came in
 /// one read were typed or sent together, such as the prefix twice over a
@@ -215,6 +219,7 @@ impl Held {
             KeyKind::Press => match self.keys.iter_mut().find(|held| held.code == code) {
                 Some(held)
                     if held.route == Route::Once
+                        && held.fast
                         && held.mods == mods
                         && at > held.at
                         && at.duration_since(held.at) < REPEAT_GAP =>
@@ -245,6 +250,11 @@ impl Held {
     /// made `at` brought, went.
     pub fn pressed(&mut self, code: KeyCode, mods: Modifiers, route: Route, at: Instant) {
         let code = same_key(code);
+        let fast = self
+            .keys
+            .iter()
+            .find(|held| held.code == code)
+            .is_some_and(|held| at.saturating_duration_since(held.at) < REPEAT_GAP);
         self.keys.retain(|held| held.code != code);
         if self.keys.len() == Self::LIMIT {
             self.keys.remove(0);
@@ -254,6 +264,7 @@ impl Held {
             mods: chord_mods(mods),
             route,
             at,
+            fast,
         });
     }
 
@@ -450,6 +461,15 @@ mod tests {
         held.pressed(g, Modifiers::empty(), Route::Once, start);
         let again = start + Duration::from_millis(150);
         assert_eq!(held.next(&kitty(g, KeyKind::Press), again), Next::Press);
+        // A double tap of the prefix, however fast, sends it to the pane.
+        for gap in [10, 30, 60] {
+            let mut held = Held::default();
+            held.pressed(g, Modifiers::CTRL, Route::Once, start);
+            let mut prefix = kitty(g, KeyKind::Press);
+            prefix.mods = Modifiers::CTRL;
+            let again = start + Duration::from_millis(gap);
+            assert_eq!(held.next(&prefix, again), Next::Press, "{gap} ms");
+        }
     }
 
     #[test]
