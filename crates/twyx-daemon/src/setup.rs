@@ -275,6 +275,7 @@ impl Daemon {
                 launch: Launch::Command(vec!["/bin/sh".to_owned(), "-c".to_owned(), script]),
                 spawn_worktree: Some(worktree),
                 cwd,
+                last_cwd: None,
                 title: String::new(),
                 history: self.config.history,
                 workspace,

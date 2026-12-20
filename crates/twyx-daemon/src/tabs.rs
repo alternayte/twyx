@@ -81,6 +81,7 @@ impl Daemon {
             spawn_worktree: self.worktree_at(&cwd),
             launch,
             cwd,
+            last_cwd: None,
             title: String::new(),
             history,
             workspace,
@@ -201,6 +202,7 @@ impl Daemon {
                 history: record.history.then(|| self.paths.pane_history(pane)),
                 after,
                 colours: self.colours_for(pane),
+                log: self.paths.pane_log(pane),
             },
             &self.build,
             &self.events,
@@ -290,6 +292,8 @@ impl Daemon {
         self.loop_pane_gone(pane);
         let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
         let entry = self.panes.remove(&pane);
+        // A holder that has not answered yet is told to end when it does.
+        self.forsake_busy(pane);
         self.check_gone(pane);
         self.ship_gone(pane);
         if let Some(entry) = entry
@@ -297,12 +301,42 @@ impl Daemon {
         {
             if entry.state == PaneState::Running {
                 link.send(ToHolder::Kill);
-                self.closing.insert(pane, link);
+                self.closing.insert(pane, (link, std::time::Instant::now()));
             } else {
                 link.send(ToHolder::AckExit);
             }
         }
         self.broadcast(FromDaemon::PaneClosed { pane: pane.raw() });
+    }
+
+    /// Kills the holder of each closed pane that has not exited within
+    /// [`tuning::HOLDER_KILL_GRACE`] of being told to, with its command's
+    /// session, so neither is left running.
+    pub(crate) fn kill_overdue(&mut self) {
+        let overdue: Vec<PaneId> = self
+            .closing
+            .iter()
+            .filter(|(_, (_, since))| since.elapsed() >= tuning::HOLDER_KILL_GRACE)
+            .map(|(pane, _)| *pane)
+            .collect();
+        for pane in overdue {
+            let Some((link, _)) = self.closing.remove(&pane) else {
+                continue;
+            };
+            if let Some(pid) = link
+                .pid()
+                .and_then(|pid| rustix::process::Pid::from_raw(pid.cast_signed()))
+            {
+                eprintln!(
+                    "twyx daemon: the holder of closed pane {pane} did not exit; killing pid {}",
+                    pid.as_raw_nonzero()
+                );
+                crate::reap::kill_holder(pid);
+            }
+            let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
+            crate::logs::forget_empty(&self.paths, pane);
+            self.advance_removals();
+        }
     }
 
     pub(crate) fn drop_empty_tab(&mut self, tab: u64) {
@@ -386,7 +420,8 @@ impl Daemon {
     }
 
     /// Starts `launch` in a new holder that takes an ended pane's place, its
-    /// directory, its size and its history. Returns the new pane.
+    /// directory, its size and its history, and focuses it for the client.
+    /// Returns the new pane.
     pub(crate) fn restart(
         &mut self,
         id: u64,
@@ -394,6 +429,23 @@ impl Daemon {
         launch: Launch,
         agent: crate::agents::PaneAgent,
     ) -> Option<PaneId> {
+        let (pane, tab, leaf) = self.replace_ended(old, launch, agent, None)?;
+        self.set_focus(id, tab, leaf);
+        self.apply_size(tab);
+        self.broadcast_workspace();
+        Some(pane)
+    }
+
+    /// Starts `launch` in a new holder in an ended pane's leaf, with its
+    /// size and its history above, in `cwd` or else the directory the old
+    /// pane started in. Returns the new pane, its tab and its leaf.
+    pub(crate) fn replace_ended(
+        &mut self,
+        old: PaneId,
+        launch: Launch,
+        agent: crate::agents::PaneAgent,
+        cwd: Option<String>,
+    ) -> Option<(PaneId, u64, LeafId)> {
         let entry = self.panes.get(&old)?;
         if entry.state == PaneState::Running {
             return None;
@@ -406,7 +458,8 @@ impl Daemon {
             state: PaneState::Running,
             screen: None,
             launch,
-            cwd: entry.cwd.clone(),
+            last_cwd: cwd.clone(),
+            cwd: cwd.unwrap_or_else(|| entry.cwd.clone()),
             title: String::new(),
             history: entry.history,
             workspace: entry.workspace,
@@ -423,10 +476,7 @@ impl Daemon {
         }
         self.setup_moved(old, pane);
         self.end_pane(old);
-        self.set_focus(id, tab, leaf.id);
-        self.apply_size(tab);
-        self.broadcast_workspace();
-        Some(pane)
+        Some((pane, tab, leaf.id))
     }
 
     /// Focuses a leaf for one client, and shows it: a stack expands it and the

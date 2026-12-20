@@ -32,7 +32,7 @@ notes carry the measured results.
 | `<C-i>`, `<Tab>`, `<S-CR>`, `<C-S-x>` arrive as different keys | Ghostty, kitty keyboard protocol on | Neovim's `:map` for each key, each mapping reported separately |
 | Legacy keys through tmux | tmux as the outer terminal | Neovim receives the same keys as above, except the ones legacy encoding cannot express |
 | A 1 MB bracketed paste arrives intact | a script that pastes a generated 1 MB line | byte count in the pane and no lost paste markers |
-| Focus gained and lost | switching windows | Neovim's `FocusGained` and `FocusLost` autocmds fire |
+| Focus gained and lost | switching windows, and moving between panes, tabs and workspaces | Neovim's `FocusGained` and `FocusLost` autocmds fire |
 | Mouse drag resizes a Neovim split | a drag on a split border | Neovim's window layout after the drag |
 | Mouse wheel scrolls a TUI | wheel events in a pager | the visible line range |
 
@@ -64,7 +64,8 @@ Local only, because they need credentials.
 | A pane survives a daemon crash | `kill -9` the daemon, start it again | the pane is adopted with its screen |
 | A pane survives a daemon upgrade | replace the daemon while a pane runs | the pane is adopted by the new daemon |
 | Pane history after a holder crash | `kill -9` a holder | the restored screen equals the last write, plus any recorded gap |
-| Restore after a host restart | restart the machine | layouts restore, panes show as ended with history |
+| Restore after a host restart | restart the machine | layouts restore; shell panes run again in their last directory with their history above; command panes show as ended with history |
+| A shell survives its holder | `kill -9` a shell pane's holder | a new shell runs in the same leaf and directory, the old output above |
 
 ## Running the items
 

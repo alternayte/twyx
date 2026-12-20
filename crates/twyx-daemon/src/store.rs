@@ -163,6 +163,9 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX loop_steps_by_loop ON loop_steps (loop);
 ",
+    "
+    ALTER TABLE panes ADD COLUMN last_cwd TEXT;
+",
 ];
 
 #[derive(Debug)]
@@ -184,6 +187,8 @@ pub(crate) struct SavedPane {
     pub id: PaneId,
     pub workspace: u64,
     pub cwd: String,
+    /// The directory the pane's shell was last seen in.
+    pub last_cwd: Option<String>,
     pub spawn_worktree: Option<u64>,
     pub env: Vec<(String, String)>,
     pub launch: Launch,
@@ -427,7 +432,7 @@ impl Store {
 
         let panes = self.rows(
             "SELECT id, workspace, spawn_dir, spawn_worktree, command, process_state, exit_code,
-                    signal, last_title, cols, rows, history, env_overrides
+                    signal, last_title, cols, rows, history, env_overrides, last_cwd
              FROM panes ORDER BY id",
             |row| {
                 let state: String = row.get(5)?;
@@ -436,6 +441,7 @@ impl Store {
                     id: PaneId::from_raw(row.get(0)?),
                     workspace: row.get(1)?,
                     cwd: row.get(2)?,
+                    last_cwd: row.get(13)?,
                     spawn_worktree: row.get(3)?,
                     env: serde_json::from_str(&row.get::<_, String>(12)?).unwrap_or_default(),
                     launch: serde_json::from_str(&command).unwrap_or(Launch::Unknown),
@@ -1143,7 +1149,8 @@ impl Store {
                     "UPDATE panes SET process_state = ?2, exit_code = ?3, signal = ?4,
                          ended_at = CASE WHEN ?2 = 'running' THEN NULL
                                          ELSE coalesce(ended_at, unixepoch()) END,
-                         last_title = ?5, cols = ?6, rows = ?7, workspace = ?8
+                         last_title = ?5, cols = ?6, rows = ?7, workspace = ?8,
+                         last_cwd = ?9
                      WHERE id = ?1",
                     params![
                         pane.id.raw(),
@@ -1154,6 +1161,7 @@ impl Store {
                         pane.cols,
                         pane.rows,
                         pane.workspace,
+                        pane.last_cwd,
                     ],
                 )
                 .context("save a pane")?;
@@ -1226,7 +1234,7 @@ mod tests {
             )
             .unwrap();
         }
-        let store = Store::open(&path).unwrap();
+        let mut store = Store::open(&path).unwrap();
         let saved = store.load("/home/n").unwrap();
         assert_eq!(saved.default_workspace, 1);
         assert_eq!(saved.workspaces[0].active_tab, Some(5));
@@ -1234,6 +1242,14 @@ mod tests {
         assert_eq!(saved.tabs[0].name, "logs");
         assert_eq!(saved.panes[0].cwd, "/home/n/src");
         assert_eq!(saved.panes[0].spawn_worktree, None);
+        assert_eq!(saved.panes[0].last_cwd, None);
+
+        // The directory a shell was last seen in is written and read back.
+        let mut saved = saved;
+        saved.panes[0].last_cwd = Some("/home/n/src/deep".to_owned());
+        store.save(&saved).unwrap();
+        let again = store.load("/home/n").unwrap();
+        assert_eq!(again.panes[0].last_cwd.as_deref(), Some("/home/n/src/deep"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

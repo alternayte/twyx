@@ -319,6 +319,18 @@ impl Sandbox {
         assert!(status.success(), "no holder for pane {pane}");
     }
 
+    /// Sends a pane's holder a signal, such as `STOP` or `CONT`.
+    fn signal_holder(&self, pane: u64, signal: &str) {
+        let socket = self.panes_dir().join(format!("{}.sock", stem(pane)));
+        let status = Command::new("pkill")
+            .arg(format!("-{signal}"))
+            .arg("-f")
+            .arg(&socket)
+            .status()
+            .expect("run pkill");
+        assert!(status.success(), "no holder for pane {pane}");
+    }
+
     /// Starts a holder the daemon has no row for.
     fn stray_holder(&self, pane: u64) {
         let socket = self.panes_dir().join(format!("{}.sock", stem(pane)));
@@ -895,4 +907,464 @@ fn a_pane_reports_the_leaseholders_paper_and_hears_when_it_changes() {
     ))))
     .unwrap();
     light.wait_for_text(pane, "ESC[?997;1|");
+}
+
+#[test]
+fn a_client_that_stops_reading_loses_the_lease_and_catches_up_with_the_screen() {
+    let mut sandbox = Sandbox::new("stall");
+    sandbox.start();
+    let mut stuck = sandbox.connect(80, 20);
+    let stuck_id = stuck.hello.client;
+    let cwd = sandbox.cwd();
+    let stop = sandbox.root.join("stop");
+    let pane = new_pane_at(
+        &mut stuck,
+        &cwd,
+        sh(&format!(
+            "n=0; while [ ! -e '{}' ]; do n=$((n+1)); echo \"flood line $n\"; done; \
+             echo caught-up-mark; exec cat",
+            stop.display()
+        )),
+        Place::Split(Axis::Row),
+    );
+    stuck.wait_for_text(pane, "flood line");
+
+    // The client stops reading while the pane floods; its writes block.
+    std::thread::sleep(Duration::from_secs(5));
+    let mut fresh = sandbox.connect(70, 12);
+    let fresh_id = fresh.hello.client;
+    fresh.wait_for_lease(Some(fresh_id));
+    assert_ne!(fresh_id, stuck_id);
+
+    // Once the stuck client reads again it gets the pane whole, with no
+    // frame missing in between.
+    std::fs::write(&stop, "").expect("stop the flood");
+    fresh.wait_for_text(pane, "caught-up-mark");
+    stuck.wait_for_text(pane, "caught-up-mark");
+    stuck.wait_for_lease(Some(fresh_id));
+}
+
+#[test]
+fn two_daemons_started_at_once_leave_one_serving_and_it_logs() {
+    let mut sandbox = Sandbox::new("race");
+    let mut started: Vec<std::process::Child> = (0..2)
+        .map(|_| {
+            sandbox
+                .command(&["daemon", "run"])
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start a daemon")
+        })
+        .collect();
+    // The one without the lock leaves at once, and the socket stays good.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let loser = loop {
+        if let Some(index) = started
+            .iter_mut()
+            .position(|child| child.try_wait().expect("poll a daemon").is_some())
+        {
+            break index;
+        }
+        assert!(Instant::now() < deadline, "both daemons kept running");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut lost = started.remove(loser);
+    assert!(lost.wait().expect("the exit").success());
+    sandbox.daemon = started.pop();
+    let client = sandbox.connect(40, 6);
+    assert_eq!(
+        Some(client.hello.pid),
+        sandbox.daemon.as_ref().map(std::process::Child::id),
+        "the daemon with the lock serves the socket"
+    );
+    let log = sandbox.daemon_log();
+    assert!(log.contains("started"), "{log}");
+}
+
+#[test]
+fn a_holder_writes_its_errors_to_its_pane_log() {
+    let mut sandbox = Sandbox::new("panelog");
+    sandbox.start();
+    let mut client = sandbox.connect(40, 6);
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("exec cat"),
+        Place::Split(Axis::Row),
+    );
+    let log = sandbox.log_dir().join(format!("pane-{}.log", stem(pane)));
+    assert!(log.exists(), "no log at {}", log.display());
+}
+
+#[test]
+fn a_stopped_holder_holds_up_nothing_and_is_adopted_once_it_answers() {
+    let mut sandbox = Sandbox::new("stopped");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    let cwd = sandbox.cwd();
+    let live = new_pane_at(
+        &mut client,
+        &cwd,
+        sh("echo live-pane; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    let stopped = new_pane_at(
+        &mut client,
+        &cwd,
+        sh("echo stopped-pane; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(stopped, "stopped-pane");
+    drop(client);
+    sandbox.kill();
+    sandbox.signal_holder(stopped, "STOP");
+
+    let begun = Instant::now();
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    assert!(
+        begun.elapsed() < Duration::from_secs(8),
+        "the daemon waited {:?} for a stopped holder",
+        begun.elapsed()
+    );
+    assert_eq!(client.panes[&live].state, PaneState::Running);
+    assert_eq!(client.panes[&stopped].state, PaneState::Lost);
+    assert!(
+        sandbox
+            .panes_dir()
+            .join(format!("{}.sock", stem(stopped)))
+            .exists(),
+        "a live holder keeps its socket"
+    );
+
+    sandbox.signal_holder(stopped, "CONT");
+    client.wait_until("the woken holder adopted", |c| {
+        c.panes.get(&stopped).map(|info| info.state.clone()) == Some(PaneState::Running)
+    });
+    client.wait_for_text(stopped, "stopped-pane");
+}
+
+#[test]
+fn a_closed_pane_whose_holder_does_not_exit_is_killed() {
+    let mut sandbox = Sandbox::new("stuckclose");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    // A job that ignores the hangup, as nohup does, would outlive the
+    // terminal; it goes with the holder.
+    let job = sandbox.root.join("stuckclose-job");
+    std::fs::write(&job, "trap '' HUP\nsleep 300\n").expect("write the job");
+    let job = job.to_string_lossy().into_owned();
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh(&format!("/bin/sh '{job}' & echo job-started; exec cat")),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(pane, "job-started");
+    let running = |pattern: &str| {
+        Command::new("pgrep")
+            .arg("-f")
+            .arg(pattern)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run pgrep")
+            .success()
+    };
+    assert!(running(&job), "the job did not start");
+    sandbox.signal_holder(pane, "STOP");
+    client.send(&ToDaemon::ClosePane).expect("close the pane");
+    client.wait_until("the pane closed", |c| !c.panes.contains_key(&pane));
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(pane)));
+    let socket = socket.to_string_lossy().into_owned();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while running(&socket) || running(&job) {
+        assert!(
+            Instant::now() < deadline,
+            "the stuck holder or its job outlived the pane"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A shell pane that went to `dir` and printed a line, with its history
+/// written.
+fn shell_in(sandbox: &Sandbox, client: &mut Client, dir: &Path) -> u64 {
+    std::fs::create_dir_all(dir).expect("create the directory");
+    let pane = new_pane_at(
+        client,
+        &sandbox.cwd(),
+        Launch::Shell,
+        Place::Split(Axis::Row),
+    );
+    sandbox.wait_for_history(pane);
+    client.type_text(&format!("cd '{}'; echo old-run-line\r", dir.display()));
+    client.wait_for_text(pane, "\nold-run-line");
+    sandbox.wait_for_history_writes(pane);
+    // The daemon reads where the shell is once a second.
+    std::thread::sleep(Duration::from_millis(2500));
+    pane
+}
+
+/// Waits for the pane that took the leaf of `old`, and checks it is a live
+/// shell in `dir` with the old run above.
+fn wait_for_revived(client: &mut Client, old: u64, dir: &Path) {
+    let mut revived = None;
+    client.wait_until("a shell in the old pane's leaf", |c| {
+        revived = c
+            .panes
+            .values()
+            .find(|info| info.pane != old && info.launch == Launch::Shell)
+            .filter(|info| info.state == PaneState::Running)
+            .map(|info| info.pane);
+        revived.is_some() && !c.panes.contains_key(&old)
+    });
+    let revived = revived.expect("the revived pane");
+    client.wait_for_text(revived, "old-run-line");
+    let leaf_of = |c: &Client| {
+        c.workspace.as_ref().and_then(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.layout.leaves())
+                .find(|leaf| leaf.terminal().map(|pane| pane.raw()) == Some(revived))
+        })
+    };
+    client.wait_until("the revived pane's leaf", |c| leaf_of(c).is_some());
+    let leaf = leaf_of(client).expect("the leaf");
+    client
+        .send(&ToDaemon::FocusLeaf { leaf: leaf.id })
+        .expect("focus the shell");
+    client.type_text("basename \"$PWD\" | tr a-z A-Z\r");
+    let name = dir.file_name().expect("a name").to_string_lossy();
+    client.wait_for_text(revived, &name.to_uppercase());
+}
+
+#[test]
+fn a_shell_pane_comes_back_after_a_reboot_in_its_last_directory() {
+    let mut sandbox = Sandbox::new("revive");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("went-here");
+    let shell = shell_in(&sandbox, &mut client, &dir);
+    let command = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("echo a-command; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(command, "a-command");
+    drop(client);
+
+    // A reboot ends the daemon and every holder.
+    sandbox.kill();
+    sandbox.kill_holder(shell);
+    sandbox.kill_holder(command);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    wait_for_revived(&mut client, shell, &dir);
+    // A command does not run again by itself.
+    assert_eq!(client.panes[&command].state, PaneState::Lost);
+}
+
+#[test]
+fn a_shell_whose_holder_dies_comes_back_in_its_leaf() {
+    let mut sandbox = Sandbox::new("crash");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("crashed-here");
+    let shell = shell_in(&sandbox, &mut client, &dir);
+    sandbox.kill_holder(shell);
+    wait_for_revived(&mut client, shell, &dir);
+}
+
+#[test]
+fn moving_focus_between_panes_tells_both_panes() {
+    let mut sandbox = Sandbox::new("panefocus");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    // Each pane asks for focus events; the terminal echoes them.
+    let script = |name: &str| {
+        sh(&format!(
+            "printf '\\033[?1004h'; echo ready-{name}; exec cat"
+        ))
+    };
+    let first = new_pane_at(&mut client, &cwd, script("first"), Place::Split(Axis::Row));
+    client.wait_for_text(first, "ready-first");
+    let second = new_pane_at(&mut client, &cwd, script("second"), Place::Split(Axis::Row));
+    client.wait_for_text(second, "ready-second");
+    // The new pane took the focus from the first.
+    client.wait_for_text(first, "^[[O");
+
+    let leaf = client
+        .workspace
+        .as_ref()
+        .and_then(|workspace| {
+            workspace.tabs[0]
+                .layout
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.terminal().map(|pane| pane.raw()) == Some(first))
+        })
+        .expect("the first pane's leaf");
+    client
+        .send(&ToDaemon::FocusLeaf { leaf: leaf.id })
+        .expect("focus the first pane");
+    client.wait_for_text(first, "^[[O^[[I");
+    client.wait_for_text(second, "^[[O");
+
+    // A client whose window loses focus takes it from its pane.
+    client
+        .send(&ToDaemon::Input(InputEvent::Focus(false)))
+        .expect("lose focus");
+    client.wait_for_text(first, "^[[O^[[I^[[O");
+}
+
+/// Reads every message the daemon sent before it handled a sync.
+fn settle(client: &mut Client) {
+    client
+        .send(&ToDaemon::Sync { token: 4242 })
+        .expect("send a sync");
+    client.expect("the sync", |message| {
+        matches!(message, FromDaemon::Synced { token: 4242 }).then_some(())
+    });
+}
+
+/// Focuses the leaf that shows a pane, for the client.
+fn focus_pane(client: &mut Client, pane: u64) {
+    let leaf_of = |client: &Client| {
+        client.workspace.as_ref().and_then(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.layout.leaves())
+                .find(|leaf| leaf.terminal().map(|shown| shown.raw()) == Some(pane))
+        })
+    };
+    client.wait_until("the pane's leaf", |c| leaf_of(c).is_some());
+    let leaf = leaf_of(client).expect("the pane's leaf");
+    client
+        .send(&ToDaemon::FocusLeaf { leaf: leaf.id })
+        .expect("focus the pane");
+}
+
+/// Restarts the daemon with the holder of `pane` stopped, so the pane
+/// waits, lost, for its holder to answer.
+fn restart_with_stopped_holder(sandbox: &mut Sandbox, pane: u64) -> Client {
+    sandbox.kill();
+    sandbox.signal_holder(pane, "STOP");
+    sandbox.start();
+    let client = sandbox.connect(80, 12);
+    assert_eq!(client.panes[&pane].state, PaneState::Lost);
+    client
+}
+
+#[test]
+fn a_holder_adopted_late_reports_the_end_it_saw_while_stopped() {
+    let mut sandbox = Sandbox::new("lateexit");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let job = sandbox.root.join("lateexit-job");
+    std::fs::write(&job, "sleep 300\n").expect("write the job");
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh(&format!(
+            "echo late-ready; exec /bin/sh '{}'",
+            job.display()
+        )),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(pane, "late-ready");
+    drop(client);
+    let mut client = restart_with_stopped_holder(&mut sandbox, pane);
+    let before = client.panes.len();
+
+    // The command ends while its holder cannot say so. The holder wakes
+    // between two of the daemon's tries, so when it next answers, its
+    // welcome and the end come at once.
+    std::thread::sleep(twyx_core::tuning::HOLDER_WELCOME_TIMEOUT + Duration::from_millis(500));
+    // Anchored, so the holder, whose arguments name the job too, is spared.
+    let status = Command::new("pkill")
+        .arg("-f")
+        .arg(format!("^/bin/sh {}", job.display()))
+        .status()
+        .expect("run pkill");
+    assert!(status.success(), "the job was not running");
+    sandbox.signal_holder(pane, "CONT");
+    client.wait_until("the end the holder saw", |c| {
+        matches!(
+            c.panes.get(&pane).map(|info| &info.state),
+            Some(PaneState::Killed { .. } | PaneState::Exited { .. })
+        )
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    settle(&mut client);
+    assert_eq!(
+        client.panes.len(),
+        before,
+        "a pane appeared: {:?}",
+        client.panes
+    );
+    assert!(matches!(
+        client.panes[&pane].state,
+        PaneState::Killed { .. } | PaneState::Exited { .. }
+    ));
+}
+
+#[test]
+fn a_pane_closed_before_its_holder_answers_does_not_come_back() {
+    let mut sandbox = Sandbox::new("lateclose");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("echo close-me; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(pane, "close-me");
+    drop(client);
+    let mut client = restart_with_stopped_holder(&mut sandbox, pane);
+    focus_pane(&mut client, pane);
+    client.send(&ToDaemon::ClosePane).expect("close the pane");
+    client.wait_until("the pane closed", |c| !c.panes.contains_key(&pane));
+
+    // Once the holder answers it is told to end, and its pane stays closed.
+    sandbox.signal_holder(pane, "CONT");
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(pane)));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let alive = Command::new("pgrep")
+            .arg("-f")
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run pgrep")
+            .success();
+        if !alive {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the holder outlived its pane");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    settle(&mut client);
+    assert!(
+        !client.panes.contains_key(&pane),
+        "the closed pane came back"
+    );
+}
+
+#[test]
+fn a_shell_whose_stopped_holder_dies_comes_back_in_its_leaf() {
+    let mut sandbox = Sandbox::new("latedead");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("waited-here");
+    let shell = shell_in(&sandbox, &mut client, &dir);
+    drop(client);
+    let mut client = restart_with_stopped_holder(&mut sandbox, shell);
+    sandbox.kill_holder(shell);
+    wait_for_revived(&mut client, shell, &dir);
 }

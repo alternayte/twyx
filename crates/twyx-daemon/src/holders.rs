@@ -22,6 +22,8 @@ pub(crate) struct HolderLink {
     out: Sender<ToHolder>,
     /// The holder's protocol minor.
     minor: u16,
+    /// The holder's process, as its socket says.
+    pid: Option<u32>,
 }
 
 impl std::fmt::Debug for HolderLink {
@@ -31,16 +33,39 @@ impl std::fmt::Debug for HolderLink {
 }
 
 impl HolderLink {
+    /// Connects to a holder and takes its welcome, waiting at most
+    /// `welcome_timeout` for it. The holder's messages are read only once
+    /// the returned [`Reader`] starts, so the daemon can put the link in
+    /// place before any of them is handled.
     pub(crate) fn connect(
-        socket: PathBuf,
+        socket: &Path,
         pane: PaneId,
         build: String,
-        events: Sender<Event>,
-    ) -> Result<(Self, Welcome)> {
-        let stream = UnixStream::connect(&socket)
-            .with_context(|| format!("connect to {}", socket.display()))?;
+        welcome_timeout: Duration,
+    ) -> Result<(Self, Welcome, Reader)> {
+        let stream = match connect_now(socket) {
+            Ok(stream) => stream,
+            // The holder's queue of connections is full: it is alive but
+            // has not taken one in a long time.
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(code) if code == rustix::io::Errno::AGAIN.raw_os_error()
+                        || code == rustix::io::Errno::INPROGRESS.raw_os_error()
+                ) =>
+            {
+                return Err(Busy.into());
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("connect to {}", socket.display()));
+            }
+        };
         // Read now: a holder that turns us away may close the socket.
         let peer = crate::peer::pid(&stream);
+        // A holder that is stopped or stuck must not hold up the daemon.
+        stream
+            .set_read_timeout(Some(welcome_timeout))
+            .context("set the holder welcome timeout")?;
         let mut reader = BufReader::new(stream.try_clone().context("clone the holder stream")?);
         let mut writer = BufWriter::new(stream);
 
@@ -55,45 +80,57 @@ impl HolderLink {
         )
         .context("send the holder hello")?;
 
-        let welcome = match wire::read::<FromHolder>(&mut reader).context("read the welcome")? {
-            Some(FromHolder::Welcome(welcome)) => welcome,
-            Some(FromHolder::Unsupported { major, .. }) => {
+        let welcome = match wire::read::<FromHolder>(&mut reader) {
+            Ok(Some(FromHolder::Welcome(welcome))) => welcome,
+            Ok(Some(FromHolder::Unsupported { major, .. })) => {
                 return Err(Legacy { major, pid: peer }.into());
             }
+            Err(error) if timed_out(&error) => return Err(Busy.into()),
+            Err(error) => return Err(error.context("read the welcome")),
             _ => bail!("holder {} did not welcome us", socket.display()),
         };
+        reader
+            .get_ref()
+            .set_read_timeout(None)
+            .context("clear the holder welcome timeout")?;
 
         let (out, queued) = mpsc::channel::<ToHolder>();
         thread::Builder::new()
             .name(format!("twyx-holder-out-{pane}"))
             .spawn(move || {
                 for message in queued {
-                    if wire::write(&mut writer, &message).is_err() {
+                    // A message too large to send, such as a huge paste, is
+                    // left out; the link stays good for the next key.
+                    let framed = match wire::encode(&message) {
+                        Ok(framed) => framed,
+                        Err(error) => {
+                            eprintln!("twyx daemon: a message to pane {pane}: {error:#}");
+                            continue;
+                        }
+                    };
+                    // A socket that fails is closed at the holder's end too;
+                    // the reader sees that.
+                    if wire::write_encoded(&mut writer, &framed).is_err() {
                         break;
                     }
                 }
             })
             .context("start the holder writer")?;
 
-        thread::Builder::new()
-            .name(format!("twyx-holder-in-{pane}"))
-            .spawn(move || {
-                while let Ok(Some(message)) = wire::read::<FromHolder>(&mut reader) {
-                    if events.send(Event::Holder { pane, message }).is_err() {
-                        return;
-                    }
-                }
-                let _ = events.send(Event::HolderGone { pane });
-            })
-            .context("start the holder reader")?;
-
         Ok((
             Self {
                 out,
                 minor: welcome.minor,
+                pid: peer,
             },
             welcome,
+            Reader { reader, pane },
         ))
+    }
+
+    /// The holder's process, when the operating system says.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.pid
     }
 
     /// Whether the holder takes agent rules and reports screen matches.
@@ -121,6 +158,56 @@ impl HolderLink {
     }
 }
 
+/// Connects to a socket without waiting. A plain connect waits for a
+/// listener that is stopped and whose queue of connections is full; this
+/// fails at once instead.
+fn connect_now(socket: &Path) -> std::io::Result<UnixStream> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+    let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::io::ioctl_fionbio(&fd, true)?;
+    rustix::net::connect(&fd, &SocketAddrUnix::new(socket)?)?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+/// The reading half of a holder link, not yet started.
+pub(crate) struct Reader {
+    reader: BufReader<UnixStream>,
+    pane: PaneId,
+}
+
+impl std::fmt::Debug for Reader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Reader({})", self.pane)
+    }
+}
+
+impl Reader {
+    /// Relays the holder's messages to the daemon, then tells it when the
+    /// holder is gone. A reader that cannot start reports the holder gone
+    /// at once, so the pane does not wait on a link that never speaks.
+    pub(crate) fn start(self, events: Sender<Event>) {
+        let Self { mut reader, pane } = self;
+        let gone = events.clone();
+        let started = thread::Builder::new()
+            .name(format!("twyx-holder-in-{pane}"))
+            .spawn(move || {
+                while let Ok(Some(message)) = wire::read::<FromHolder>(&mut reader) {
+                    if events.send(Event::Holder { pane, message }).is_err() {
+                        return;
+                    }
+                }
+                let _ = events.send(Event::HolderGone { pane });
+            });
+        if let Err(error) = started {
+            eprintln!("twyx daemon: read the holder of pane {pane}: {error}");
+            let _ = gone.send(Event::HolderGone { pane });
+        }
+    }
+}
+
 /// A holder of a protocol major this daemon cannot adopt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Legacy {
@@ -135,6 +222,58 @@ impl std::fmt::Display for Legacy {
 }
 
 impl std::error::Error for Legacy {}
+
+/// A holder that took the connection but did not welcome the daemon in
+/// time: stopped or stuck, but alive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the holder did not answer in time")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+fn timed_out(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            )
+        })
+    })
+}
+
+/// What came of connecting to a holder that outlived a daemon.
+pub(crate) enum Adoption {
+    /// Welcomed; the daemon starts the reader once the link is in place.
+    Linked(HolderLink, Box<Welcome>, Reader),
+    /// Alive but not answering; try again later.
+    Busy,
+    /// From a build too old to adopt.
+    Legacy(Legacy),
+    /// Nothing listens; the socket is stale.
+    Gone,
+}
+
+/// Connects to a holder that outlived a daemon.
+pub(crate) fn adopt(socket: &Path, pane: PaneId, build: String) -> Adoption {
+    match HolderLink::connect(socket, pane, build, tuning::HOLDER_WELCOME_TIMEOUT) {
+        Ok((link, welcome, reader)) => Adoption::Linked(link, Box::new(welcome), reader),
+        Err(error) => {
+            if let Some(legacy) = error.downcast_ref::<Legacy>() {
+                Adoption::Legacy(*legacy)
+            } else if error.downcast_ref::<Busy>().is_some() {
+                Adoption::Busy
+            } else {
+                Adoption::Gone
+            }
+        }
+    }
+}
 
 /// What a new holder runs, and where.
 #[derive(Debug)]
@@ -154,6 +293,8 @@ pub(crate) struct Start<'a> {
     pub after: Option<PathBuf>,
     /// The paper and ink the command reads from the start.
     pub colours: Option<twyx_protocol::holder::PaneColours>,
+    /// Where the holder writes its errors.
+    pub log: PathBuf,
 }
 
 /// Starts a holder and connects to it once it listens.
@@ -200,21 +341,51 @@ pub(crate) fn start(
         .arg("--")
         .args(start.argv)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::null());
+    match crate::logs::open(&start.log) {
+        Ok(log) => command.stderr(log),
+        Err(error) => {
+            eprintln!("twyx daemon: {error:#}");
+            command.stderr(Stdio::null())
+        }
+    };
+    let mut child = command
         .spawn()
         .with_context(|| format!("start the holder for pane {}", start.pane))?;
+    let connected = connect_new(&start.socket, start.pane, build, &mut child);
+    match &connected {
+        Ok(_) => {}
+        // A holder that never answered is not left running with no pane.
+        Err(_) => {
+            let _ = child.kill();
+        }
+    }
+    wait_for_exit(child, start.pane);
+    let (link, welcome, reader) = connected?;
+    reader.start(events.clone());
+    Ok((link, welcome))
+}
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+/// Connects to a holder just started, once it listens. The holder may
+/// replay a long history before it answers, so it has longer to welcome
+/// the daemon than a holder being adopted.
+fn connect_new(
+    socket: &Path,
+    pane: PaneId,
+    build: &str,
+    child: &mut std::process::Child,
+) -> Result<(HolderLink, Welcome, Reader)> {
+    let deadline = Instant::now() + tuning::HOLDER_LISTEN_TIMEOUT;
     loop {
-        match HolderLink::connect(
-            start.socket.clone(),
-            start.pane,
-            build.to_owned(),
-            events.clone(),
-        ) {
+        match HolderLink::connect(socket, pane, build.to_owned(), tuning::HOLDER_START_TIMEOUT) {
             Ok(connected) => return Ok(connected),
+            // A holder that took the connection but did not answer in all
+            // that time is stuck; asking again will not help.
+            Err(error) if error.downcast_ref::<Busy>().is_some() => return Err(error),
             Err(error) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    return Err(error.context(format!("the holder ended: {status}")));
+                }
                 if Instant::now() >= deadline {
                     return Err(error);
                 }
@@ -224,9 +395,74 @@ pub(crate) fn start(
     }
 }
 
+/// Reaps a holder this daemon started, and logs how it ended when it did
+/// not end well. A holder adopted from an earlier daemon is not this
+/// daemon's child; its end shows only as a closed socket.
+fn wait_for_exit(mut child: std::process::Child, pane: PaneId) {
+    let spawned = thread::Builder::new()
+        .name(format!("twyx-holder-wait-{pane}"))
+        .stack_size(64 * 1024)
+        .spawn(move || match child.wait() {
+            Ok(status) if status.success() => {}
+            Ok(status) => eprintln!("twyx daemon: the holder of pane {pane} ended: {status}"),
+            Err(error) => eprintln!("twyx daemon: wait for the holder of pane {pane}: {error}"),
+        });
+    if let Err(error) = spawned {
+        eprintln!("twyx daemon: watch the holder of pane {pane}: {error}");
+    }
+}
+
 pub(crate) fn screen_size(snapshot: &[u8]) -> (u16, u16) {
     match wire::decode_body::<twyx_protocol::grid::Snapshot>(snapshot) {
         Ok(snapshot) => (snapshot.screen.cols, snapshot.screen.rows),
         Err(_) => (80, 24),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connecting_to_a_stale_socket_is_refused_and_to_a_live_one_works() {
+        let dir = std::env::temp_dir().join(format!("twyx-connect-now-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let socket = dir.join("live.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
+        assert!(connect_now(&socket).is_ok());
+        drop(listener);
+        let refused = connect_now(&socket).expect_err("a stale socket");
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listener_that_takes_no_connections_turns_one_away_at_once() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+        let dir = std::env::temp_dir().join(format!("twyx-connect-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let socket = dir.join("full.sock");
+        let listener =
+            rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).expect("a socket");
+        rustix::net::bind(
+            &listener,
+            &SocketAddrUnix::new(&socket).expect("an address"),
+        )
+        .expect("bind");
+        rustix::net::listen(&listener, 0).expect("listen");
+        let mut kept = Vec::new();
+        let full = (0..16).find_map(|_| match connect_now(&socket) {
+            Ok(stream) => {
+                kept.push(stream);
+                None
+            }
+            Err(error) => Some(error),
+        });
+        let full = full.expect("the queue never filled");
+        assert_eq!(full.kind(), std::io::ErrorKind::WouldBlock);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

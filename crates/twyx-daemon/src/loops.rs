@@ -472,6 +472,7 @@ impl Daemon {
                     launch: step.launch,
                     spawn_worktree: Some(worktree),
                     cwd: path,
+                    last_cwd: None,
                     title: String::new(),
                     history: self.config.history,
                     workspace,

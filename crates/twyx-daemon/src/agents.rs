@@ -80,6 +80,11 @@ impl PaneAgent {
 }
 
 impl Session {
+    /// Whether the agent's process still runs.
+    pub(crate) fn alive(&self) -> bool {
+        self.pid.is_some_and(alive)
+    }
+
     fn new(kind: String, pid: Option<u32>) -> Self {
         let mut session = Self {
             kind,
@@ -257,7 +262,8 @@ impl Daemon {
     }
 
     /// The user sent the pane a key.
-    pub(crate) fn user_input(&mut self, pane: PaneId) {
+    /// Returns whether that changed the agent session.
+    pub(crate) fn user_input(&mut self, pane: PaneId) -> bool {
         let reported = self
             .panes
             .get(&pane)
@@ -266,6 +272,7 @@ impl Daemon {
         if reported {
             self.observe(pane, Source::Integration, None);
         }
+        reported
     }
 
     /// The kind an ended pane can resume, with the argv that resumes it.
@@ -304,7 +311,7 @@ impl Daemon {
         self.broadcast_pane(pane);
     }
 
-    fn send_rules(&self, pane: PaneId) {
+    pub(crate) fn send_rules(&self, pane: PaneId) {
         let Some(entry) = self.panes.get(&pane) else {
             return;
         };
