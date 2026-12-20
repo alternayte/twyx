@@ -110,6 +110,17 @@ impl Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         self.kill();
+        // A failing test shows what the daemon said, as CI keeps no sandbox.
+        if std::thread::panicking() {
+            let log = self.root.join("state/twyx/logs/daemon.log");
+            match std::fs::read_to_string(&log) {
+                Ok(text) => eprintln!(
+                    "--- {} ---\n{text}--- end of the daemon log ---",
+                    log.display()
+                ),
+                Err(error) => eprintln!("no daemon log at {}: {error}", log.display()),
+            }
+        }
         // Holders outlive the daemon by design; the sandbox's own end here.
         let _ = Command::new("pkill")
             .arg("-f")
