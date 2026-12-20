@@ -76,11 +76,52 @@ impl Default for Cell {
     }
 }
 
+/// How the cursor looks, as the pane chose it with DECSCUSR.
+///
+/// Frame bodies are postcard, which numbers the variants, and a holder keeps
+/// speaking the protocol it started with: a new shape only ever goes at the
+/// end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CursorShape {
+    /// A steady block.
     Block,
+    /// A steady bar.
     Beam,
+    /// A steady underline.
     Underline,
+    /// Since holder protocol minor 6.
+    BlinkingBlock,
+    /// Since holder protocol minor 6.
+    BlinkingBeam,
+    /// Since holder protocol minor 6.
+    BlinkingUnderline,
+    /// The pane never chose a shape, or asked for the default again: the
+    /// client shows the cursor its own terminal or theme sets. Since holder
+    /// protocol minor 6.
+    Default,
+}
+
+impl CursorShape {
+    /// The DECSCUSR parameter that selects this shape: `CSI n SP q`.
+    pub fn decscusr(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::BlinkingBlock => 1,
+            Self::Block => 2,
+            Self::BlinkingUnderline => 3,
+            Self::Underline => 4,
+            Self::BlinkingBeam => 5,
+            Self::Beam => 6,
+        }
+    }
+
+    /// Whether the pane asked for a blinking cursor.
+    pub fn blinking(self) -> bool {
+        matches!(
+            self,
+            Self::BlinkingBlock | Self::BlinkingBeam | Self::BlinkingUnderline
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

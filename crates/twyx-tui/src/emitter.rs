@@ -8,7 +8,7 @@ use std::io::Write;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 
-use twyx_protocol::grid::{Attrs, Cell, Colour, Cursor, CursorShape, Underline};
+use twyx_protocol::grid::{Attrs, Cell, Colour, Cursor, Underline};
 
 /// What the outer terminal said it can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -213,17 +213,12 @@ impl<W: Write> Emitter<W> {
         else {
             return self.out.write_all(b"\x1b[?25l").context("hide the cursor");
         };
-        let shape = match cursor.shape {
-            CursorShape::Block => 2,
-            CursorShape::Underline => 4,
-            CursorShape::Beam => 6,
-        };
         write!(
             self.out,
             "\x1b[{};{}H\x1b[{} q\x1b[?25h",
             cursor.row + 1,
             cursor.col + 1,
-            shape
+            cursor.shape.decscusr()
         )
         .context("place the cursor")
     }
@@ -304,6 +299,7 @@ fn push_colour(sgr: &mut String, base: u8, colour: Colour, is_foreground: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use twyx_protocol::grid::CursorShape;
 
     fn grid(rows: &[&str]) -> Grid {
         let cols = rows
