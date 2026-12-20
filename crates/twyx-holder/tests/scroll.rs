@@ -136,6 +136,33 @@ fn scripted(pane: &mut Pane, code: KeyCode) {
 }
 
 #[test]
+fn output_while_scrolled_leaves_the_viewport_on_its_text() {
+    let mut pane = numbered();
+    scroll(&mut pane, -20, 20);
+    let shown = pane.text();
+    // `cat` and the terminal's echo each write the line: six new lines.
+    for _ in 0..3 {
+        for ch in "more".chars() {
+            scripted(&mut pane, KeyCode::Char(ch));
+        }
+        scripted(&mut pane, KeyCode::Enter);
+    }
+    pane.wait_for("the history grown under the viewport", || {
+        pane.viewport().up >= 26
+    });
+    assert!(stays(&pane, pane.viewport().up), "the output has settled");
+    assert_eq!(pane.text(), shown, "the viewport stays on the same text");
+    // At the bottom, the live screen has the new lines.
+    let up = pane.viewport().up;
+    scroll(&mut pane, i32::try_from(up).expect("a small scroll"), 0);
+    assert!(
+        pane.text().iter().filter(|line| *line == "more").count() >= 6,
+        "{}",
+        pane.text().join("\n")
+    );
+}
+
+#[test]
 fn a_pane_that_ends_while_scrolled_shows_its_live_screen_last() {
     let dir = std::env::temp_dir();
     let argv = ["sh", "-c", "seq 1 200; read line; echo ended"]
