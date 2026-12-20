@@ -156,7 +156,7 @@ fn watch_terminal(screen: &Screen, wake: &std::sync::mpsc::Sender<Wake>) -> Resu
     let timings = Timings::for_terminal(screen.capabilities.kitty_keyboard);
     reader::spawn(tty, timings, move |read| {
         let woken = match read {
-            reader::Input::Event(event) => Wake::Terminal(event, Instant::now()),
+            reader::Input::Event(event, read) => Wake::Terminal(event, read),
             reader::Input::Ended(error) => Wake::TerminalEnded(error),
         };
         input.send(woken).is_ok()
@@ -876,7 +876,7 @@ fn run(
                 let InputEvent::Key(pressed) = &event else {
                     continue;
                 };
-                let (code, chord) = (pressed.code, pressed.chord());
+                let (code, mods, chord) = (pressed.code, pressed.mods, pressed.chord());
                 match held.next(pressed, at) {
                     // A repeat or release of a key twyx took is twyx's.
                     Next::Drop => continue,
@@ -1226,7 +1226,7 @@ fn run(
                 {
                     route = Route::Again;
                 }
-                held.pressed(code, route, at);
+                held.pressed(code, mods, route, at);
             }
             Event::Mouse(event) => {
                 if overlay.is_some() {
