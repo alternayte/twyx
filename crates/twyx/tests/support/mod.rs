@@ -56,6 +56,9 @@ impl Sandbox {
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
+            // macOS's /bin/bash prints four lines about zsh as it starts,
+            // which push a narrow pane's screen into its scrollback.
+            .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         command
