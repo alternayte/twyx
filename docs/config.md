@@ -103,6 +103,21 @@ A program in a pane can set your clipboard with the OSC 52 escape sequence. No p
 osc52 = "deny"
 ```
 
+## `[mouse]`
+
+The wheel scrolls the pane under the pointer. See [keys](keys.md#the-mouse).
+
+| Key | Values | Default |
+|---|---|---|
+| `scroll-lines` | the lines one notch of the wheel scrolls, from 1 to 100 | `3` |
+
+A program on the alternate screen gets that many arrow keys a notch. A program that asked for the mouse gets the wheel itself, a notch at a time.
+
+```toml
+[mouse]
+scroll-lines = 5
+```
+
 ## `[[check]]`
 
 A check is a command whose result twyx ties to the source it ran on. Your checks in `config.toml` apply to every worktree. A repository can add its own in `.twyx/checks.toml`, with the same table. Repository checks run only after you trust that file as it is; a change to the file asks again. A repository check with the name of one of yours does not show.
