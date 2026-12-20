@@ -140,6 +140,8 @@ fn write_queue(
                         continue;
                     }
                 };
+                // Only a write that blocks counts toward a stall.
+                lock(&shared.queue).writing = Some(Instant::now());
                 let written = wire::write_encoded(&mut writer, &framed);
                 let mut queue = lock(&shared.queue);
                 queue.writing = None;
@@ -261,7 +263,6 @@ impl Queue {
             if let FromDaemon::Frame { body, .. } | FromDaemon::Snapshot { body, .. } = &message {
                 self.screen_bytes = self.screen_bytes.saturating_sub(body.len());
             }
-            self.writing = Some(Instant::now());
             return Some(Step::Write(Box::new(message)));
         }
         let ask: Vec<u64> = self.stale.difference(&self.asked).copied().collect();
@@ -363,6 +364,22 @@ mod tests {
                 FromDaemon::PaneClosed { pane: 3 },
             ]
         );
+    }
+
+    #[test]
+    fn a_message_too_large_to_send_neither_stalls_nor_ends_the_client() {
+        let (ours, theirs) = UnixStream::pair().expect("a socket pair");
+        let (events, _inbound) = mpsc::channel();
+        let (out, watch) = spawn(ours, 1, events).expect("the client threads");
+        let text = "x".repeat(tuning::MAX_MESSAGE_BYTES + 1);
+        out.send(FromDaemon::Clipboard { pane: 1, text })
+            .expect("posted");
+        out.send(FromDaemon::Synced { token: 9 }).expect("posted");
+        let mut reader = std::io::BufReader::new(theirs);
+        let next = wire::read::<FromDaemon>(&mut reader).expect("a message");
+        assert_eq!(next, Some(FromDaemon::Synced { token: 9 }));
+        thread::sleep(tuning::CLIENT_STALL + std::time::Duration::from_millis(100));
+        assert!(!watch.stalled(), "an idle client counted as stalled");
     }
 
     #[test]
