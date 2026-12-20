@@ -381,6 +381,15 @@ impl Follow {
             .collect()
     }
 
+    /// Whether `pane` is on the shown tab, where the screen shows it.
+    fn shows(&self, pane: u64) -> bool {
+        self.workspace
+            .iter()
+            .flat_map(|workspace| &workspace.tabs)
+            .filter(|tab| Some(tab.tab) == self.tab)
+            .any(|tab| tab.layout.panes().iter().any(|shown| shown.raw() == pane))
+    }
+
     fn is_empty(&self) -> bool {
         self.workspace
             .as_ref()
@@ -552,7 +561,11 @@ fn run(
             }
         }
         while let Some(message) = from_daemon.pop_front() {
-            dirty = true;
+            // A frame for a pane on a tab not shown changes nothing on
+            // screen: its view is kept up to date, but nothing is drawn.
+            if !matches!(&message, FromDaemon::Frame { pane, .. } if !follow.shows(*pane)) {
+                dirty = true;
+            }
             match message {
                 FromDaemon::Workspace(workspace) => {
                     let id = workspace.workspace;
