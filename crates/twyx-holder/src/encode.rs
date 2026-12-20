@@ -78,13 +78,17 @@ fn encode_key(key: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) {
     encode_legacy(key, out);
 }
 
-/// Escape, enter, tab and backspace cannot be told apart from control keys in
-/// legacy encoding, so the kitty protocol reports them by name.
+/// The keys the kitty protocol reports by code once a pane asks to
+/// disambiguate: escape, and every text key with a modifier that shift alone
+/// does not explain, such as `ctrl-i` or `alt-a`. Enter, tab and backspace
+/// keep their legacy bytes unless a modifier is held, as kitty and Ghostty
+/// send them, so a shell still works after a program left the mode on.
 fn disambiguation_needed(key: &KeyEvent) -> bool {
+    let mods = key.mods - (Modifiers::CAPS_LOCK | Modifiers::NUM_LOCK);
     match key.code {
-        KeyCode::Escape | KeyCode::Enter | KeyCode::Backspace => true,
-        KeyCode::Tab => true,
-        KeyCode::Char(_) => key.mods.contains(Modifiers::CTRL),
+        KeyCode::Escape => true,
+        KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace => !mods.is_empty(),
+        KeyCode::Char(_) => !(mods - Modifiers::SHIFT).is_empty(),
         _ => false,
     }
 }
@@ -498,13 +502,184 @@ mod tests {
     }
 
     #[test]
-    fn kitty_disambiguation_names_the_ambiguous_keys() {
+    fn kitty_disambiguation_keeps_legacy_enter_tab_and_backspace() {
+        // What Neovim 0.11 pushes: disambiguate alone. Kitty and Ghostty send
+        // these three as their legacy bytes until a modifier is held.
+        let mut modes = modes();
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE;
+        for (code, legacy) in [
+            (KeyCode::Enter, b"\r"),
+            (KeyCode::Tab, b"\t"),
+            (KeyCode::Backspace, b"\x7f"),
+        ] {
+            assert_eq!(encode_one(&key(code, Modifiers::empty()), &modes), legacy);
+            assert_eq!(
+                encode_one(&key(code, Modifiers::CAPS_LOCK), &modes),
+                legacy,
+                "a lock key is not a modifier here"
+            );
+        }
+        assert_eq!(
+            encode_one(&key(KeyCode::Tab, Modifiers::SHIFT), &modes),
+            b"\x1b[9;2u"
+        );
+        assert_eq!(
+            encode_one(&key(KeyCode::Backspace, Modifiers::CTRL), &modes),
+            b"\x1b[127;5u"
+        );
+        assert_eq!(
+            encode_one(&key(KeyCode::Escape, Modifiers::empty()), &modes),
+            b"\x1b[27u"
+        );
+
+        // A repeat of enter under event types is still the legacy byte.
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE | KITTY_EVENT_TYPES;
+        let mut repeat = KeyEvent::press(KeyCode::Enter, Modifiers::empty());
+        repeat.kind = KeyKind::Repeat;
+        assert_eq!(encode_one(&InputEvent::Key(repeat), &modes), b"\r");
+
+        // All keys reports them by code.
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE | KITTY_ALL_KEYS;
+        assert_eq!(
+            encode_one(&key(KeyCode::Enter, Modifiers::empty()), &modes),
+            b"\x1b[13u"
+        );
+    }
+
+    #[test]
+    fn kitty_disambiguation_reports_alt_and_super_keys_by_code() {
         let mut modes = modes();
         modes.kitty_keyboard = KITTY_DISAMBIGUATE;
         assert_eq!(
-            encode_one(&key(KeyCode::Tab, Modifiers::empty()), &modes),
-            b"\x1b[9u"
+            encode_one(&text(KeyCode::Char('a'), Modifiers::ALT, "a"), &modes),
+            b"\x1b[97;3u"
         );
+        assert_eq!(
+            encode_one(&text(KeyCode::Char('a'), Modifiers::SUPER, "a"), &modes),
+            b"\x1b[97;9u"
+        );
+        // Shift alone is explained by the text it types.
+        assert_eq!(
+            encode_one(&text(KeyCode::Char('A'), Modifiers::SHIFT, "A"), &modes),
+            b"A"
+        );
+    }
+
+    /// The bytes Ghostty's own key encoder sends for a press.
+    fn ghostty_press(
+        key: libghostty_vt::key::Key,
+        mods: libghostty_vt::key::Mods,
+        text: Option<&str>,
+        unshifted: char,
+        flags: u8,
+    ) -> Vec<u8> {
+        use libghostty_vt::key::{Action, Encoder, Event, KittyKeyFlags};
+        let mut event = Event::new().expect("a key event");
+        event
+            .set_action(Action::Press)
+            .set_key(key)
+            .set_mods(mods)
+            .set_utf8(text)
+            .set_unshifted_codepoint(unshifted);
+        let mut encoder = Encoder::new().expect("a key encoder");
+        encoder.set_kitty_flags(KittyKeyFlags::from_bits_truncate(flags));
+        let mut out = Vec::with_capacity(64);
+        encoder.encode_to_vec(&event, &mut out).expect("encode");
+        out
+    }
+
+    #[test]
+    fn kitty_disambiguation_matches_ghostty() {
+        use libghostty_vt::key::{Key, Mods};
+        let mut modes = modes();
+        for flags in [
+            KITTY_DISAMBIGUATE,
+            KITTY_DISAMBIGUATE | KITTY_EVENT_TYPES,
+            KITTY_DISAMBIGUATE | KITTY_ALL_KEYS,
+        ] {
+            modes.kitty_keyboard = flags;
+            let cases = [
+                (
+                    KeyCode::Enter,
+                    Modifiers::empty(),
+                    None,
+                    Key::Enter,
+                    Mods::empty(),
+                    '\0',
+                ),
+                (
+                    KeyCode::Tab,
+                    Modifiers::empty(),
+                    None,
+                    Key::Tab,
+                    Mods::empty(),
+                    '\0',
+                ),
+                (
+                    KeyCode::Backspace,
+                    Modifiers::empty(),
+                    None,
+                    Key::Backspace,
+                    Mods::empty(),
+                    '\0',
+                ),
+                (
+                    KeyCode::Escape,
+                    Modifiers::empty(),
+                    None,
+                    Key::Escape,
+                    Mods::empty(),
+                    '\0',
+                ),
+                (
+                    KeyCode::Enter,
+                    Modifiers::SHIFT,
+                    None,
+                    Key::Enter,
+                    Mods::SHIFT,
+                    '\0',
+                ),
+                (
+                    KeyCode::Tab,
+                    Modifiers::SHIFT,
+                    None,
+                    Key::Tab,
+                    Mods::SHIFT,
+                    '\0',
+                ),
+                (
+                    KeyCode::Char('a'),
+                    Modifiers::ALT,
+                    Some("a"),
+                    Key::A,
+                    Mods::ALT,
+                    'a',
+                ),
+                (
+                    KeyCode::Char('i'),
+                    Modifiers::CTRL,
+                    None,
+                    Key::I,
+                    Mods::CTRL,
+                    'i',
+                ),
+            ];
+            for (code, mods, text, gkey, gmods, unshifted) in cases {
+                let mut event = KeyEvent::press(code, mods);
+                event.text = text.map(str::to_owned);
+                assert_eq!(
+                    String::from_utf8_lossy(&encode_one(&InputEvent::Key(event), &modes)),
+                    String::from_utf8_lossy(&ghostty_press(gkey, gmods, text, unshifted, flags)),
+                    "{code:?} {mods:?} under flags {flags}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_disambiguation_names_the_ambiguous_keys() {
+        let mut modes = modes();
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE;
         assert_eq!(
             encode_one(&key(KeyCode::Char('i'), Modifiers::CTRL), &modes),
             b"\x1b[105;5u"
