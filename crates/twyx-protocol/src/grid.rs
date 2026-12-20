@@ -1,7 +1,11 @@
 //! The cell grid a client draws, and the frames a holder publishes.
 
+use std::marker::PhantomData;
+
 use bitflags::bitflags;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, SeqAccess, Visitor};
+use serde::ser::SerializeTuple;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// A colour as the pane's screen shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,17 +80,77 @@ impl Default for Cell {
     }
 }
 
+/// How the cursor looks, as the pane chose it with DECSCUSR.
+///
+/// Frame bodies are postcard, which numbers the variants, and a holder keeps
+/// speaking the protocol it started with: a new shape only ever goes at the
+/// end. Inside a body's screen only the first three go on the wire, which
+/// every client reads; the full shape follows the body (see [`Frame`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CursorShape {
+    /// A steady block.
     Block,
+    /// A steady bar.
     Beam,
+    /// A steady underline.
     Underline,
+    /// Since holder protocol minor 6.
+    BlinkingBlock,
+    /// Since holder protocol minor 6.
+    BlinkingBeam,
+    /// Since holder protocol minor 6.
+    BlinkingUnderline,
+    /// The pane never chose a shape, or asked for the default again: the
+    /// client shows the cursor its own terminal or theme sets. Since holder
+    /// protocol minor 6.
+    Default,
+}
+
+impl CursorShape {
+    /// The DECSCUSR parameter that selects this shape: `CSI n SP q`.
+    pub fn decscusr(self) -> u8 {
+        match self {
+            Self::Default => 0,
+            Self::BlinkingBlock => 1,
+            Self::Block => 2,
+            Self::BlinkingUnderline => 3,
+            Self::Underline => 4,
+            Self::BlinkingBeam => 5,
+            Self::Beam => 6,
+        }
+    }
+
+    /// Whether the pane asked for a blinking cursor.
+    pub fn blinking(self) -> bool {
+        matches!(
+            self,
+            Self::BlinkingBlock | Self::BlinkingBeam | Self::BlinkingUnderline
+        )
+    }
+
+    /// The nearest shape a client from before holder protocol minor 6
+    /// knows: the same form, steady, and a block for the default, which is
+    /// what those clients always drew.
+    pub fn steady(self) -> Self {
+        match self {
+            Self::Block | Self::BlinkingBlock | Self::Default => Self::Block,
+            Self::Beam | Self::BlinkingBeam => Self::Beam,
+            Self::Underline | Self::BlinkingUnderline => Self::Underline,
+        }
+    }
+
+    fn serialize_steady<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.steady().serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub col: u16,
     pub row: u16,
+    /// Written as its steady form, which any client reads; a frame or
+    /// snapshot body carries the full shape after its last field.
+    #[serde(serialize_with = "CursorShape::serialize_steady")]
     pub shape: CursorShape,
     pub visible: bool,
 }
@@ -150,7 +214,15 @@ pub struct Screen {
 }
 
 /// What a holder publishes after output settles.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The daemon relays a body to every client undecoded, whatever build the
+/// client is, and a postcard decoder reads the fields it knows and ignores
+/// what follows them. So a body only ever grows at its end: after the
+/// fields comes the cursor's full shape, since holder protocol minor 6. A
+/// client from before reads the steady shape in the screen; a body from an
+/// older holder ends early and keeps that shape. Anything added later goes
+/// after the shape and is read the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub seq: u64,
     pub screen: Screen,
@@ -162,12 +234,346 @@ pub struct Frame {
     pub scrollback: u32,
 }
 
-/// A complete screen, for a consumer that fell behind.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A complete screen, for a consumer that fell behind. Its body grows at
+/// its end as a [`Frame`]'s does.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     pub seq: u64,
     pub screen: Screen,
     pub rows: Vec<Row>,
     pub links: Vec<(u32, String)>,
     pub scrollback: u32,
+}
+
+/// The fields of a frame body as protocol 1.0 has them.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Frame")]
+struct FrameFields {
+    seq: u64,
+    screen: Screen,
+    changed: Vec<RowUpdate>,
+    links: Vec<(u32, String)>,
+    scrollback: u32,
+}
+
+/// The fields of a snapshot body as protocol 1.0 has them.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Snapshot")]
+struct SnapshotFields {
+    seq: u64,
+    screen: Screen,
+    rows: Vec<Row>,
+    links: Vec<(u32, String)>,
+    scrollback: u32,
+}
+
+/// A body whose fields are followed by what later minors added.
+trait Body: Sized {
+    fn cursor(&mut self) -> &mut Cursor;
+    fn shape(&self) -> CursorShape;
+    fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
+    fn deserialize_fields<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
+}
+
+impl Body for Frame {
+    fn cursor(&mut self) -> &mut Cursor {
+        &mut self.screen.cursor
+    }
+    fn shape(&self) -> CursorShape {
+        self.screen.cursor.shape
+    }
+    fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        FrameFields::serialize(self, serializer)
+    }
+    fn deserialize_fields<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        FrameFields::deserialize(deserializer)
+    }
+}
+
+impl Body for Snapshot {
+    fn cursor(&mut self) -> &mut Cursor {
+        &mut self.screen.cursor
+    }
+    fn shape(&self) -> CursorShape {
+        self.screen.cursor.shape
+    }
+    fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SnapshotFields::serialize(self, serializer)
+    }
+    fn deserialize_fields<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        SnapshotFields::deserialize(deserializer)
+    }
+}
+
+struct Fields<'a, T>(&'a T);
+
+impl<T: Body> Serialize for Fields<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_fields(serializer)
+    }
+}
+
+struct Owned<T>(T);
+
+impl<'de, T: Body> Deserialize<'de> for Owned<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize_fields(deserializer).map(Self)
+    }
+}
+
+fn serialize_body<T: Body, S: Serializer>(body: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut tuple = serializer.serialize_tuple(2)?;
+    tuple.serialize_element(&Fields(body))?;
+    tuple.serialize_element(&body.shape())?;
+    tuple.end()
+}
+
+struct BodyVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Body> Visitor<'de> for BodyVisitor<T> {
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a frame or snapshot body")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
+        let Owned(mut body) = seq
+            .next_element::<Owned<T>>()?
+            .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        // A body from a holder before minor 6 ends after its fields, which
+        // postcard reports as an error, not as the end of the sequence.
+        if let Ok(Some(shape)) = seq.next_element::<CursorShape>() {
+            body.cursor().shape = shape;
+        }
+        Ok(body)
+    }
+}
+
+fn deserialize_body<'de, T: Body, D: Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
+    deserializer.deserialize_tuple(2, BodyVisitor(PhantomData))
+}
+
+impl Serialize for Frame {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_body(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Frame {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_body(deserializer)
+    }
+}
+
+impl Serialize for Snapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_body(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Snapshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_body(deserializer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+    use crate::wire;
+
+    /// The shapes as protocol 1.0 had them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    enum OldShape {
+        Block,
+        Beam,
+        Underline,
+    }
+
+    /// The types of a frame body as a client from before minor 6 has them.
+    #[derive(Debug, Serialize, Deserialize)]
+    struct OldCursor {
+        col: u16,
+        row: u16,
+        shape: OldShape,
+        visible: bool,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct OldScreen {
+        cols: u16,
+        rows: u16,
+        cursor: OldCursor,
+        modes: Modes,
+        title: String,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct OldFrame {
+        seq: u64,
+        screen: OldScreen,
+        changed: Vec<RowUpdate>,
+        links: Vec<(u32, String)>,
+        scrollback: u32,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct OldSnapshot {
+        seq: u64,
+        screen: OldScreen,
+        rows: Vec<Row>,
+        links: Vec<(u32, String)>,
+        scrollback: u32,
+    }
+
+    fn screen(shape: CursorShape) -> Screen {
+        Screen {
+            cols: 2,
+            rows: 1,
+            cursor: Cursor {
+                col: 1,
+                row: 0,
+                shape,
+                visible: true,
+            },
+            modes: Modes {
+                reverse_video: true,
+                ..Modes::default()
+            },
+            title: "nvim".to_owned(),
+        }
+    }
+
+    fn frame(shape: CursorShape) -> Frame {
+        Frame {
+            seq: 3,
+            screen: screen(shape),
+            changed: vec![RowUpdate {
+                row: 0,
+                cells: vec![Cell::blank(), Cell::blank()],
+            }],
+            links: vec![(1, "https://example.com".to_owned())],
+            scrollback: 9,
+        }
+    }
+
+    fn snapshot(shape: CursorShape) -> Snapshot {
+        Snapshot {
+            seq: 4,
+            screen: screen(shape),
+            rows: vec![Row {
+                cells: vec![Cell::blank(), Cell::blank()],
+            }],
+            links: Vec::new(),
+            scrollback: 2,
+        }
+    }
+
+    const SHAPES: [CursorShape; 7] = [
+        CursorShape::Block,
+        CursorShape::Beam,
+        CursorShape::Underline,
+        CursorShape::BlinkingBlock,
+        CursorShape::BlinkingBeam,
+        CursorShape::BlinkingUnderline,
+        CursorShape::Default,
+    ];
+
+    fn old(shape: CursorShape) -> OldShape {
+        match shape.steady() {
+            CursorShape::Beam => OldShape::Beam,
+            CursorShape::Underline => OldShape::Underline,
+            _ => OldShape::Block,
+        }
+    }
+
+    #[test]
+    fn a_body_carries_every_cursor_shape() {
+        for shape in SHAPES {
+            let body = wire::encode_body(&frame(shape)).expect("encode");
+            assert_eq!(
+                wire::decode_body::<Frame>(&body).expect("decode"),
+                frame(shape)
+            );
+            let body = wire::encode_body(&snapshot(shape)).expect("encode");
+            assert_eq!(
+                wire::decode_body::<Snapshot>(&body).expect("decode"),
+                snapshot(shape)
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_from_before_minor_6_reads_a_body_with_the_steady_shape() {
+        for shape in SHAPES {
+            let body = wire::encode_body(&frame(shape)).expect("encode");
+            let read: OldFrame = wire::decode_body(&body).expect("an old client reads it");
+            assert_eq!(read.screen.cursor.shape, old(shape), "{shape:?}");
+            assert_eq!((read.seq, read.scrollback), (3, 9));
+            assert_eq!(read.links, frame(shape).links);
+            let body = wire::encode_body(&snapshot(shape)).expect("encode");
+            let read: OldSnapshot = wire::decode_body(&body).expect("an old client reads it");
+            assert_eq!(read.screen.cursor.shape, old(shape), "{shape:?}");
+            assert_eq!(read.rows, snapshot(shape).rows);
+        }
+    }
+
+    #[test]
+    fn a_body_from_a_holder_before_minor_6_keeps_its_shape() {
+        let to_old = |shape: CursorShape| OldScreen {
+            cols: 2,
+            rows: 1,
+            cursor: OldCursor {
+                col: 1,
+                row: 0,
+                shape: old(shape),
+                visible: true,
+            },
+            modes: screen(shape).modes,
+            title: "nvim".to_owned(),
+        };
+        for shape in [
+            CursorShape::Block,
+            CursorShape::Beam,
+            CursorShape::Underline,
+        ] {
+            let body = wire::encode_body(&OldFrame {
+                seq: 3,
+                screen: to_old(shape),
+                changed: frame(shape).changed,
+                links: frame(shape).links,
+                scrollback: 9,
+            })
+            .expect("encode");
+            assert_eq!(
+                wire::decode_body::<Frame>(&body).expect("decode"),
+                frame(shape)
+            );
+            let body = wire::encode_body(&OldSnapshot {
+                seq: 4,
+                screen: to_old(shape),
+                rows: snapshot(shape).rows,
+                links: Vec::new(),
+                scrollback: 2,
+            })
+            .expect("encode");
+            assert_eq!(
+                wire::decode_body::<Snapshot>(&body).expect("decode"),
+                snapshot(shape)
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_from_a_later_minor_reads_up_to_what_this_build_knows() {
+        let mut body = wire::encode_body(&frame(CursorShape::BlinkingBeam)).expect("encode");
+        body.extend_from_slice(&[7, 1, 2, 3]);
+        assert_eq!(
+            wire::decode_body::<Frame>(&body).expect("decode"),
+            frame(CursorShape::BlinkingBeam)
+        );
+    }
 }

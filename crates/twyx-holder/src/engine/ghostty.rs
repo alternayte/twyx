@@ -5,7 +5,7 @@ use std::io::Write;
 use std::rc::Rc;
 
 use libghostty_vt::fmt::Format;
-use libghostty_vt::render::{CellIterator, RowIterator};
+use libghostty_vt::render::{CellIterator, CursorVisualStyle, RowIterator};
 use libghostty_vt::screen::TrackedGridRef;
 use libghostty_vt::screen::{CellContentTag, CellWide};
 use libghostty_vt::search::Search;
@@ -14,7 +14,7 @@ use libghostty_vt::snapshot::Decoder;
 use libghostty_vt::style::RgbColor;
 use libghostty_vt::style::{Style, StyleColor, Underline as GhosttyUnderline};
 use libghostty_vt::terminal::{
-    ColorScheme, Mode, Point, PointCoordinate, PointSpace, ScrollViewport,
+    ColorScheme, CursorStyle, Mode, Point, PointCoordinate, PointSpace, ScrollViewport,
 };
 use libghostty_vt::{RenderState, Terminal};
 
@@ -106,6 +106,9 @@ impl Ghostty {
         term.set_scrollback_max_lines(Some(geometry.scrollback_lines as usize))
             .ok()?;
         term.set_scrollback_max_bytes(Some(tuning::PANE_SCROLLBACK_BYTES))
+            .ok()?;
+        // See `cursor_shape`: the hollow block stands for "never chosen".
+        term.set_default_cursor_style(Some(CursorStyle::BlockHollow))
             .ok()?;
         // A checkpoint can fall in the middle of an escape sequence; the
         // engine keeps the unfinished input so the snapshot can carry it.
@@ -335,12 +338,17 @@ impl Ghostty {
             }
         }
 
-        let cursor = snapshot.cursor_viewport().ok().flatten();
+        let at = snapshot.cursor_viewport().ok().flatten();
         let mut cursor = Cursor {
-            col: cursor.as_ref().map_or(0, |cursor| cursor.x),
-            row: cursor.as_ref().map_or(0, |cursor| cursor.y),
-            shape: CursorShape::Block,
-            visible: snapshot.cursor_visible().unwrap_or(true),
+            col: at.as_ref().map_or(0, |at| at.x),
+            row: at.as_ref().map_or(0, |at| at.y),
+            shape: cursor_shape(
+                snapshot.cursor_visual_style().ok(),
+                snapshot.cursor_blinking().unwrap_or(false),
+            ),
+            // A cursor outside the viewport, as while scrolled back, is not
+            // on the screen at all.
+            visible: at.is_some() && snapshot.cursor_visible().unwrap_or(true),
         };
         // In copy mode the cursor is the copy cursor, wherever it is.
         if let Some(copy) = &self.copy {
@@ -771,6 +779,20 @@ fn hyperlink_at(term: &Terminal<'_, '_>, x: u16, y: u32) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+/// The shape a pane chose. The engine's default style is the hollow block,
+/// which no DECSCUSR selects, so it marks a pane that never chose one.
+fn cursor_shape(style: Option<CursorVisualStyle>, blinking: bool) -> CursorShape {
+    match (style, blinking) {
+        (Some(CursorVisualStyle::Block), false) => CursorShape::Block,
+        (Some(CursorVisualStyle::Block), true) => CursorShape::BlinkingBlock,
+        (Some(CursorVisualStyle::Bar), false) => CursorShape::Beam,
+        (Some(CursorVisualStyle::Bar), true) => CursorShape::BlinkingBeam,
+        (Some(CursorVisualStyle::Underline), false) => CursorShape::Underline,
+        (Some(CursorVisualStyle::Underline), true) => CursorShape::BlinkingUnderline,
+        _ => CursorShape::Default,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,6 +1042,92 @@ mod tests {
         assert_eq!(view.rows[0].cells[0].text, "字");
         assert_eq!(view.rows[0].cells[1].text, "");
         assert_eq!(view.cursor.col, 2);
+    }
+
+    #[test]
+    fn the_cursor_shows_the_shape_and_blink_the_pane_chose() {
+        let mut engine = engine();
+        assert_eq!(engine.view().cursor.shape, CursorShape::Default);
+        for (asked, shape) in [
+            ("5", CursorShape::BlinkingBeam),
+            ("6", CursorShape::Beam),
+            ("1", CursorShape::BlinkingBlock),
+            ("2", CursorShape::Block),
+            ("3", CursorShape::BlinkingUnderline),
+            ("4", CursorShape::Underline),
+            ("0", CursorShape::Default),
+        ] {
+            engine.advance(format!("\x1b[{asked} q").as_bytes());
+            assert_eq!(engine.view().cursor.shape, shape, "CSI {asked} SP q");
+        }
+    }
+
+    #[test]
+    fn a_full_reset_gives_the_cursor_back_its_default_shape() {
+        let mut engine = engine();
+        engine.advance(b"\x1b[6 q\x1bc");
+        assert_eq!(engine.view().cursor.shape, CursorShape::Default);
+    }
+
+    #[test]
+    fn a_restored_pane_keeps_the_cursor_shape_it_chose_or_its_default() {
+        let geometry = Geometry {
+            cols: 20,
+            rows: 5,
+            scrollback_lines: 100,
+        };
+        let restored = |bytes: &[u8]| {
+            let mut engine = engine();
+            engine.advance(bytes);
+            let checkpoint = engine.encode_snapshot().expect("a checkpoint");
+            Ghostty::restore(geometry, Box::new(std::io::sink()), &checkpoint, &[])
+                .expect("the engine restores")
+                .view()
+                .cursor
+                .shape
+        };
+        assert_eq!(restored(b"\x1b[5 q"), CursorShape::BlinkingBeam);
+        assert_eq!(restored(b"x"), CursorShape::Default);
+    }
+
+    #[test]
+    fn a_pane_that_asks_for_the_cursor_style_hears_a_block() {
+        #[derive(Clone)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = Sink(std::sync::Arc::default());
+        let mut engine = Ghostty::new(
+            Geometry {
+                cols: 20,
+                rows: 5,
+                scrollback_lines: 100,
+            },
+            Box::new(out.clone()),
+        )
+        .unwrap();
+        engine.advance(b"\x1bP$q q\x1b\\");
+        let answer = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert!(answer.ends_with(" q\x1b\\"), "{answer:?}");
+        assert!(
+            answer.contains("$r1 q") || answer.contains("$r2 q"),
+            "{answer:?}"
+        );
+    }
+
+    #[test]
+    fn a_cursor_scrolled_out_of_the_viewport_is_hidden() {
+        let mut engine = scrolled();
+        assert!(engine.view().cursor.visible);
+        engine.term.scroll_viewport(ScrollViewport::Delta(-5));
+        assert!(!engine.view().cursor.visible);
     }
 
     #[test]

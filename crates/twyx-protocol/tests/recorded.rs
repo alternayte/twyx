@@ -105,20 +105,37 @@ fn invariant_19_the_daemon_reads_recorded_messages_of_this_holder_major() {
     while let Some(message) = wire::read::<FromHolder>(&mut bytes).expect("a recorded message") {
         read.push(message);
     }
-    assert_eq!(read, expected);
-    // The bodies, which clients read, decode as well.
-    for message in &read {
-        match message {
-            FromHolder::Welcome(Welcome { snapshot: body, .. })
-            | FromHolder::Snapshot { body, .. } => {
-                wire::decode_body::<Snapshot>(body).expect("a recorded snapshot");
-            }
-            FromHolder::Frame { body, .. } => {
-                wire::decode_body::<Frame>(body).expect("a recorded frame");
-            }
-            _ => {}
+    // The bodies, which clients read, decode to what was recorded. They are
+    // compared decoded: a body grows at its end, so this build's bytes for
+    // the same screen are longer.
+    assert_eq!(
+        read.into_iter().map(opened).collect::<Vec<_>>(),
+        expected.into_iter().map(opened).collect::<Vec<_>>()
+    );
+}
+
+/// A body, decoded.
+#[derive(Debug, PartialEq)]
+enum Body {
+    None,
+    Snapshot(Box<Snapshot>),
+    Frame(Box<Frame>),
+}
+
+/// A message with its body taken out and decoded.
+fn opened(mut message: FromHolder) -> (FromHolder, Body) {
+    let body = match &mut message {
+        FromHolder::Welcome(Welcome { snapshot: body, .. }) | FromHolder::Snapshot { body, .. } => {
+            Body::Snapshot(Box::new(
+                wire::decode_body(&std::mem::take(body)).expect("a recorded snapshot"),
+            ))
         }
-    }
+        FromHolder::Frame { body, .. } => Body::Frame(Box::new(
+            wire::decode_body(&std::mem::take(body)).expect("a recorded frame"),
+        )),
+        _ => Body::None,
+    };
+    (message, body)
 }
 
 /// Writes the fixture. Run it once when a new major starts, then keep the

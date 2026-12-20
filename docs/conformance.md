@@ -18,6 +18,10 @@ notes carry the measured results.
 | Wide cells and grapheme clusters | CJK text, ZWJ emoji, combining marks | the cursor column from Neovim's RPC does not drift |
 | Osc 8 hyperlinks | a link printed by a program | the client's link state and the visible cells |
 | Synchronized output | a program that holds its screen (mode 2026) while it draws | no frame shows a redraw halfway; a hold that never ends shows after a second |
+| Whole frames from twyx | a resize, a sidebar toggle and a reattach | each frame reaches the outer terminal in one write, its clear inside the synchronized update and the cursor hidden until the frame is done (`crates/twyx-tui/src/emitter.rs` tests) |
+| Cursor shape and blink | Neovim's insert and replace modes, `CSI 5 SP q` from a shell | the engine's cursor shape; the outer terminal gets DECSCUSR only when the shape changes, and its own cursor (`CSI 0 SP q`) and window title back on exit |
+| Wide graphemes in the chrome | a CJK tab name and pane title, a floating pane over half of a wide cell | every wide cell on screen is followed by its spacer, and no spacer stands alone (`crates/twyx-tui/src/compositor.rs` tests) |
+| Reverse video | `CSI ? 5 h` from a pane, as Vim's visual bell | the pane's cells shown inverted |
 | Scroll region and alternate screen | Neovim entering and leaving the alternate screen | screen content after leave |
 | OSC 52 write | Neovim `yy` with `clipboard=unnamed` | the clipboard contains the yanked text |
 
