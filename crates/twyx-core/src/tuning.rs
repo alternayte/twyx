@@ -65,6 +65,10 @@ pub const HISTORY_LOG_BYTES: usize = 4 << 20;
 /// as a gap.
 pub const HISTORY_QUEUE: usize = 1024;
 
+/// How long a holder waits before it tries a checkpoint again after the
+/// writer had no room for it.
+pub const HISTORY_RETRY: Duration = Duration::from_secs(1);
+
 /// How often the daemon looks for a changed HEAD or index in the worktrees
 /// that clients show.
 pub const GIT_POLL: Duration = Duration::from_secs(1);
