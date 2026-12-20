@@ -1612,7 +1612,11 @@ fn copy_mode_stays_open_while_another_client_has_it_open() {
 /// A holder from an older build that outlived an upgrade, which welcomes
 /// the daemon at holder protocol `minor` and hands the test every message
 /// the daemon sends it.
-fn old_holder(sandbox: &Sandbox, pane: u64, minor: u16) -> std::sync::mpsc::Receiver<ToHolder> {
+fn holder_at_minor(
+    sandbox: &Sandbox,
+    pane: u64,
+    minor: u16,
+) -> std::sync::mpsc::Receiver<ToHolder> {
     use std::os::unix::net::UnixListener;
     use twyx_protocol::grid::{Cell, Cursor, CursorShape, Modes, Row, Screen, Snapshot, Viewport};
     use twyx_protocol::holder::{FromHolder, Welcome};
@@ -1698,7 +1702,7 @@ fn key(ch: char) -> InputEvent {
 fn a_holder_before_minor_7_is_not_scrolled_and_gets_what_a_script_sends_as_input() {
     let mut sandbox = Sandbox::new("oldscroll");
     let pane = 7;
-    let hear = old_holder(&sandbox, pane, 6);
+    let hear = holder_at_minor(&sandbox, pane, 6);
     sandbox.start();
     let mut client = sandbox.connect(80, 10);
     focus_pane(&mut client, pane);
@@ -1731,7 +1735,7 @@ fn a_holder_before_minor_7_is_not_scrolled_and_gets_what_a_script_sends_as_input
 fn a_holder_before_minor_1_gets_no_copy_mode() {
     let mut sandbox = Sandbox::new("oldcopy");
     let pane = 7;
-    let hear = old_holder(&sandbox, pane, 0);
+    let hear = holder_at_minor(&sandbox, pane, 0);
     sandbox.start();
     let mut client = sandbox.connect(80, 10);
     focus_pane(&mut client, pane);
