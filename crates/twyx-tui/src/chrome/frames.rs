@@ -16,11 +16,14 @@ const DOWN: u8 = 2;
 const LEFT: u8 = 4;
 const RIGHT: u8 = 8;
 
-/// One pane's frame: its outer rectangle and its title.
+/// One pane's frame: its outer rectangle, its title, and a badge at the
+/// right of its top rule, such as how far the pane is scrolled back; an
+/// empty badge shows nothing.
 #[derive(Debug, Clone)]
 pub struct Frame<'a> {
     pub outer: Rect,
     pub title: &'a str,
+    pub badge: &'a str,
 }
 
 /// The frames of one tab. The focused frame is drawn in the accent.
@@ -102,26 +105,53 @@ impl Widget for Frames<'_> {
 
 /// The title sits on the top rule, one rule cell in from the corner and
 /// padded by one cell on each side. A title that does not fit is cut.
-/// A frame that runs past `area` keeps its title only where it shows.
+/// The badge sits the same way at the right end of the rule, and the title
+/// gives way to it. A frame that runs past `area` keeps its title and badge
+/// only where they show.
 fn title(buf: &mut Buffer, area: Rect, frame: &Frame<'_>, style: ratatui::style::Style) {
     let pad = SPACE.pad;
-    let room = frame.outer.width.saturating_sub(4 + 2 * pad);
+    let mut room = frame.outer.width.saturating_sub(4 + 2 * pad);
     let y = frame.outer.y;
-    if room == 0 || frame.title.is_empty() || frame.outer.height < 2 {
+    if room == 0 || frame.outer.height < 2 {
         return;
     }
     if y < area.top() || y >= area.bottom() {
         return;
     }
+    let badge = u16::try_from(crate::emitter::width(frame.badge)).unwrap_or(u16::MAX);
+    if badge > 0 && badge <= room {
+        let x = frame.outer.right() - 2 - pad - badge;
+        put(buf, area, x, y, frame.badge, badge, style);
+        // A rule cell stays between the title and the badge.
+        room = room.saturating_sub(badge + 2 * pad + 1);
+    }
     let x = frame.outer.x + 2 + pad;
-    let limit = (x + room).min(area.right());
-    if x >= limit {
+    if room == 0 || frame.title.is_empty() {
         return;
     }
-    let (end, _) = buf.set_stringn(x, y, frame.title, usize::from(limit - x), style);
-    // The padding cells around the title are blanks on the rule.
+    put(buf, area, x, y, frame.title, room, style);
+}
+
+/// Writes text of at most `room` cells on a rule at `x`, with a blank on
+/// each side, cut to `area`.
+fn put(
+    buf: &mut Buffer,
+    area: Rect,
+    x: u16,
+    y: u16,
+    text: &str,
+    room: u16,
+    style: ratatui::style::Style,
+) {
+    let pad = SPACE.pad;
+    let limit = (x + room).min(area.right());
+    if x >= limit || x < area.left() {
+        return;
+    }
+    let (end, _) = buf.set_stringn(x, y, text, usize::from(limit - x), style);
+    // The padding cells around the text are blanks on the rule.
     for blank in [x - pad, end] {
-        if blank < area.right() {
+        if blank >= area.left() && blank < area.right() {
             buf[(blank, y)].set_char(' ');
         }
     }
@@ -174,14 +204,17 @@ mod tests {
             Frame {
                 outer: Rect::new(0, 0, 5, 5),
                 title: "",
+                badge: "",
             },
             Frame {
                 outer: Rect::new(4, 0, 5, 3),
                 title: "",
+                badge: "",
             },
             Frame {
                 outer: Rect::new(4, 2, 5, 3),
                 title: "",
+                badge: "",
             },
         ];
         assert_eq!(
@@ -201,7 +234,33 @@ mod tests {
         let frames = [Frame {
             outer: Rect::new(0, 0, 10, 2),
             title: "a-long-title",
+            badge: "",
         }];
         assert_eq!(draw(&frames, Rect::new(0, 0, 10, 2))[0], "╭─ a-lo ─╮");
+    }
+
+    #[test]
+    fn a_badge_sits_at_the_right_of_the_rule_and_the_title_gives_way() {
+        let frame = |width, title, badge| Frame {
+            outer: Rect::new(0, 0, width, 2),
+            title,
+            badge,
+        };
+        assert_eq!(
+            draw(&[frame(24, "shell", "[12/340]")], Rect::new(0, 0, 24, 2))[0],
+            "╭─ shell ─── [12/340] ─╮"
+        );
+        assert_eq!(
+            draw(
+                &[frame(20, "a-long-title", "[12/340]")],
+                Rect::new(0, 0, 20, 2)
+            )[0],
+            "╭─ a-l ─ [12/340] ─╮"
+        );
+        // A badge with no room for it does not show.
+        assert_eq!(
+            draw(&[frame(10, "shell", "[12/340]")], Rect::new(0, 0, 10, 2))[0],
+            "╭─ shel ─╮"
+        );
     }
 }

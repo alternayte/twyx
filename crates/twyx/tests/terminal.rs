@@ -19,6 +19,8 @@ struct Outer {
     master: Option<Box<dyn portable_pty::MasterPty + Send>>,
     /// Every byte the client wrote.
     seen: Arc<Mutex<Vec<u8>>>,
+    /// What the terminal sends the client: keys, the mouse, answers.
+    input: Arc<Mutex<Box<dyn Write + Send>>>,
 }
 
 impl Outer {
@@ -48,7 +50,10 @@ impl Outer {
 
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut reader = pair.master.try_clone_reader().expect("read the pty");
-        let mut writer = pair.master.take_writer().expect("write the pty");
+        let input: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(
+            pair.master.take_writer().expect("write the pty"),
+        ));
+        let writer = Arc::clone(&input);
         let sink = Arc::clone(&seen);
         std::thread::spawn(move || {
             let mut buffer = [0_u8; 4096];
@@ -60,7 +65,7 @@ impl Outer {
                 sink.lock().unwrap().extend_from_slice(bytes);
                 if answers && contains(bytes, b"\x1b[c") {
                     // Kitty keyboard flags 0, then the device attributes.
-                    let _ = writer.write_all(b"\x1b[?0u\x1b[?62;22c");
+                    let _ = writer.lock().unwrap().write_all(b"\x1b[?0u\x1b[?62;22c");
                 }
             }
         });
@@ -68,7 +73,23 @@ impl Outer {
             child,
             master: Some(pair.master),
             seen,
+            input,
         }
+    }
+
+    /// Sends the client bytes, as the terminal would for keys and the mouse.
+    fn send(&self, bytes: &[u8]) {
+        self.input
+            .lock()
+            .unwrap()
+            .write_all(bytes)
+            .expect("write to the client");
+    }
+
+    /// A notch of the wheel at a cell, as an SGR mouse report.
+    fn wheel(&self, up: bool, col: u16, row: u16) {
+        let button = if up { 64 } else { 65 };
+        self.send(format!("\x1b[<{button};{};{}M", col + 1, row + 1).as_bytes());
     }
 
     fn seen(&self) -> Vec<u8> {
@@ -148,6 +169,22 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+/// Whether the bytes draw a pane's place in its history, as `[9/312]`.
+fn has_badge(bytes: &[u8]) -> bool {
+    bytes.iter().enumerate().any(|(at, byte)| {
+        if *byte != b'[' || (at > 0 && bytes[at - 1] == 0x1b) {
+            return false;
+        }
+        let rest = &bytes[at + 1..];
+        let up = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        let Some(rest) = rest.get(up..).and_then(|rest| rest.strip_prefix(b"/")) else {
+            return false;
+        };
+        let lines = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        up > 0 && lines > 0 && rest.get(lines) == Some(&b']')
+    })
 }
 
 /// The bytes after the client took the screen.
@@ -258,4 +295,50 @@ fn a_stopped_client_gives_the_terminal_back_and_takes_it_again_when_it_continues
     outer.wait_exit();
     outer.wait_for_after(before, b"\x1b[?1049l");
     assert!(outer.cooked());
+}
+
+#[test]
+fn the_wheel_scrolls_a_shell_back_without_copy_mode_and_typing_reaches_it() {
+    let mut sandbox = Sandbox::new("terminal-wheel");
+    // No offer of the agent integrations over the pane.
+    let state = sandbox.root.join("state/twyx");
+    std::fs::create_dir_all(&state).expect("create the state directory");
+    std::fs::write(state.join("integrations-offered"), "").expect("write the marker");
+    sandbox.start();
+    let mut outer = Outer::start(&sandbox);
+    outer.wait_for(b"\x1b[>1u");
+    // The shell's prompt: `$ `, or `# ` for root.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !contains(&outer.seen(), b"$ ") && !contains(&outer.seen(), b"# ") {
+        assert!(Instant::now() < deadline, "the shell never prompted");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    outer.send(b"seq 1 300\r");
+    outer.wait_for(b"300");
+    // Down at the live screen does nothing: no copy mode, and no place in
+    // the history on the pane's frame.
+    let before = outer.seen().len();
+    outer.wheel(false, 10, 10);
+    std::thread::sleep(Duration::from_millis(300));
+    let after_down = &outer.seen()[before..];
+    assert!(
+        !has_badge(after_down) && !contains(after_down, b"COPY"),
+        "{:?}",
+        String::from_utf8_lossy(after_down)
+    );
+    for _ in 0..3 {
+        outer.wheel(true, 10, 10);
+    }
+    // Three notches of three lines, shown on the pane's frame.
+    outer.wait_for_after(before, b"[9/");
+    assert!(has_badge(&outer.seen()[before..]));
+    std::thread::sleep(Duration::from_millis(300));
+    outer.send(b"echo typed$((3+4))\r");
+    outer.wait_for_after(before, b"typed7");
+    assert!(
+        !contains(after_start(&outer.seen()), b"COPY"),
+        "the wheel opened no copy mode"
+    );
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
 }

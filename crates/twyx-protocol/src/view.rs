@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::grid::{Cell, Cursor, CursorShape, Frame, Modes, Snapshot};
+use crate::grid::{Cell, Cursor, CursorShape, Frame, Modes, Snapshot, Viewport};
 
 /// What a client knows about the pane's screen.
 /// Text being selected in one pane, in the pane's own cells.
@@ -38,7 +38,10 @@ pub struct View {
     pub cursor: Cursor,
     pub modes: Modes,
     pub title: String,
+    /// Lines of history kept above the live screen.
     pub scrollback: u32,
+    /// Where the viewport is in that history.
+    pub viewport: Viewport,
     links: HashMap<u32, String>,
     /// Rows whose cells changed since the last draw.
     dirty: Vec<bool>,
@@ -87,6 +90,7 @@ impl View {
             modes: Modes::default(),
             title: String::new(),
             scrollback: 0,
+            viewport: Viewport::default(),
             links: HashMap::new(),
             dirty: vec![true; rows as usize],
             fresh: true,
@@ -102,6 +106,7 @@ impl View {
         self.modes = snapshot.screen.modes;
         self.title = snapshot.screen.title;
         self.scrollback = snapshot.scrollback;
+        self.viewport = snapshot.viewport;
         // A snapshot names every link its cells carry, and the frames after
         // it name any link they bring again: the links of the old screen
         // would only pile up.
@@ -134,6 +139,7 @@ impl View {
         self.modes = frame.screen.modes;
         self.title = frame.screen.title;
         self.scrollback = frame.scrollback;
+        self.viewport = frame.viewport;
     }
 
     /// Link target of a cell, if it has one.
@@ -233,6 +239,7 @@ mod tests {
             rows: vec![row("abcd"), row("efgh")],
             links: vec![(1, "https://example.com".to_owned())],
             scrollback: 3,
+            viewport: Viewport::default(),
         });
         assert_eq!(view.cells[1][0].text, "e");
         assert_eq!(view.title, "nvim");
@@ -260,6 +267,7 @@ mod tests {
             rows: vec![linked(1), row("efgh")],
             links: vec![(1, "https://one.example".to_owned())],
             scrollback: 0,
+            viewport: Viewport::default(),
         });
         view.apply_frame(Frame {
             seq: 2,
@@ -270,6 +278,7 @@ mod tests {
             }],
             links: vec![(2, "https://two.example".to_owned())],
             scrollback: 0,
+            viewport: Viewport::default(),
         });
         assert_eq!(view.link(&view.cells[0][0]), Some("https://one.example"));
         assert_eq!(view.link(&view.cells[1][0]), Some("https://two.example"));
@@ -279,6 +288,7 @@ mod tests {
             rows: vec![row("abcd"), linked(2)],
             links: vec![(2, "https://two.example".to_owned())],
             scrollback: 0,
+            viewport: Viewport::default(),
         });
         assert_eq!(view.links.len(), 1);
         assert_eq!(view.link(&view.cells[1][0]), Some("https://two.example"));
@@ -293,6 +303,7 @@ mod tests {
             rows: vec![row("abcd"), row("efgh")],
             links: Vec::new(),
             scrollback: 0,
+            viewport: Viewport::default(),
         });
         view.take_dirty();
         view.apply_frame(Frame {
@@ -304,6 +315,7 @@ mod tests {
             }],
             links: Vec::new(),
             scrollback: 0,
+            viewport: Viewport::default(),
         });
         let (fresh, dirty) = view.take_dirty();
         assert!(!fresh);
@@ -320,6 +332,7 @@ mod tests {
             rows: vec![row("abc"), row("def")],
             links: Vec::new(),
             scrollback: 0,
+            viewport: Viewport::default(),
         });
         assert_eq!(view.cells[0].len(), 4);
         assert_eq!(view.cells[0][3].text, " ");

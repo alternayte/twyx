@@ -52,6 +52,7 @@ impl FrameBuilder {
             rows: view.rows.clone(),
             links,
             scrollback: view.scrollback,
+            viewport: view.viewport,
         }
     }
 
@@ -93,6 +94,7 @@ impl FrameBuilder {
             changed,
             links,
             scrollback: view.scrollback,
+            viewport: view.viewport,
         }
     }
 }
@@ -110,7 +112,7 @@ fn screen(view: &View) -> Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use twyx_protocol::grid::{Cell, Cursor, CursorShape, Modes};
+    use twyx_protocol::grid::{Cell, Cursor, CursorShape, Modes, Viewport};
 
     fn view(rows: &[&str]) -> View {
         View {
@@ -136,6 +138,7 @@ mod tests {
             modes: Modes::default(),
             title: String::new(),
             scrollback: 0,
+            viewport: Viewport::default(),
             links: Vec::new(),
         }
     }

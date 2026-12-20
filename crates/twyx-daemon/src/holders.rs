@@ -148,6 +148,16 @@ impl HolderLink {
         self.minor >= 4
     }
 
+    /// Whether the holder has copy mode.
+    pub(crate) fn copies(&self) -> bool {
+        self.minor >= 1
+    }
+
+    /// Whether the holder scrolls its viewport without copy mode.
+    pub(crate) fn scrolls(&self) -> bool {
+        self.minor >= 7
+    }
+
     /// Whether the holder reports the colours a client gives it.
     pub(crate) fn takes_colours(&self) -> bool {
         self.minor >= 5

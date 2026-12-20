@@ -27,8 +27,10 @@ use twyx_core::agent::AgentKind;
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
 use twyx_protocol::holder::{
-    AgentRules, ExitState, FromHolder, Hello, MAJOR, MINOR, ScreenMatch, Signal, ToHolder, Welcome,
+    AgentRules, CopyAction, ExitState, FromHolder, Hello, MAJOR, MINOR, ScreenMatch, Signal,
+    ToHolder, Welcome,
 };
+use twyx_protocol::input::{InputEvent, KeyKind};
 use twyx_protocol::wire;
 
 use crate::encode;
@@ -58,6 +60,8 @@ enum Event {
     Exit(ExitState),
     Attach(Hello, Outbox),
     Command(ToHolder, Outbox),
+    /// A daemon's link closed.
+    Detached(Outbox),
 }
 
 /// What the reader hands the engine thread, in the order the PTY gave it.
@@ -283,6 +287,11 @@ impl Core<'_> {
                 .is_some_and(|(_, drain)| self.closed || Instant::now() >= *drain)
                 && let Some((state, _)) = self.ending.take()
             {
+                // The final screen is the live one: nothing scrolls an
+                // ended pane's viewport back, or closes its copy mode.
+                if self.engine.in_copy_mode() || self.engine.scrolled() {
+                    self.engine.copy(CopyAction::Exit);
+                }
                 self.send(FromHolder::Exited(state.clone()));
                 self.exited = Some(state);
                 self.deadline = Some(Instant::now() + self.config.exit_grace);
@@ -322,8 +331,27 @@ impl Core<'_> {
                 }
                 return self.command(command);
             }
+            Event::Detached(out) => self.detached(&out),
         }
         None
+    }
+
+    /// The daemon went away, and with it every client that could see the
+    /// pane: copy mode closes and the viewport goes back to the live screen,
+    /// so no client that attaches later finds the pane stuck in either.
+    fn detached(&mut self, gone: &Outbox) {
+        if self
+            .out
+            .as_ref()
+            .is_some_and(|out| !Arc::ptr_eq(&out.frames, &gone.frames))
+        {
+            return;
+        }
+        if self.engine.in_copy_mode() || self.engine.scrolled() {
+            self.engine.copy(CopyAction::Exit);
+            self.dirty = true;
+            self.watch.changed = true;
+        }
     }
 
     fn attach(&mut self, hello: &Hello, out: Outbox) -> Result<()> {
@@ -407,10 +435,10 @@ impl Core<'_> {
     /// Publishes a frame when one is due: a frame interval after the last,
     /// or at once when the pane ends a hold. No frame goes out while the pane
     /// holds its screen (synchronized output), for at most `SYNC_HOLD_MAX`;
-    /// copy mode shows the live screen.
+    /// copy mode and a viewport scrolled into history show what is there.
     fn publish_due(&mut self, now: Instant) {
         let mut at_once = false;
-        if self.engine.holding() && !self.engine.in_copy_mode() {
+        if self.engine.holding() && !self.engine.in_copy_mode() && !self.engine.scrolled() {
             let since = *self.held.get_or_insert(now);
             if now.saturating_duration_since(since) < tuning::SYNC_HOLD_MAX {
                 return;
@@ -604,13 +632,8 @@ impl Core<'_> {
                     });
                 }
             }
-            ToHolder::Input(event) => {
-                if self.exited.is_none() {
-                    let mut bytes = Vec::new();
-                    encode::encode(&event, &self.engine.modes(), &mut bytes);
-                    self.input.send(bytes);
-                }
-            }
+            ToHolder::Input(event) => self.input(&event, true),
+            ToHolder::Scripted(event) => self.input(&event, false),
             ToHolder::Resize { cols, rows } => {
                 self.engine.resize(cols, rows);
                 if let Err(error) = self.master.resize(cols, rows) {
@@ -676,6 +699,11 @@ impl Core<'_> {
                 self.dirty = true;
                 self.watch.changed = true;
             }
+            ToHolder::Scroll { lines } => {
+                if self.engine.scroll(lines) {
+                    self.dirty = true;
+                }
+            }
             ToHolder::Agent(rules) => self.agent(rules),
             ToHolder::Inject { id, text } => {
                 let result = match self.exited {
@@ -686,6 +714,27 @@ impl Core<'_> {
             }
         }
         None
+    }
+
+    /// Writes an input event to the pane. What the user types or pastes
+    /// goes to the live screen, so a viewport scrolled into history comes
+    /// back to it; focus reports, key releases, the mouse and input a
+    /// script sends do not move it.
+    fn input(&mut self, event: &InputEvent, user: bool) {
+        if self.exited.is_some() {
+            return;
+        }
+        let typed = match event {
+            InputEvent::Key(key) => key.kind != KeyKind::Release,
+            InputEvent::Paste(_) => true,
+            InputEvent::Mouse(_) | InputEvent::Focus(_) => false,
+        };
+        if user && typed && self.engine.snap() {
+            self.dirty = true;
+        }
+        let mut bytes = Vec::new();
+        encode::encode(event, &self.engine.modes(), &mut bytes);
+        self.input.send(bytes);
     }
 
     /// Invariant 5, for the holder's part: bracketed paste on, no approval
@@ -826,9 +875,10 @@ fn listen(path: &Path) -> Result<UnixListener> {
     UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))
 }
 
+/// The live screen's rows as text, wherever the viewport is.
 fn screen_rows(engine: &mut Engine) -> Vec<String> {
     engine
-        .view()
+        .live_view()
         .rows
         .iter()
         .map(|row| row.cells.iter().map(|cell| cell.text.as_str()).collect())
@@ -965,6 +1015,7 @@ fn serve_daemon(stream: UnixStream, events: Sender<Event>) {
             return;
         }
     }
+    let _ = events.send(Event::Detached(out));
 }
 
 #[cfg(test)]

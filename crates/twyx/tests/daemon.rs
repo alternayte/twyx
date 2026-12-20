@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use twyx_core::keys::CopyMotion;
 use twyx_core::layout::Axis;
 use twyx_protocol::client::{
     FromDaemon, Launch, MAJOR, MINOR, PaneState, Place, ServerHello, ToDaemon,
 };
-use twyx_protocol::holder::PaneColours;
+use twyx_protocol::holder::{CopyAction, PaneColours, ToHolder};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 use twyx_protocol::wire;
 
@@ -1220,6 +1221,125 @@ fn moving_focus_between_panes_tells_both_panes() {
     client.wait_for_text(first, "^[[O^[[I^[[O");
 }
 
+#[test]
+fn the_wheel_scrolls_a_pane_without_the_focus_and_typing_into_it_brings_it_back() {
+    let mut sandbox = Sandbox::new("wheel");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let numbers = sh("seq 1 100; exec cat");
+    let left = new_pane_at(&mut client, &cwd, numbers, Place::Split(Axis::Row));
+    client.wait_for_text(left, "100");
+    let right = new_pane_at(&mut client, &cwd, sh("exec cat"), Place::Split(Axis::Row));
+
+    // The right pane has the focus; the wheel scrolls the left one.
+    client
+        .send(&ToDaemon::Scroll {
+            pane: left,
+            lines: -10,
+        })
+        .expect("scroll");
+    client.wait_until("the left pane scrolled", |c| c.scrolled_up(left) == 10);
+    assert!(!client.text(left).contains("100"), "{}", client.text(left));
+
+    // Keys go to the focused pane and leave the scrolled one as it is.
+    client.type_text("right-keys");
+    client.wait_for_text(right, "right-keys");
+    // So does what a script sends it, such as `twyx pane send`.
+    client
+        .send(&ToDaemon::SendToPane {
+            pane: left,
+            input: vec![InputEvent::Key(KeyEvent::press(
+                KeyCode::Char('s'),
+                Modifiers::empty(),
+            ))],
+        })
+        .expect("send to the left pane");
+    std::thread::sleep(Duration::from_millis(300));
+    settle(&mut client);
+    assert_eq!(client.scrolled_up(left), 10);
+
+    // Down past the bottom stops at the live screen.
+    client
+        .send(&ToDaemon::Scroll {
+            pane: left,
+            lines: 30,
+        })
+        .expect("scroll down");
+    client.wait_until("the left pane at the bottom", |c| c.scrolled_up(left) == 0);
+
+    // A key sent to the pane under the pointer brings its viewport back.
+    client
+        .send(&ToDaemon::Scroll {
+            pane: left,
+            lines: -5,
+        })
+        .expect("scroll");
+    client.wait_until("the left pane scrolled", |c| c.scrolled_up(left) == 5);
+    client
+        .send(&ToDaemon::InputTo {
+            pane: left,
+            event: InputEvent::Key(KeyEvent::press(KeyCode::Char('z'), Modifiers::empty())),
+        })
+        .expect("a key for the left pane");
+    client.wait_until("the left pane back at the bottom", |c| {
+        c.scrolled_up(left) == 0
+    });
+    client.wait_for_text(left, "sz");
+    assert!(!client.text(right).contains('z'));
+}
+
+#[test]
+fn a_client_that_goes_away_leaves_no_pane_in_copy_mode_or_scrolled() {
+    let mut sandbox = Sandbox::new("copygone");
+    sandbox.start();
+    let mut first = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let copied = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(copied, "100");
+    let scrolled = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(scrolled, "100");
+    first
+        .send(&ToDaemon::Scroll {
+            pane: scrolled,
+            lines: -10,
+        })
+        .expect("scroll");
+    focus_pane(&mut first, copied);
+    first
+        .send(&ToDaemon::Copy(CopyAction::Enter))
+        .expect("open copy mode");
+    first
+        .send(&ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
+        .expect("move up a page");
+    first.wait_until("both panes up in their history", |c| {
+        c.scrolled_up(copied) > 0 && c.scrolled_up(scrolled) == 10
+    });
+    drop(first);
+
+    let mut next = sandbox.connect(80, 12);
+    next.wait_until("both panes at their live screens", |c| {
+        c.screens.contains_key(&copied)
+            && c.screens.contains_key(&scrolled)
+            && c.scrolled_up(copied) == 0
+            && c.scrolled_up(scrolled) == 0
+    });
+    // Copy mode is closed: a key reaches the program again.
+    focus_pane(&mut next, copied);
+    next.type_text("after");
+    next.wait_for_text(copied, "after");
+}
+
 /// Reads every message the daemon sent before it handled a sync.
 fn settle(client: &mut Client) {
     client
@@ -1367,4 +1487,276 @@ fn a_shell_whose_stopped_holder_dies_comes_back_in_its_leaf() {
     let mut client = restart_with_stopped_holder(&mut sandbox, shell);
     sandbox.kill_holder(shell);
     wait_for_revived(&mut client, shell, &dir);
+}
+
+#[test]
+fn copy_mode_keys_reach_the_pane_it_opened_in_after_the_focus_moves() {
+    let mut sandbox = Sandbox::new("copyfocus");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let copied = new_pane_at(
+        &mut client,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(copied, "100");
+    let other = new_pane_at(&mut client, &cwd, sh("exec cat"), Place::Split(Axis::Row));
+    focus_pane(&mut client, copied);
+    client
+        .send(&ToDaemon::Copy(CopyAction::Enter))
+        .expect("open copy mode");
+    client
+        .send(&ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
+        .expect("move up a page");
+    client.wait_until("copy mode up in the history", |c| c.scrolled_up(copied) > 0);
+
+    // The focus moves without the client's keymap, as `twyx pane focus` or
+    // a jump to the inbox moves it; the client's Esc still closes copy mode
+    // where it is open.
+    focus_pane(&mut client, other);
+    client
+        .send(&ToDaemon::Copy(CopyAction::Exit))
+        .expect("close copy mode");
+    client.wait_until("the pane back at its live screen", |c| {
+        c.scrolled_up(copied) == 0
+    });
+    focus_pane(&mut client, copied);
+    client.type_text("after");
+    client.wait_for_text(copied, "after");
+    assert!(!client.text(other).contains("after"));
+}
+
+#[test]
+fn copy_mode_stays_open_while_another_client_has_it_open() {
+    let mut sandbox = Sandbox::new("copyshared");
+    sandbox.start();
+    let mut first = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let pane = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(pane, "100");
+    let mut second = sandbox.connect(80, 12);
+    focus_pane(&mut first, pane);
+    focus_pane(&mut second, pane);
+    for client in [&mut first, &mut second] {
+        client
+            .send(&ToDaemon::Copy(CopyAction::Enter))
+            .expect("open copy mode");
+        settle(client);
+    }
+    first
+        .send(&ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
+        .expect("move up a page");
+    second.wait_until("copy mode up in the history", |c| c.scrolled_up(pane) > 0);
+    let up = second.scrolled_up(pane);
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    settle(&mut second);
+    assert_eq!(second.scrolled_up(pane), up, "copy mode is still open");
+    second
+        .send(&ToDaemon::Copy(CopyAction::Exit))
+        .expect("close copy mode");
+    second.wait_until("the pane back at its live screen", |c| {
+        c.scrolled_up(pane) == 0
+    });
+}
+
+/// A holder from an older build that outlived an upgrade, which welcomes
+/// the daemon at holder protocol `minor` and hands the test every message
+/// the daemon sends it.
+fn old_holder(sandbox: &Sandbox, pane: u64, minor: u16) -> std::sync::mpsc::Receiver<ToHolder> {
+    use std::os::unix::net::UnixListener;
+    use twyx_protocol::grid::{Cell, Cursor, CursorShape, Modes, Row, Screen, Snapshot, Viewport};
+    use twyx_protocol::holder::{FromHolder, Welcome};
+    std::fs::create_dir_all(sandbox.panes_dir()).expect("create the panes directory");
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(pane)));
+    let listener = UnixListener::bind(&socket).expect("listen as an old holder");
+    let (cols, rows) = (20, 4);
+    let snapshot = wire::encode_body(&Snapshot {
+        seq: 1,
+        screen: Screen {
+            cols,
+            rows,
+            cursor: Cursor {
+                col: 0,
+                row: 0,
+                shape: CursorShape::Block,
+                visible: true,
+            },
+            modes: Modes::default(),
+            title: String::new(),
+        },
+        rows: (0..rows)
+            .map(|_| Row {
+                cells: vec![Cell::blank(); usize::from(cols)],
+            })
+            .collect(),
+        links: Vec::new(),
+        scrollback: 0,
+        viewport: Viewport::default(),
+    })
+    .expect("encode a snapshot");
+    let (heard, hear) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+            let Ok(Some(ToHolder::Hello(_))) = wire::read::<ToHolder>(&mut reader) else {
+                continue;
+            };
+            let welcome = FromHolder::Welcome(Welcome {
+                major: twyx_protocol::holder::MAJOR,
+                minor,
+                pane,
+                build: "an-older-build".to_owned(),
+                snapshot: snapshot.clone(),
+            });
+            if wire::write(&mut writer, &welcome).is_err() {
+                continue;
+            }
+            while let Ok(Some(message)) = wire::read::<ToHolder>(&mut reader) {
+                if heard.send(message).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    hear
+}
+
+/// What the holder heard up to and including its first key.
+fn heard_until_input(hear: &std::sync::mpsc::Receiver<ToHolder>) -> Vec<ToHolder> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut heard = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let message = hear
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("no key reached the holder: {heard:?}"));
+        let input = matches!(message, ToHolder::Input(InputEvent::Key(_)));
+        heard.push(message);
+        if input {
+            return heard;
+        }
+    }
+}
+
+fn key(ch: char) -> InputEvent {
+    InputEvent::Key(KeyEvent::press(KeyCode::Char(ch), Modifiers::empty()))
+}
+
+#[test]
+fn a_holder_before_minor_7_is_not_scrolled_and_gets_what_a_script_sends_as_input() {
+    let mut sandbox = Sandbox::new("oldscroll");
+    let pane = 7;
+    let hear = old_holder(&sandbox, pane, 6);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    focus_pane(&mut client, pane);
+    settle(&mut client);
+    for message in [
+        ToDaemon::Scroll { pane, lines: -3 },
+        ToDaemon::Copy(CopyAction::Enter),
+        ToDaemon::SendToPane {
+            pane,
+            input: vec![key('s')],
+        },
+    ] {
+        client.send(&message).expect("send");
+    }
+    let heard = heard_until_input(&hear);
+    assert!(
+        !heard
+            .iter()
+            .any(|message| matches!(message, ToHolder::Scroll { .. } | ToHolder::Scripted(_))),
+        "{heard:?}"
+    );
+    assert!(
+        heard.contains(&ToHolder::Copy(CopyAction::Enter)),
+        "{heard:?}"
+    );
+    assert_eq!(heard.last(), Some(&ToHolder::Input(key('s'))));
+}
+
+#[test]
+fn a_holder_before_minor_1_gets_no_copy_mode() {
+    let mut sandbox = Sandbox::new("oldcopy");
+    let pane = 7;
+    let hear = old_holder(&sandbox, pane, 0);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    focus_pane(&mut client, pane);
+    settle(&mut client);
+    client
+        .send(&ToDaemon::Copy(CopyAction::Enter))
+        .expect("open copy mode");
+    client.type_text("k");
+    let heard = heard_until_input(&hear);
+    assert!(
+        !heard
+            .iter()
+            .any(|message| matches!(message, ToHolder::Copy(_))),
+        "{heard:?}"
+    );
+}
+
+#[test]
+fn the_wheel_and_keys_for_a_pane_in_another_tab_reach_nothing() {
+    let mut sandbox = Sandbox::new("othertab");
+    sandbox.start();
+    let mut first = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let hidden = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(hidden, "100");
+    let shown = new_pane_at(&mut first, &cwd, sh("exec cat"), Place::NewTab);
+    let mut second = sandbox.connect(80, 12);
+    let second_id = second.hello.client;
+    focus_pane(&mut second, shown);
+    second.type_text("x");
+    first.wait_for_lease(Some(second_id));
+
+    // The first client shows the new tab, not the pane's.
+    first
+        .send(&ToDaemon::Scroll {
+            pane: hidden,
+            lines: -10,
+        })
+        .expect("scroll");
+    first
+        .send(&ToDaemon::InputTo {
+            pane: hidden,
+            event: key('y'),
+        })
+        .expect("a key");
+    settle(&mut first);
+    assert_eq!(first.lease(), Some(second_id), "no lease for nothing sent");
+
+    focus_pane(&mut first, hidden);
+    first
+        .send(&ToDaemon::Scroll {
+            pane: hidden,
+            lines: -5,
+        })
+        .expect("scroll");
+    first.wait_until("the pane scrolled once", |c| c.scrolled_up(hidden) == 5);
+    first
+        .send(&ToDaemon::InputTo {
+            pane: hidden,
+            event: key('z'),
+        })
+        .expect("a key");
+    first.wait_for_text(hidden, "z");
+    assert!(!first.text(hidden).contains('y'), "{}", first.text(hidden));
 }

@@ -11,7 +11,7 @@ use crate::holder::CopyAction;
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 3;
-pub const MINOR: u16 = 17;
+pub const MINOR: u16 = 18;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -936,6 +936,21 @@ pub enum ToDaemon {
     ContinueLoop {
         id: u64,
         answer: Option<String>,
+    },
+    /// Scrolls a pane's viewport through its history by lines, up when
+    /// negative, as the wheel does, without copy mode. The pane need not
+    /// have the focus. A pane whose holder is older than holder protocol
+    /// minor 7 does not scroll. Since minor 18.
+    Scroll {
+        pane: u64,
+        lines: i32,
+    },
+    /// An input event for one pane of the tab this client shows, which
+    /// need not have the focus, as the wheel sends one to the pane under
+    /// the pointer. Since minor 18.
+    InputTo {
+        pane: u64,
+        event: InputEvent,
     },
 }
 

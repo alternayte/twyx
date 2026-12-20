@@ -23,7 +23,7 @@ use twyx_protocol::client::{
     ClientHello, FromDaemon, Launch, LegacyHolder, MAJOR, MINOR, PaneInfo, PaneState, ServerHello,
     ToDaemon,
 };
-use twyx_protocol::holder::{ExitState, FromHolder, ToHolder};
+use twyx_protocol::holder::{CopyAction, ExitState, FromHolder, ToHolder};
 use twyx_protocol::input::{InputEvent, KeyKind};
 use twyx_protocol::wire;
 
@@ -139,6 +139,8 @@ pub(crate) struct Client {
     pub seen: std::collections::BTreeSet<PaneId>,
     /// The paper and ink the client shows panes on.
     pub colours: Option<twyx_protocol::holder::PaneColours>,
+    /// The pane this client opened copy mode in, until it closes it.
+    pub copying: Option<PaneId>,
 }
 
 #[derive(Debug)]
@@ -611,9 +613,15 @@ impl Daemon {
             let input = matches!(
                 &event,
                 Event::ClientMessage {
-                    message: ToDaemon::Input(event),
+                    message: ToDaemon::Input(event) | ToDaemon::InputTo { event, .. },
                     ..
                 } if !matches!(event, InputEvent::Focus(_))
+            ) || matches!(
+                &event,
+                Event::ClientMessage {
+                    message: ToDaemon::Scroll { .. },
+                    ..
+                }
             );
             match event {
                 Event::ClientHello {
@@ -720,6 +728,7 @@ impl Daemon {
                 focused: true,
                 seen: std::collections::BTreeSet::new(),
                 colours: None,
+                copying: None,
             },
         );
         if !hello.interactive {
@@ -866,9 +875,14 @@ impl Daemon {
                     self.refuse(id, format!("pane {pane} is not running"));
                     return;
                 };
-                // Not the user's own keys, so an integration's state stays.
+                // Not the user's own keys, so an integration's state stays,
+                // and a pane the user scrolled back stays where it is.
                 for event in input {
-                    link.send(ToHolder::Input(event));
+                    link.send(if link.scrolls() {
+                        ToHolder::Scripted(event)
+                    } else {
+                        ToHolder::Input(event)
+                    });
                 }
             }
             ToDaemon::Commit { worktree, message } => self.commit(id, worktree, message),
@@ -932,34 +946,20 @@ impl Daemon {
                     client.focused = focused;
                 }
             }
-            ToDaemon::Input(event) => {
-                self.uses += 1;
-                if let Some(client) = self.clients.get_mut(&id) {
-                    client.used = self.uses;
-                }
-                let Some(tab) = self.client(id).and_then(|client| client.tab) else {
-                    return;
-                };
-                // Input from an interactive client takes the lease before the
-                // input reaches the pane.
-                if self.tab(tab).is_some_and(|tab| tab.lease != Some(id)) {
-                    self.take_lease(tab, id);
-                    self.input_changed = true;
-                }
-                let answers = match &event {
-                    InputEvent::Key(key) => key.kind != KeyKind::Release,
-                    InputEvent::Paste(_) => true,
-                    InputEvent::Mouse(_) | InputEvent::Focus(_) => false,
-                };
-                if let Some(pane) = self.focused_pane(id)
+            ToDaemon::Input(event) => self.input(id, None, event),
+            ToDaemon::InputTo { pane, event } => {
+                self.input(id, Some(PaneId::from_raw(pane)), event);
+            }
+            // Only a pane of the tab the client shows: the viewport is the
+            // pane's, so a scroll moves it for every client.
+            ToDaemon::Scroll { pane, lines } => {
+                let pane = PaneId::from_raw(pane);
+                if self.shows(id, pane)
                     && let Some(entry) = self.panes.get(&pane)
                     && let Some(link) = &entry.link
-                    && entry.state == PaneState::Running
+                    && link.scrolls()
                 {
-                    link.send(ToHolder::Input(event));
-                    if answers {
-                        self.input_changed |= self.user_input(pane);
-                    }
+                    link.send(ToHolder::Scroll { lines });
                 }
             }
             ToDaemon::TakeLease => {
@@ -1030,9 +1030,31 @@ impl Daemon {
                 }
             }
             ToDaemon::Copy(action) => {
-                if let Some(pane) = self.focused_pane(id)
-                    && let Some(entry) = self.panes.get(&pane)
+                // Copy mode stays in the pane it opened in, wherever the
+                // focus went since, so its keys and its Esc reach that pane.
+                let copying = self.client(id).and_then(|client| client.copying);
+                let pane = match copying {
+                    Some(pane) if action != CopyAction::Enter => Some(pane),
+                    _ => self.focused_pane(id),
+                };
+                let Some(pane) = pane else {
+                    return;
+                };
+                if let Some(client) = self.clients.get_mut(&id) {
+                    client.copying = match action {
+                        CopyAction::Exit | CopyAction::Yank => None,
+                        _ => Some(pane),
+                    };
+                }
+                // Copy mode opened again elsewhere closes where it was.
+                if let Some(left) = copying
+                    && left != pane
+                {
+                    self.release_copy(left);
+                }
+                if let Some(entry) = self.panes.get(&pane)
                     && let Some(link) = &entry.link
+                    && link.copies()
                 {
                     link.send(ToHolder::Copy(action));
                 }
@@ -1160,6 +1182,84 @@ impl Daemon {
         }
     }
 
+    /// An input event from a client for a pane of the tab it shows: the
+    /// focused one, or `to`.
+    fn input(&mut self, id: u64, to: Option<PaneId>, event: InputEvent) {
+        self.uses += 1;
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.used = self.uses;
+        }
+        let Some(tab) = self.client(id).and_then(|client| client.tab) else {
+            return;
+        };
+        let pane = match to {
+            None => self.focused_pane(id),
+            // A pane the client does not show gets nothing, and the input
+            // takes no lease.
+            Some(pane) if !self.shows(id, pane) => return,
+            Some(pane) => Some(pane),
+        };
+        // Input from an interactive client takes the lease before the
+        // input reaches the pane.
+        if self.tab(tab).is_some_and(|tab| tab.lease != Some(id)) {
+            self.take_lease(tab, id);
+            self.input_changed = true;
+        }
+        // What the wheel sends a pane that is not the focused one, such as
+        // its arrow keys, answers no agent.
+        let answers = to.is_none()
+            && match &event {
+                InputEvent::Key(key) => key.kind != KeyKind::Release,
+                InputEvent::Paste(_) => true,
+                InputEvent::Mouse(_) | InputEvent::Focus(_) => false,
+            };
+        if let Some(pane) = pane
+            && let Some(entry) = self.panes.get(&pane)
+            && let Some(link) = &entry.link
+            && entry.state == PaneState::Running
+        {
+            link.send(ToHolder::Input(event));
+            if answers {
+                self.input_changed |= self.user_input(pane);
+            }
+        }
+    }
+
+    /// Whether a pane is in the tab the client shows.
+    fn shows(&self, id: u64, pane: PaneId) -> bool {
+        self.client(id)
+            .and_then(|client| client.tab)
+            .and_then(|tab| self.tab(tab))
+            .is_some_and(|entry| {
+                entry
+                    .layout
+                    .leaves()
+                    .iter()
+                    .any(|leaf| leaf.terminal() == Some(pane))
+            })
+    }
+
+    /// Closes copy mode in a pane that no client has open any more. Copy
+    /// mode is the pane's, shared by every client that opened it there.
+    fn release_copy(&self, pane: PaneId) {
+        if !self
+            .clients
+            .values()
+            .any(|client| client.copying == Some(pane))
+        {
+            self.close_copy(pane);
+        }
+    }
+
+    /// Closes copy mode in a pane, in a holder that has it.
+    fn close_copy(&self, pane: PaneId) {
+        if let Some(link) = self.panes.get(&pane).and_then(|entry| entry.link.as_ref())
+            && link.copies()
+        {
+            link.send(ToHolder::Copy(CopyAction::Exit));
+        }
+    }
+
     fn client_gone(&mut self, id: u64) {
         self.waiting.retain(|waiting| waiting.client != id);
         let Some(gone) = self.clients.remove(&id) else {
@@ -1167,6 +1267,21 @@ impl Daemon {
         };
         if !gone.interactive {
             return;
+        }
+        // Copy mode the client left open would stay open with no keymap in
+        // copy mode to close it. When the last client goes, no pane stays in
+        // copy mode or scrolled into its history: the next client to attach
+        // finds every pane at its live screen.
+        if let Some(pane) = gone.copying {
+            self.release_copy(pane);
+        }
+        if !self.clients.values().any(|client| client.interactive) {
+            let panes: Vec<PaneId> = self.panes.keys().copied().collect();
+            for pane in panes {
+                if Some(pane) != gone.copying {
+                    self.close_copy(pane);
+                }
+            }
         }
         let leased: Vec<u64> = self
             .tabs

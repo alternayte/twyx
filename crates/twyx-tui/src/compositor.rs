@@ -275,12 +275,14 @@ impl<'a> Scene<'a> {
             .iter()
             .map(|p| frame_title(&placed, self.leaf_title(&p.leaf)))
             .collect();
+        let badges: Vec<String> = tiled.iter().map(|p| self.badge(p)).collect();
         let frames: Vec<Frame<'_>> = tiled
             .iter()
-            .zip(&titles)
-            .map(|(placed, title)| Frame {
+            .zip(titles.iter().zip(&badges))
+            .map(|(placed, (title, badge))| Frame {
                 outer: rect(placed.outer),
                 title,
+                badge,
             })
             .collect();
         Frames {
@@ -298,11 +300,13 @@ impl<'a> Scene<'a> {
             clear(&mut grid, rect(placed.outer).intersection(panes_area));
             let mut layer = sentinel(screen);
             let title = self.leaf_title(&placed.leaf);
+            let badge = self.badge(placed);
             Frames {
                 pen,
                 frames: &[Frame {
                     outer: rect(placed.outer),
                     title: &title,
+                    badge: &badge,
                 }],
                 focused: (Some(placed.leaf.id) == self.focus).then_some(0),
             }
@@ -415,6 +419,30 @@ impl<'a> Scene<'a> {
             roll_up: &self.roll_up(),
         }
         .render(Rect::new(0, self.rows - 1, self.cols, 1), buf);
+    }
+
+    /// Where a pane's viewport is while it is scrolled back into its
+    /// history, for its frame: the lines it is up from the live screen,
+    /// and the lines of history there are. Empty at the live screen, and
+    /// for a pane that ended: no holder scrolls its history any more.
+    fn badge(&self, placed: &Placed) -> String {
+        let Some(view) = placed
+            .leaf
+            .terminal()
+            .filter(|_| placed.content)
+            .filter(|pane| {
+                self.panes
+                    .get(&pane.raw())
+                    .is_some_and(|info| info.state == PaneState::Running)
+            })
+            .and_then(|pane| self.views.get(&pane.raw()))
+        else {
+            return String::new();
+        };
+        if view.viewport.up == 0 {
+            return String::new();
+        }
+        format!("[{}/{}]", view.viewport.up, view.scrollback)
     }
 
     /// Copies a pane's screen into its place, cut to the panes area. A pane
@@ -756,6 +784,7 @@ mod tests {
             rows: cells,
             links: Vec::new(),
             scrollback: 0,
+            viewport: twyx_protocol::grid::Viewport::default(),
         });
         view
     }
@@ -914,6 +943,46 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_scrolled_into_its_history_says_how_far_on_its_frame() {
+        let mut scrolled = view(&["left", "wide"], 18, 2);
+        scrolled.viewport.up = 12;
+        scrolled.scrollback = 340;
+        let rows = texts(
+            &Two {
+                views: [scrolled, view(&["right"], 18, 2)],
+                ..Two::default()
+            }
+            .compose(40, 6, 40, 1),
+        );
+        assert!(
+            rows[1].starts_with("╭─ p1 ── [12/340] ─╮ ╭─ p2 ─"),
+            "{:?}",
+            rows[1]
+        );
+        assert!(!rows[1].contains("[0/"), "{:?}", rows[1]);
+        assert!(rows[5].contains("NORMAL"), "no mode opens: {:?}", rows[5]);
+        // At the live screen the frame says nothing.
+        let rows = screen(40, 6, 40, 1, [PaneState::Running, PaneState::Running]);
+        assert!(!rows[1].contains('['), "{:?}", rows[1]);
+    }
+
+    #[test]
+    fn a_pane_whose_holder_is_gone_shows_no_place_in_a_history() {
+        let mut scrolled = view(&["left", "wide"], 18, 2);
+        scrolled.viewport.up = 9;
+        scrolled.scrollback = 475;
+        let rows = texts(
+            &Two {
+                views: [scrolled, view(&["right"], 18, 2)],
+                states: [PaneState::Lost, PaneState::Running],
+                ..Two::default()
+            }
+            .compose(40, 6, 40, 1),
+        );
+        assert!(!rows[1].contains('['), "{:?}", rows[1]);
+    }
+
+    #[test]
     fn a_client_without_the_lease_shows_the_tab_cropped_and_says_so() {
         let rows = screen(12, 5, 20, 99, [PaneState::Running, PaneState::Running]);
         assert_eq!(rows[1], "╭─ p1 ───╮ ╭");
@@ -992,6 +1061,7 @@ mod tests {
                 changed: vec![twyx_protocol::grid::RowUpdate { row: 0, cells }],
                 links: Vec::new(),
                 scrollback: 0,
+                viewport: twyx_protocol::grid::Viewport::default(),
             });
             view
         };

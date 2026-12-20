@@ -32,7 +32,13 @@ pub struct Config {
     pub checks: Vec<crate::check::Check>,
     /// `[clipboard] osc52`: which panes may set the clipboard.
     pub osc52: Osc52,
+    /// `[mouse] scroll-lines`: the lines one notch of the wheel scrolls.
+    pub scroll_lines: u16,
 }
+
+/// The lines one notch of the wheel scrolls by default, as in most
+/// terminals.
+pub const SCROLL_LINES: u16 = 3;
 
 /// Which panes may set the clipboard with OSC 52. No pane reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -108,6 +114,7 @@ impl Default for Config {
             notifications: Notifications::default(),
             checks: Vec::new(),
             osc52: Osc52::default(),
+            scroll_lines: SCROLL_LINES,
         }
     }
 }
@@ -176,6 +183,13 @@ struct Raw {
     #[serde(default)]
     check: Vec<crate::check::RawCheck>,
     clipboard: Option<RawClipboard>,
+    mouse: Option<RawMouse>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawMouse {
+    scroll_lines: Option<Spanned<i64>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -380,6 +394,18 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
             }
         },
     };
+    let scroll_lines = match raw.mouse.and_then(|mouse| mouse.scroll_lines) {
+        None => SCROLL_LINES,
+        Some(lines) => match u16::try_from(*lines.get_ref()) {
+            Ok(value @ 1..=100) => value,
+            _ => {
+                return Err(fail(
+                    Some(lines.span()),
+                    format!("scroll-lines {} is not from 1 to 100", lines.get_ref()),
+                ));
+            }
+        },
+    };
     let mut keymap = Keymap::default();
     let Some(keys) = raw.keys else {
         return Ok(Config {
@@ -392,6 +418,7 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
             notifications,
             checks,
             osc52,
+            scroll_lines,
         });
     };
     if let Some(prefix) = keys.prefix {
@@ -443,6 +470,7 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         notifications,
         checks,
         osc52,
+        scroll_lines,
     })
 }
 
@@ -551,6 +579,18 @@ mod tests {
             .resolve(Some(Rgb::hex(0x000000)), None);
         assert_eq!(theme.variant, Variant::Light);
         assert_eq!(theme.accent, Rgb::hex(0xCC3311));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_three_lines_a_notch_unless_the_config_says_otherwise() {
+        assert_eq!(read("").expect("a config").scroll_lines, 3);
+        let config = read("[mouse]\nscroll-lines = 5\n").expect("a config");
+        assert_eq!(config.scroll_lines, 5);
+        for wrong in ["0", "-2", "101"] {
+            let error = read(&format!("[mouse]\n\nscroll-lines = {wrong}\n"))
+                .expect_err("lines out of range");
+            assert_eq!(error.line, 3);
+        }
     }
 
     #[test]
