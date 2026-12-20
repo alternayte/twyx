@@ -1169,3 +1169,46 @@ fn a_shell_whose_holder_dies_comes_back_in_its_leaf() {
     sandbox.kill_holder(shell);
     wait_for_revived(&mut client, shell, &dir);
 }
+
+#[test]
+fn moving_focus_between_panes_tells_both_panes() {
+    let mut sandbox = Sandbox::new("panefocus");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    // Each pane asks for focus events; the terminal echoes them.
+    let script = |name: &str| {
+        sh(&format!(
+            "printf '\\033[?1004h'; echo ready-{name}; exec cat"
+        ))
+    };
+    let first = new_pane_at(&mut client, &cwd, script("first"), Place::Split(Axis::Row));
+    client.wait_for_text(first, "ready-first");
+    let second = new_pane_at(&mut client, &cwd, script("second"), Place::Split(Axis::Row));
+    client.wait_for_text(second, "ready-second");
+    // The new pane took the focus from the first.
+    client.wait_for_text(first, "^[[O");
+
+    let leaf = client
+        .workspace
+        .as_ref()
+        .and_then(|workspace| {
+            workspace.tabs[0]
+                .layout
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.terminal().map(|pane| pane.raw()) == Some(first))
+        })
+        .expect("the first pane's leaf");
+    client
+        .send(&ToDaemon::FocusLeaf { leaf: leaf.id })
+        .expect("focus the first pane");
+    client.wait_for_text(first, "^[[O^[[I");
+    client.wait_for_text(second, "^[[O");
+
+    // A client whose window loses focus takes it from its pane.
+    client
+        .send(&ToDaemon::Input(InputEvent::Focus(false)))
+        .expect("lose focus");
+    client.wait_for_text(first, "^[[O^[[I^[[O");
+}

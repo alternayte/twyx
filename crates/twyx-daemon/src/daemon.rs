@@ -211,6 +211,8 @@ pub struct Daemon {
     pub(crate) ticks: u64,
     /// When each leaf last had its lost shell started again.
     pub(crate) revived: crate::revive::Revived,
+    /// The panes last told they have focus.
+    pub(crate) focused: std::collections::BTreeSet<PaneId>,
 }
 
 /// Starts the daemon and serves it until the socket closes. A daemon that
@@ -278,6 +280,7 @@ pub fn run(paths: Paths) -> Result<()> {
         busy: crate::adoption::Busy::default(),
         ticks: 0,
         revived: BTreeMap::new(),
+        focused: std::collections::BTreeSet::new(),
         legacy: Vec::new(),
         config: twyx_core::config::load(&config_file).unwrap_or_else(|error| {
             eprintln!("twyx daemon: {error}");
@@ -588,13 +591,14 @@ impl Daemon {
     fn serve(&mut self, inbound: &Receiver<Event>) -> Result<()> {
         while let Ok(event) = inbound.recv() {
             // Screens are not state; everything else is written after it lands.
-            let persist = !matches!(
+            let screens = matches!(
                 &event,
                 Event::Holder {
                     message: FromHolder::Frame { .. } | FromHolder::Snapshot { .. },
                     ..
                 } | Event::Tick
             );
+            let persist = !screens;
             match event {
                 Event::ClientHello {
                     client,
@@ -636,7 +640,9 @@ impl Daemon {
                 self.settle_inbox();
                 self.send_overview();
             }
-
+            if !screens {
+                self.send_pane_focus();
+            }
             for (out, message) in self.outbox.take() {
                 let _ = out.send(message);
             }
@@ -902,14 +908,10 @@ impl Daemon {
                 }
                 self.broadcast_workspace();
             }
+            // The panes hear of it once the event is handled.
             ToDaemon::Input(InputEvent::Focus(focused)) => {
                 if let Some(client) = self.clients.get_mut(&id) {
                     client.focused = focused;
-                }
-                if let Some(pane) = self.focused_pane(id)
-                    && let Some(link) = self.panes.get(&pane).and_then(|entry| entry.link.as_ref())
-                {
-                    link.send(ToHolder::Input(InputEvent::Focus(focused)));
                 }
             }
             ToDaemon::Input(event) => {
@@ -1476,6 +1478,37 @@ impl Daemon {
             .or(tab.focus.filter(|leaf| tab.layout.contains(*leaf)))
             .or_else(|| tab.layout.leaves().first().map(|leaf| leaf.id))?;
         Some((tab_id, leaf))
+    }
+
+    /// Tells each pane that gained or lost focus. A pane has focus while a
+    /// focused interactive client shows it focused, so switching panes,
+    /// tabs or workspaces reaches the programs that ask for focus events,
+    /// such as Neovim.
+    fn send_pane_focus(&mut self) {
+        let now: std::collections::BTreeSet<PaneId> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.interactive && client.focused)
+            .filter_map(|(id, _)| self.focused_pane(*id))
+            .collect();
+        if now == self.focused {
+            return;
+        }
+        let tell = |pane: &PaneId, focused: bool| {
+            if let Some(entry) = self.panes.get(pane)
+                && entry.state == PaneState::Running
+                && let Some(link) = &entry.link
+            {
+                link.send(ToHolder::Input(InputEvent::Focus(focused)));
+            }
+        };
+        for pane in self.focused.difference(&now) {
+            tell(pane, false);
+        }
+        for pane in now.difference(&self.focused) {
+            tell(pane, true);
+        }
+        self.focused = now;
     }
 
     fn focused_pane(&self, id: u64) -> Option<PaneId> {

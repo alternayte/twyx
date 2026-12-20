@@ -28,7 +28,7 @@ notes carry the measured results.
 | `<C-i>`, `<Tab>`, `<S-CR>`, `<C-S-x>` arrive as different keys | Ghostty, kitty keyboard protocol on | Neovim's `:map` for each key, each mapping reported separately |
 | Legacy keys through tmux | tmux as the outer terminal | Neovim receives the same keys as above, except the ones legacy encoding cannot express |
 | A 1 MB bracketed paste arrives intact | a script that pastes a generated 1 MB line | byte count in the pane and no lost paste markers |
-| Focus gained and lost | switching windows | Neovim's `FocusGained` and `FocusLost` autocmds fire |
+| Focus gained and lost | switching windows, and moving between panes, tabs and workspaces | Neovim's `FocusGained` and `FocusLost` autocmds fire |
 | Mouse drag resizes a Neovim split | a drag on a split border | Neovim's window layout after the drag |
 | Mouse wheel scrolls a TUI | wheel events in a pager | the visible line range |
 
