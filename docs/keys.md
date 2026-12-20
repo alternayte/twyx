@@ -16,6 +16,16 @@ Workspace mode (`ctrl-g w`) shows the sidebar while it is open and moves a curso
 
 These are all the keys twyx can take from a pane: the prefix, the keys below once the prefix has opened a mode, and the desktop shortcuts.
 
+A key twyx takes is twyx's until you let it go. Holding the prefix, or a key that ran a command and left the mode, does nothing more, and its release never reaches the pane. A key held in a sticky mode, such as `h` in resize mode or `j` in copy mode, repeats.
+
+## Keys in the TUI
+
+The TUI asks your terminal for the kitty keyboard protocol when it has one, with disambiguated keys only, as Zellij does: `ctrl-i` and `tab`, `esc` and `alt` chords arrive as different keys, and the terminal sends no key releases.
+
+Without the protocol, `esc` reaches a pane after 25 milliseconds, the time the TUI waits to tell it from the start of a longer key. `esc` and another key in that time are `alt` with that key, as in any terminal program. The answers your terminal gives to the TUI's questions never reach a pane, however late they come.
+
+A paste larger than 8 MiB is cut to its first 8 MiB, and the status bar says so.
+
 ## Change a key
 
 Put bindings in `~/.config/twyx/config.toml`. A binding replaces the default for the same key in the same mode, and `none` removes it.
