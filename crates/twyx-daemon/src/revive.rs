@@ -44,13 +44,28 @@ impl Daemon {
         let Some(entry) = self.panes.get(&pane) else {
             return false;
         };
-        if entry.launch != Launch::Shell || self.resume_argv(pane).is_some() {
+        if entry.launch != Launch::Shell
+            || self.resume_argv(pane).is_some()
+            || self.held_by_legacy(pane)
+        {
             return false;
         }
         self.leaf_of(pane).is_some_and(|(_, leaf)| {
             self.revived
                 .get(&leaf.id)
                 .is_none_or(|last| last.elapsed() >= tuning::SHELL_REVIVE_GAP)
+        })
+    }
+
+    /// Whether a holder too old to adopt still runs the pane: its shell and
+    /// jobs live on, and the user decides when it goes.
+    fn held_by_legacy(&self, pane: PaneId) -> bool {
+        self.legacy.iter().any(|holder| {
+            Path::new(&holder.socket)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<PaneId>().ok())
+                == Some(pane)
         })
     }
 

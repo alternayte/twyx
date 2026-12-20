@@ -626,14 +626,11 @@ fn a_command_keeps_a_daemon_from_another_build_that_clients_use() {
     assert_eq!(stopped.recv_timeout(Duration::from_secs(5)), Ok(false));
 }
 
-#[test]
-fn a_holder_too_old_to_adopt_is_listed_with_its_pid() {
+/// Listens on `socket` as a holder from a build too old to adopt.
+fn old_holder(socket: &Path) {
     use std::os::unix::net::UnixListener;
     use twyx_protocol::holder::{FromHolder, ToHolder};
-    let mut sandbox = Sandbox::new("legacy");
-    std::fs::create_dir_all(sandbox.panes_dir()).expect("create the panes directory");
-    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(7)));
-    let listener = UnixListener::bind(&socket).expect("listen as an old holder");
+    let listener = UnixListener::bind(socket).expect("listen as an old holder");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
@@ -644,6 +641,14 @@ fn a_holder_too_old_to_adopt_is_listed_with_its_pid() {
             }
         }
     });
+}
+
+#[test]
+fn a_holder_too_old_to_adopt_is_listed_with_its_pid() {
+    let mut sandbox = Sandbox::new("legacy");
+    std::fs::create_dir_all(sandbox.panes_dir()).expect("create the panes directory");
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(7)));
+    old_holder(&socket);
     sandbox.start();
     let client = sandbox.connect(80, 10);
     assert_eq!(client.hello.legacy.len(), 1);
@@ -1164,6 +1169,43 @@ fn a_shell_pane_comes_back_after_a_reboot_in_its_last_directory() {
     wait_for_revived(&mut client, shell, &dir);
     // A command does not run again by itself.
     assert_eq!(client.panes[&command].state, PaneState::Lost);
+}
+
+#[test]
+fn a_shell_a_holder_too_old_to_adopt_still_runs_is_not_started_again() {
+    let mut sandbox = Sandbox::new("legacy-shell");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("old-build-here");
+    let shell = shell_in(&sandbox, &mut client, &dir);
+    drop(client);
+
+    // An upgrade across a holder protocol bump: the old holder still runs
+    // the shell, and answers the new daemon that it is too old.
+    sandbox.kill();
+    sandbox.kill_holder(shell);
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(shell)));
+    let _ = std::fs::remove_file(&socket);
+    old_holder(&socket);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    assert_eq!(client.hello.legacy.len(), 1);
+    settle(&mut client);
+    assert_eq!(
+        client.panes.get(&shell).map(|info| info.state.clone()),
+        Some(PaneState::Lost)
+    );
+    assert!(
+        !client
+            .panes
+            .values()
+            .any(|info| info.pane != shell && info.launch == Launch::Shell),
+        "a second shell started in the old one's leaf"
+    );
+    assert!(
+        sandbox.history(shell).exists(),
+        "the old shell's history went"
+    );
 }
 
 #[test]
