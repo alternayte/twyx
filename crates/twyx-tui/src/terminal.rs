@@ -29,14 +29,15 @@ const SCREEN_ON: &[u8] =
 const SCREEN_OFF: &[u8] = b"\x1b[?2026l\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1004l\x1b[?1006l\x1b[?1015l\
 \x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l";
 
-/// Pushes kitty keyboard flags with disambiguation alone: Escape, Alt and
-/// Ctrl chords arrive as `CSI u`, and Ctrl-I is not Tab. Event types are
-/// not asked for; that halves the bytes per key and avoids terminals'
-/// mistakes with releases.
-const PUSH_KEYS: &[u8] = b"\x1b[>1u";
+/// Pushes kitty keyboard flags for disambiguation and alternate keys:
+/// Escape, Alt and Ctrl chords arrive as `CSI u`, Ctrl-I is not Tab, and a
+/// chord with shift says the character it types, so alt with shift and `.`
+/// is `alt->` for a shell. Event types are not asked for; that halves the
+/// bytes per key and avoids terminals' mistakes with releases.
+const PUSH_KEYS: &[u8] = b"\x1b[>5u";
 
 /// Sets the flags of [`PUSH_KEYS`] on the entry already pushed.
-const SET_KEYS: &[u8] = b"\x1b[=1;1u";
+const SET_KEYS: &[u8] = b"\x1b[=5;1u";
 
 /// Pops the entry [`PUSH_KEYS`] pushed.
 const POP_KEYS: &[u8] = b"\x1b[<u";

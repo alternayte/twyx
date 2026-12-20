@@ -826,6 +826,18 @@ mod tests {
             ),
             b"\x1b[120;6u"
         );
+        // The keys behind 0x1c to 0x1f, which Neovim needs by these names
+        // for `ctrl-\ ctrl-n`, tag jumps and `ctrl-_` mappings.
+        for (c, sequence, byte) in [
+            ('\\', &b"\x1b[92;5u"[..], 0x1c),
+            (']', b"\x1b[93;5u", 0x1d),
+            ('^', b"\x1b[94;5u", 0x1e),
+            ('_', b"\x1b[95;5u", 0x1f),
+        ] {
+            let chord = key(KeyCode::Char(c), Modifiers::CTRL);
+            assert_eq!(encode_one(&chord, &modes), sequence, "{c}");
+            assert_eq!(encode_one(&chord, &Modes::default()), [byte], "{c}");
+        }
     }
 
     #[test]
@@ -941,6 +953,22 @@ mod tests {
             encode_one(&InputEvent::Key(event), &modes),
             b"\x1b[97:65;2u"
         );
+    }
+
+    #[test]
+    fn alt_with_a_capital_is_the_capital_for_every_pane() {
+        // Alt with shift and `a`, as the client gets it from a terminal
+        // with the kitty protocol or a legacy one.
+        let chord = key(KeyCode::Char('A'), Modifiers::ALT | Modifiers::SHIFT);
+        assert_eq!(encode_one(&chord, &modes()), b"\x1bA");
+        let mut modes = modes();
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE;
+        assert_eq!(encode_one(&chord, &modes), b"\x1b[97;4u");
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE | KITTY_ALTERNATE_KEYS;
+        assert_eq!(encode_one(&chord, &modes), b"\x1b[97:65;4u");
+        // Alt with `>`: bash's end of history.
+        let chord = key(KeyCode::Char('>'), Modifiers::ALT);
+        assert_eq!(encode_one(&chord, &Modes::default()), b"\x1b>");
     }
 
     #[test]

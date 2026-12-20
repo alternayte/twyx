@@ -191,7 +191,7 @@ fn has_badge(bytes: &[u8]) -> bool {
 fn after_start(seen: &[u8]) -> &[u8] {
     let start = seen
         .windows(5)
-        .position(|window| window == b"\x1b[>1u")
+        .position(|window| window == b"\x1b[>5u")
         .expect("the client pushed its keyboard flags");
     &seen[start..]
 }
@@ -223,7 +223,7 @@ fn started(name: &str) -> (Sandbox, Outer) {
     sandbox.start();
     let outer = Outer::start(&sandbox);
     // Disambiguated keys only, after the alternate screen.
-    outer.wait_for(b"\x1b[>1u");
+    outer.wait_for(b"\x1b[>5u");
     (sandbox, outer)
 }
 
@@ -288,7 +288,7 @@ fn a_stopped_client_gives_the_terminal_back_and_takes_it_again_when_it_continues
     let before = outer.seen().len();
     outer.signal(rustix::process::Signal::CONT);
     outer.wait_for_after(before, b"\x1b[?1049h");
-    outer.wait_for_after(before, b"\x1b[>1u");
+    outer.wait_for_after(before, b"\x1b[>5u");
     outer.wait_cooked(false);
 
     outer.signal(rustix::process::Signal::TERM);
@@ -306,7 +306,7 @@ fn the_wheel_scrolls_a_shell_back_without_copy_mode_and_typing_reaches_it() {
     std::fs::write(state.join("integrations-offered"), "").expect("write the marker");
     sandbox.start();
     let mut outer = Outer::start(&sandbox);
-    outer.wait_for(b"\x1b[>1u");
+    outer.wait_for(b"\x1b[>5u");
     // The shell's prompt: `$ `, or `# ` for root.
     let deadline = Instant::now() + Duration::from_secs(20);
     while !contains(&outer.seen(), b"$ ") && !contains(&outer.seen(), b"# ") {

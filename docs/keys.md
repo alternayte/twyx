@@ -20,7 +20,7 @@ A key twyx takes is twyx's until you let it go. Its release never reaches the pa
 
 ## Keys in the TUI
 
-The TUI asks your terminal for the kitty keyboard protocol when it has one, with disambiguated keys only, as Zellij does: `ctrl-i` and `tab`, `esc` and `alt` chords arrive as different keys, and the terminal sends no key releases.
+The TUI asks your terminal for the kitty keyboard protocol when it has one, with disambiguated keys and the shifted key of each chord: `ctrl-i` and `tab`, `esc` and `alt` chords arrive as different keys, `alt-shift-.` reaches a shell as `alt->`, and the terminal sends no key releases.
 
 Without the protocol, `esc` reaches a pane after 25 milliseconds, the time the TUI waits to tell it from the start of a longer key. `esc` and another key in that time are `alt` with that key, as in any terminal program, and so are `alt-]`, `alt-_` and the other chords whose bytes begin a terminal's answer. The answers your terminal gives to the TUI's questions never reach a pane, however late they come or however their bytes are split.
 

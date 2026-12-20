@@ -498,10 +498,13 @@ fn control(byte: u8) -> Option<Event> {
             KeyCode::Char(char::from(byte - 1 + b'a')),
             KeyModifiers::CONTROL,
         ),
-        0x1c..=0x1f => key(
-            KeyCode::Char(char::from(byte - 0x1c + b'4')),
-            KeyModifiers::CONTROL,
-        ),
+        // The keys xterm, Neovim and the kitty protocol name these bytes
+        // by: a pane that asked for the kitty protocol must get `ctrl-\`,
+        // not `ctrl-4`, or Neovim's `ctrl-\ ctrl-n` leaves no terminal.
+        0x1c => key(KeyCode::Char('\\'), KeyModifiers::CONTROL),
+        0x1d => key(KeyCode::Char(']'), KeyModifiers::CONTROL),
+        0x1e => key(KeyCode::Char('^'), KeyModifiers::CONTROL),
+        0x1f => key(KeyCode::Char('_'), KeyModifiers::CONTROL),
         _ => return None,
     })
 }
@@ -784,11 +787,23 @@ fn kitty_key(params: &[Vec<Option<u32>>]) -> Option<Event> {
     let codepoint = params.first()?.first().copied().flatten()?;
     let (mut modifiers, kind) = modifiers_and_kind(params.get(1));
     let (mut code, state) = kitty_code(codepoint)?;
-    if let (KeyCode::Char(_), true) = (code, modifiers.contains(KeyModifiers::SHIFT))
-        && let Some(shifted) = params[0].get(1).copied().flatten().and_then(char::from_u32)
-    {
-        code = KeyCode::Char(shifted);
-        modifiers.remove(KeyModifiers::SHIFT);
+    if let (KeyCode::Char(base), true) = (code, modifiers.contains(KeyModifiers::SHIFT)) {
+        // A shifted key is the character it types, as a legacy terminal
+        // sends it, so alt with shift and `.` reaches a shell as `ESC >`:
+        // the shifted key the terminal reports, else a letter's capital.
+        // Shift stays only on a capital, as it does for typed text.
+        let shifted = params[0]
+            .get(1)
+            .copied()
+            .flatten()
+            .and_then(char::from_u32)
+            .or_else(|| capital(base));
+        if let Some(shifted) = shifted {
+            code = KeyCode::Char(shifted);
+            if !shifted.is_uppercase() {
+                modifiers.remove(KeyModifiers::SHIFT);
+            }
+        }
     }
     if code == KeyCode::Tab && modifiers.contains(KeyModifiers::SHIFT) {
         code = KeyCode::BackTab;
@@ -799,6 +814,18 @@ fn kitty_key(params: &[Vec<Option<u32>>]) -> Option<Event> {
         kind,
         state,
     }))
+}
+
+/// A letter's one capital, if it has one.
+fn capital(c: char) -> Option<char> {
+    if !c.is_lowercase() {
+        return None;
+    }
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(upper), None) => Some(upper),
+        _ => None,
+    }
 }
 
 /// A kitty key number as a key. Modifier, lock and media keys have none a
@@ -996,14 +1023,17 @@ mod tests {
     #[test]
     fn control_bytes_are_their_keys() {
         assert_eq!(
-            events(b"\r\t\x7f\x07\x00\x1c"),
+            events(b"\r\t\x7f\x07\x00\x1c\x1d\x1e\x1f"),
             vec![
                 press(KeyCode::Enter, KeyModifiers::NONE),
                 press(KeyCode::Tab, KeyModifiers::NONE),
                 press(KeyCode::Backspace, KeyModifiers::NONE),
                 press(KeyCode::Char('g'), KeyModifiers::CONTROL),
                 press(KeyCode::Char(' '), KeyModifiers::CONTROL),
-                press(KeyCode::Char('4'), KeyModifiers::CONTROL),
+                press(KeyCode::Char('\\'), KeyModifiers::CONTROL),
+                press(KeyCode::Char(']'), KeyModifiers::CONTROL),
+                press(KeyCode::Char('^'), KeyModifiers::CONTROL),
+                press(KeyCode::Char('_'), KeyModifiers::CONTROL),
             ]
         );
     }
@@ -1100,7 +1130,7 @@ mod tests {
         );
         assert_eq!(
             events(b"\x1b[97:65;2u"),
-            vec![press(KeyCode::Char('A'), KeyModifiers::NONE)]
+            vec![press(KeyCode::Char('A'), KeyModifiers::SHIFT)]
         );
         assert_eq!(
             events(b"\x1b[57441u\x1b[57428u"),
@@ -1115,6 +1145,39 @@ mod tests {
                 kind: KeyEventKind::Press,
                 state: KeyEventState::KEYPAD,
             })]
+        );
+    }
+
+    #[test]
+    fn a_shifted_kitty_key_is_the_character_it_types() {
+        let alt_shift = KeyModifiers::ALT | KeyModifiers::SHIFT;
+        // With the shifted key reported, as twyx asks for.
+        assert_eq!(
+            events(b"\x1b[97:65;4u\x1b[46:62;4u\x1b[44:60;4u\x1b[47:63;4u"),
+            vec![
+                press(KeyCode::Char('A'), alt_shift),
+                press(KeyCode::Char('>'), KeyModifiers::ALT),
+                press(KeyCode::Char('<'), KeyModifiers::ALT),
+                press(KeyCode::Char('?'), KeyModifiers::ALT),
+            ]
+        );
+        // A terminal that does not report it: a letter is still its
+        // capital; other keys keep shift on the key they are on.
+        assert_eq!(
+            events(b"\x1b[97;4u\x1b[97;6u\x1b[46;4u"),
+            vec![
+                press(KeyCode::Char('A'), alt_shift),
+                press(
+                    KeyCode::Char('A'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                press(KeyCode::Char('.'), alt_shift),
+            ]
+        );
+        // The base layout key alone changes nothing.
+        assert_eq!(
+            events(b"\x1b[1092::97;5u"),
+            vec![press(KeyCode::Char('ф'), KeyModifiers::CONTROL)]
         );
     }
 
