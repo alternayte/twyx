@@ -8,9 +8,11 @@
 //! bytes already inside a sequence wait longer before they are dropped, so a
 //! sequence split across reads never turns into an Escape and literal text.
 //!
-//! Terminal answers (OSC, DCS, APC, PM, SOS, device attributes, mode and
+//! Terminal answers (OSC, DCS and APC strings, device attributes, mode and
 //! keyboard reports) are never keys: the framer drops them wherever they
 //! arrive, so a late answer to the startup probe cannot type into a pane.
+//! An answer whose rest comes after its wait ran out is dropped too, as far
+//! as its rest looks like one.
 
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -33,6 +35,14 @@ const PASTE_KEEP: usize = PASTE_LIMIT + 4;
 /// message limit so the connection never refuses one.
 pub const PASTE_LIMIT: usize = 8 << 20;
 
+/// How long after the reader starts a late answer to the startup probe may
+/// still arrive, split anywhere.
+const ANSWERS_EXPECTED: Duration = Duration::from_secs(5);
+
+/// How long after an unfinished answer is dropped the rest of it is
+/// dropped too, when it comes.
+const TAIL: Duration = Duration::from_secs(1);
+
 /// An unfinished sequence longer than this is not one a terminal sends;
 /// it is dropped rather than held.
 const MAX_SEQUENCE: usize = 64 << 10;
@@ -45,8 +55,12 @@ pub struct Timings {
     /// ESC and one introducer byte, such as `ESC [`, before they are Alt
     /// with that key.
     pub introducer: Duration,
-    /// Bytes inside a sequence, or ESC with the introducer of a terminal
-    /// answer, before they are dropped.
+    /// ESC and the introducer of a string a terminal answers with, such as
+    /// `ESC ]`, before they are Alt with that key. While answers are
+    /// expected (see [`Framer::expect_answers_until`]) they wait as long as
+    /// a sequence.
+    pub answer: Duration,
+    /// Bytes inside a sequence, before they are dropped.
     pub sequence: Duration,
     /// A bracketed paste that has stopped arriving without its end, before
     /// what arrived is pasted.
@@ -56,17 +70,25 @@ pub struct Timings {
 impl Timings {
     /// The waits for a terminal. With the kitty keyboard protocol the Escape
     /// key and every Alt chord arrive as `CSI u`, so a lone ESC is nearly
-    /// always a split sequence and can wait longer at no cost.
+    /// always a split sequence and can wait longer at no cost, and `ESC ]`
+    /// is never Alt with `]`.
     pub fn for_terminal(kitty: bool) -> Self {
-        let (escape, introducer) = if kitty {
-            (Duration::from_millis(100), Duration::from_millis(100))
+        let sequence = Duration::from_millis(500);
+        let (escape, introducer, answer) = if kitty {
+            (
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+                sequence,
+            )
         } else {
-            (Duration::from_millis(25), Duration::from_millis(50))
+            let introducer = Duration::from_millis(50);
+            (Duration::from_millis(25), introducer, introducer)
         };
         Self {
             escape,
             introducer,
-            sequence: Duration::from_millis(500),
+            answer,
+            sequence,
             paste: Duration::from_secs(10),
         }
     }
@@ -106,6 +128,7 @@ fn read_loop(
     use rustix::event::{PollFd, PollFlags, Timespec};
 
     let mut framer = Framer::new(timings);
+    framer.expect_answers_until(Instant::now() + ANSWERS_EXPECTED);
     let mut buffer = vec![0_u8; 64 << 10];
     loop {
         let now = Instant::now();
@@ -164,6 +187,8 @@ enum Wait {
     Escape,
     /// ESC and a key that can begin a sequence.
     Introducer,
+    /// ESC and a key that can begin a terminal's answer string.
+    Answer,
     /// Bytes inside a sequence or a character.
     Sequence,
 }
@@ -190,6 +215,10 @@ pub struct Framer {
     last: Option<Instant>,
     /// The paste being read, once its start has arrived.
     paste: Option<Vec<u8>>,
+    /// Until when a terminal's answer may still arrive split.
+    answers_until: Option<Instant>,
+    /// The rest of an answer whose wait ran out, while it is dropped.
+    tail: Option<(Tail, Instant)>,
 }
 
 impl Framer {
@@ -199,7 +228,16 @@ impl Framer {
             pending: Vec::new(),
             last: None,
             paste: None,
+            answers_until: None,
+            tail: None,
         }
+    }
+
+    /// Says that answers to the startup probe may still come until `until`:
+    /// till then `ESC ]` and the like wait as long as a sequence before they
+    /// are Alt chords.
+    pub fn expect_answers_until(&mut self, until: Instant) {
+        self.answers_until = Some(until);
     }
 
     /// Frames newly read bytes; returns the events they complete.
@@ -207,7 +245,7 @@ impl Framer {
         self.pending.extend_from_slice(bytes);
         self.last = Some(now);
         let mut events = Vec::new();
-        self.frame(false, &mut events);
+        self.frame(false, now, &mut events);
         events
     }
 
@@ -223,6 +261,10 @@ impl Framer {
         let wait = match parse(&self.pending) {
             Step::Partial(Wait::Escape) => self.timings.escape,
             Step::Partial(Wait::Introducer) => self.timings.introducer,
+            Step::Partial(Wait::Answer) if self.answers_until.is_some_and(|until| last < until) => {
+                self.timings.sequence
+            }
+            Step::Partial(Wait::Answer) => self.timings.answer,
             Step::Partial(Wait::Sequence) => self.timings.sequence,
             Step::Done(..) | Step::Paste(_) => return None,
         };
@@ -231,16 +273,17 @@ impl Framer {
 
     /// Settles input whose wait ran out by `now`: a lone ESC is the Escape
     /// key, ESC with one key is Alt with that key, a paste that stopped is
-    /// pasted, and the bytes of an unfinished sequence are dropped.
+    /// pasted, and the bytes of an unfinished sequence are dropped, with the
+    /// rest of it if it was an answer.
     pub fn expire(&mut self, now: Instant) -> Vec<Event> {
         let mut events = Vec::new();
         if self.deadline().is_some_and(|deadline| now >= deadline) {
-            self.frame(true, &mut events);
+            self.frame(true, now, &mut events);
         }
         events
     }
 
-    fn frame(&mut self, settle: bool, events: &mut Vec<Event>) {
+    fn frame(&mut self, settle: bool, now: Instant, events: &mut Vec<Event>) {
         loop {
             if self.paste.is_some() {
                 if !self.read_paste(settle, events) {
@@ -250,6 +293,11 @@ impl Framer {
             }
             if self.pending.is_empty() {
                 break;
+            }
+            match self.drop_tail(settle, now) {
+                Some(Dropped::Some) => continue,
+                Some(Dropped::Waiting) => break,
+                None => {}
             }
             match parse(&self.pending) {
                 Step::Done(event, used) => {
@@ -261,6 +309,7 @@ impl Framer {
                     self.paste = Some(Vec::new());
                 }
                 Step::Partial(wait) if settle => {
+                    self.tail = Tail::of(&self.pending).map(|tail| (tail, now + TAIL));
                     events.extend(settled(&self.pending, wait));
                     self.pending.clear();
                 }
@@ -271,6 +320,28 @@ impl Framer {
         if self.pending.is_empty() && self.paste.is_none() {
             self.last = None;
         }
+    }
+
+    /// Drops the bytes in hand that continue an answer dropped unfinished;
+    /// `None` once no such answer is being dropped.
+    fn drop_tail(&mut self, settle: bool, now: Instant) -> Option<Dropped> {
+        let (tail, until) = self.tail?;
+        if now > until {
+            self.tail = None;
+            return None;
+        }
+        let (used, open) = tail.over(&self.pending);
+        self.pending.drain(..used);
+        if !open {
+            self.tail = None;
+        } else if !self.pending.is_empty() {
+            // ESC, which may begin the string terminator.
+            if !settle {
+                return Some(Dropped::Waiting);
+            }
+            self.tail = None;
+        }
+        Some(Dropped::Some)
     }
 
     /// Moves pasted bytes out of `pending`; returns whether the paste ended
@@ -297,6 +368,77 @@ impl Framer {
             events.push(Event::Paste(text));
         }
         ended
+    }
+}
+
+/// What [`Framer::drop_tail`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dropped {
+    /// Dropped what it could; framing goes on.
+    Some,
+    /// The bytes left may still end the answer.
+    Waiting,
+}
+
+/// The kind of terminal answer whose rest is being dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tail {
+    /// A control sequence with a private marker, such as `CSI ? 62 ; 22 c`.
+    Report,
+    /// An OSC colour answer, such as `OSC 11 ; rgb:1111/2222/3333 ST`.
+    Colour,
+    /// A DCS or APC string, such as `DCS >| kitty(0.40.0) ST`.
+    String,
+}
+
+impl Tail {
+    /// The answer that unfinished `bytes` begin, if they begin one.
+    fn of(bytes: &[u8]) -> Option<Tail> {
+        match bytes {
+            [ESC, b'[', b'?' | b'>' | b'=', ..] => Some(Tail::Report),
+            [ESC, b']', _, ..] => Some(Tail::Colour),
+            [ESC, b'P' | b'_', _, ..] => Some(Tail::String),
+            _ => None,
+        }
+    }
+
+    /// How many bytes at the start of `bytes` continue the answer, and
+    /// whether it may go on past them.
+    fn over(self, bytes: &[u8]) -> (usize, bool) {
+        let mut index = 0;
+        while let Some(&byte) = bytes.get(index) {
+            match self {
+                Tail::Report => match byte {
+                    0x20..=0x3f => index += 1,
+                    // The final bytes of the answers twyx asks for.
+                    b'c' | b'u' | b'y' | b'n' | b'R' => return (index + 1, false),
+                    _ => return (index, false),
+                },
+                Tail::Colour | Tail::String => match byte {
+                    0x07 => return (index + 1, false),
+                    ESC => {
+                        return match bytes.get(index + 1) {
+                            Some(b'\\') => (index + 2, false),
+                            Some(_) => (index, false),
+                            None => (index, true),
+                        };
+                    }
+                    byte if self.fits(byte) => index += 1,
+                    _ => return (index, false),
+                },
+            }
+        }
+        (index, true)
+    }
+
+    /// Whether `byte` can be part of the string.
+    fn fits(self, byte: u8) -> bool {
+        match self {
+            Tail::Colour => {
+                byte.is_ascii_hexdigit() || matches!(byte, b';' | b':' | b'/' | b'r' | b'g' | b'?')
+            }
+            _ => (0x20..=0x7e).contains(&byte),
+        }
     }
 }
 
@@ -394,7 +536,7 @@ fn escape(rest: &[u8]) -> Step {
     match rest[0] {
         b'[' => csi(rest).shifted(1),
         b'O' => ss3(rest).shifted(1),
-        b']' | b'P' | b'_' | b'^' | b'X' => string(rest).shifted(1),
+        b']' | b'P' | b'_' => string(rest).shifted(1),
         // ESC ESC: the first is the Escape key; the second starts afresh.
         ESC => Step::Done(Some(key(KeyCode::Esc, KeyModifiers::NONE)), 1),
         _ => match parse(rest) {
@@ -417,13 +559,32 @@ impl Step {
     }
 }
 
-/// An OSC, DCS, APC, PM or SOS string, from its introducer: dropped once
-/// it ends with BEL or ST.
+/// An OSC, DCS or APC string, from its introducer: dropped once it ends
+/// with BEL or ST.
+///
+/// In a terminal without the kitty keyboard protocol the same bytes are
+/// Alt with `]`, `P` or `_`, so a string counts as an answer only while it
+/// looks like one of the answers twyx asks for: OSC begins with a number,
+/// DCS with `>`, `|`, `+`, `$` or a number, APC with `G`, and none holds a
+/// control byte. Anything else is the Alt chord, and the bytes after it are
+/// keys of their own. Terminals do not answer with PM or SOS, so `ESC ^`
+/// and `ESC X` are always Alt chords.
 fn string(rest: &[u8]) -> Step {
-    if rest.len() == 1 {
-        // Alone, `ESC ]` could be Alt with `]`; but it is far more often an
-        // answer split in two, so it waits as long as a sequence does.
-        return Step::Partial(Wait::Sequence);
+    let introducer = rest[0];
+    let Some(&first) = rest.get(1) else {
+        return Step::Partial(Wait::Answer);
+    };
+    let answer = match introducer {
+        b']' => first.is_ascii_digit(),
+        b'P' => first.is_ascii_digit() || matches!(first, b'>' | b'|' | b'+' | b'$'),
+        _ => first == b'G',
+    };
+    let chord = || match parse(&[introducer]) {
+        Step::Done(Some(Event::Key(key)), _) => Step::Done(Some(alt(key)), 1),
+        _ => Step::Done(None, 1),
+    };
+    if !answer {
+        return chord();
     }
     let mut index = 1;
     while index < rest.len() {
@@ -437,6 +598,8 @@ fn string(rest: &[u8]) -> Step {
                     None => Step::Partial(Wait::Sequence),
                 };
             }
+            // Typing after an Alt chord, not an answer.
+            0x00..=0x1f | 0x7f => return chord(),
             _ => index += 1,
         }
     }
@@ -1038,8 +1201,7 @@ mod tests {
             b"\x1b]10;rgb:dddd/dddd/dddd\x07",
             b"\x1bP>|kitty(0.40.0)\x1b\\",
             b"\x1b_Gi=1;OK\x1b\\",
-            b"\x1b^private\x1b\\",
-            b"\x1bXsos\x1b\\",
+            b"\x1bP1$r0m\x1b\\",
             b"\x1b[?62;22c",
             b"\x1b[>1;10;0c",
             b"\x1b[?1u",
@@ -1222,6 +1384,145 @@ mod tests {
     fn invalid_utf8_is_dropped() {
         assert_eq!(events(b"\xffa\xc3"), vec![char('a')]);
         assert_eq!(events(b"\xc3a"), vec![char('a')]);
+    }
+
+    /// The events when `pieces` arrive this far apart, each wait run out
+    /// where it would be.
+    fn typed(timings: Timings, pieces: &[&[u8]], gap: Duration) -> Vec<Event> {
+        let mut framer = Framer::new(timings);
+        let start = Instant::now();
+        let mut events = Vec::new();
+        for (index, piece) in pieces.iter().enumerate() {
+            let at = start + gap * u32::try_from(index).unwrap_or(0);
+            events.extend(framer.expire(at));
+            events.extend(framer.push(piece, at));
+        }
+        events.extend(framer.expire(start + Duration::from_secs(60)));
+        events
+    }
+
+    fn alt_char(ch: char) -> Event {
+        let shift = if ch.is_uppercase() {
+            KeyModifiers::SHIFT
+        } else {
+            KeyModifiers::NONE
+        };
+        press(KeyCode::Char(ch), KeyModifiers::ALT | shift)
+    }
+
+    #[test]
+    fn alt_with_a_string_introducer_is_a_chord_and_the_keys_after_it_arrive() {
+        let hello: &[&[u8]] = &[b"\x1b_", b"h", b"e", b"l", b"l", b"o", b"\r"];
+        let keys = vec![
+            alt_char('_'),
+            char('h'),
+            char('e'),
+            char('l'),
+            char('l'),
+            char('o'),
+            press(KeyCode::Enter, KeyModifiers::NONE),
+        ];
+        assert_eq!(
+            typed(timings(), hello, Duration::from_millis(100)),
+            keys,
+            "typed slowly"
+        );
+        assert_eq!(
+            typed(timings(), hello, Duration::from_millis(5)),
+            keys,
+            "typed fast"
+        );
+        for introducer in [']', 'P', '_', '^', 'X'] {
+            let chord = format!("\x1b{introducer}");
+            assert_eq!(
+                events(chord.as_bytes()),
+                vec![alt_char(introducer)],
+                "alone: {introducer}"
+            );
+            let mut text = chord.clone();
+            text.push_str("ab");
+            assert_eq!(
+                events(text.as_bytes()),
+                vec![alt_char(introducer), char('a'), char('b')],
+                "with text: {introducer}"
+            );
+        }
+        // Text that could begin an answer is still keys once a control byte
+        // shows it is not one.
+        assert_eq!(
+            events(b"\x1b]12\r"),
+            vec![
+                alt_char(']'),
+                char('1'),
+                char('2'),
+                press(KeyCode::Enter, KeyModifiers::NONE)
+            ]
+        );
+        assert_eq!(
+            events(b"\x1b^private\x1b\\"),
+            [alt_char('^')]
+                .into_iter()
+                .chain("private".chars().map(char))
+                .chain([alt_char('\\')])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn an_answer_split_after_its_introducer_is_dropped_while_answers_are_expected() {
+        let answer: &[&[u8]] = &[b"\x1b]", b"11;rgb:1111/2222/3333\x1b\\"];
+        let gap = Duration::from_millis(200);
+        // A kitty terminal sends no Alt chord as `ESC ]`.
+        assert_eq!(typed(Timings::for_terminal(true), answer, gap), vec![]);
+        // Any terminal, just after the probe.
+        let mut framer = Framer::new(timings());
+        let start = Instant::now();
+        framer.expect_answers_until(start + Duration::from_secs(5));
+        assert!(framer.push(answer[0], start).is_empty());
+        assert!(framer.expire(start + gap).is_empty());
+        assert!(framer.push(answer[1], start + gap).is_empty());
+        // Later, `ESC ]` alone is Alt with `]` again.
+        let later = start + Duration::from_secs(10);
+        assert!(framer.push(b"\x1b]", later).is_empty());
+        assert_eq!(framer.expire(later + timings().answer), vec![alt_char(']')]);
+    }
+
+    #[test]
+    fn the_rest_of_an_answer_that_came_too_late_is_dropped_too() {
+        let late = timings().sequence + Duration::from_millis(100);
+        let cases: &[(&[&[u8]], Vec<Event>)] = &[
+            (&[b"\x1b[?6", b"2;22c"], vec![]),
+            (&[b"\x1b[?6", b"2;22cx"], vec![char('x')]),
+            (&[b"\x1b]11;rgb:1", b"/2/3\x1b\\x"], vec![char('x')]),
+            (&[b"\x1b]11;rgb:1", b"/2/3\x07"], vec![]),
+            (&[b"\x1bP>|kit", b"ty(0.40.0)\x1b\\"], vec![]),
+            // Keys after the dropped head are keys.
+            (&[b"\x1b[?6", b"hi"], vec![char('h'), char('i')]),
+            (
+                &[b"\x1b]11;rgb:1", b"/2\rk"],
+                vec![press(KeyCode::Enter, KeyModifiers::NONE), char('k')],
+            ),
+        ];
+        for (pieces, expected) in cases {
+            assert_eq!(
+                &typed(timings(), pieces, late),
+                expected,
+                "{:?}",
+                pieces
+                    .iter()
+                    .map(|piece| String::from_utf8_lossy(piece))
+                    .collect::<Vec<_>>()
+            );
+        }
+        // Long after, digits are digits again.
+        let mut framer = Framer::new(timings());
+        let start = Instant::now();
+        framer.push(b"\x1b[?6", start);
+        framer.expire(start + timings().sequence);
+        assert_eq!(
+            framer.push(b"2", start + timings().sequence + TAIL * 2),
+            vec![char('2')]
+        );
     }
 
     #[test]

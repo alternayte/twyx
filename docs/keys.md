@@ -22,7 +22,7 @@ A key twyx takes is twyx's until you let it go. Holding the prefix, or a key tha
 
 The TUI asks your terminal for the kitty keyboard protocol when it has one, with disambiguated keys only, as Zellij does: `ctrl-i` and `tab`, `esc` and `alt` chords arrive as different keys, and the terminal sends no key releases.
 
-Without the protocol, `esc` reaches a pane after 25 milliseconds, the time the TUI waits to tell it from the start of a longer key. `esc` and another key in that time are `alt` with that key, as in any terminal program. The answers your terminal gives to the TUI's questions never reach a pane, however late they come.
+Without the protocol, `esc` reaches a pane after 25 milliseconds, the time the TUI waits to tell it from the start of a longer key. `esc` and another key in that time are `alt` with that key, as in any terminal program, and so are `alt-]`, `alt-_` and the other chords whose bytes begin a terminal's answer. The answers your terminal gives to the TUI's questions never reach a pane, however late they come or however their bytes are split.
 
 A paste larger than 8 MiB is cut to its first 8 MiB, and the status bar says so.
 
