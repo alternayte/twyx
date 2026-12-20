@@ -164,7 +164,7 @@ fn control_for(c: char) -> Option<u8> {
 fn encode_kitty(key: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) {
     let kitty = modes.kitty_keyboard;
     let code = match key.code {
-        KeyCode::Char(c) => u32::from(c),
+        KeyCode::Char(c) => u32::from(unshifted(c, key.mods)),
         KeyCode::Enter => 13,
         KeyCode::Tab => 9,
         KeyCode::Backspace => 127,
@@ -176,7 +176,12 @@ fn encode_kitty(key: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) {
 
     let mut sequence = format!("\x1b[{code}");
     if kitty & KITTY_ALTERNATE_KEYS != 0 {
-        let shifted = key.shifted.filter(|c| u32::from(*c) != code);
+        // A shifted letter that typed text is its own shifted key.
+        let typed = match key.code {
+            KeyCode::Char(c) if key.text.is_some() => Some(c),
+            _ => None,
+        };
+        let shifted = key.shifted.or(typed).filter(|c| u32::from(*c) != code);
         let base = key.base.filter(|c| u32::from(*c) != code);
         if shifted.is_some() || base.is_some() {
             sequence.push(':');
@@ -215,6 +220,21 @@ fn encode_kitty(key: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) {
 
     sequence.push('u');
     out.extend_from_slice(sequence.as_bytes());
+}
+
+/// The key a shifted letter is on. Kitty names a key by its unshifted
+/// code and reports shift as a modifier: shift with `a` is 97 with shift,
+/// never 65. Only letters with one lowercase form are known without the
+/// keyboard layout; other characters stay as they are.
+fn unshifted(c: char, mods: Modifiers) -> char {
+    if !mods.contains(Modifiers::SHIFT) {
+        return c;
+    }
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(lower), None) => lower,
+        _ => c,
+    }
 }
 
 fn codepoints(text: &str) -> String {
@@ -573,12 +593,20 @@ mod tests {
         unshifted: char,
         flags: u8,
     ) -> Vec<u8> {
-        use libghostty_vt::key::{Action, Encoder, Event, KittyKeyFlags};
+        use libghostty_vt::key::{Action, Encoder, Event, KittyKeyFlags, Mods};
         let mut event = Event::new().expect("a key event");
+        // A key that typed text with shift used shift for it, as a
+        // terminal's keyboard layout reports.
+        let consumed = if text.is_some() {
+            mods & Mods::SHIFT
+        } else {
+            Mods::empty()
+        };
         event
             .set_action(Action::Press)
             .set_key(key)
             .set_mods(mods)
+            .set_consumed_mods(consumed)
             .set_utf8(text)
             .set_unshifted_codepoint(unshifted);
         let mut encoder = Encoder::new().expect("a key encoder");
@@ -596,6 +624,7 @@ mod tests {
             KITTY_DISAMBIGUATE,
             KITTY_DISAMBIGUATE | KITTY_EVENT_TYPES,
             KITTY_DISAMBIGUATE | KITTY_ALL_KEYS,
+            KITTY_DISAMBIGUATE | KITTY_ALTERNATE_KEYS,
         ] {
             modes.kitty_keyboard = flags;
             let cases = [
@@ -662,6 +691,31 @@ mod tests {
                     Key::I,
                     Mods::CTRL,
                     'i',
+                ),
+                // Crossterm reports a shifted letter as the capital.
+                (
+                    KeyCode::Char('A'),
+                    Modifiers::ALT | Modifiers::SHIFT,
+                    Some("A"),
+                    Key::A,
+                    Mods::ALT | Mods::SHIFT,
+                    'a',
+                ),
+                (
+                    KeyCode::Char('A'),
+                    Modifiers::CTRL | Modifiers::SHIFT,
+                    None,
+                    Key::A,
+                    Mods::CTRL | Mods::SHIFT,
+                    'a',
+                ),
+                (
+                    KeyCode::Char('A'),
+                    Modifiers::SHIFT,
+                    Some("A"),
+                    Key::A,
+                    Mods::SHIFT,
+                    'a',
                 ),
             ];
             for (code, mods, text, gkey, gmods, unshifted) in cases {
@@ -743,7 +797,11 @@ mod tests {
             );
             assert_eq!(
                 encode_one(&release(KeyCode::Char('J'), Modifiers::SHIFT), &modes),
-                b"\x1b[74;2:3u",
+                if flags & KITTY_ALTERNATE_KEYS == 0 {
+                    &b"\x1b[106;2:3u"[..]
+                } else {
+                    &b"\x1b[106:74;2:3u"[..]
+                },
                 "flags {flags}"
             );
             assert_eq!(
