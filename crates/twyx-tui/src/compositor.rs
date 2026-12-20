@@ -484,6 +484,11 @@ impl<'a> Scene<'a> {
                         cell = Cell::blank();
                     }
                     cell.link = cell.link.and_then(|id| links.intern(pane, id, view));
+                    // A pane in reverse video (DECSCNM) shows every cell
+                    // inverted, and a cell already in reverse the right way.
+                    if view.modes.reverse_video {
+                        cell.attrs ^= Attrs::REVERSE;
+                    }
                     let local = (skip as u16 + col, inner.y - placed.inner.y + row);
                     if self.selection.is_some_and(|selection| {
                         selection.pane == pane && selection.contains(local.0, local.1)
@@ -1004,5 +1009,28 @@ mod tests {
         put(&mut grid, 15, 2, Cell::blank());
         assert_eq!(texts(&grid)[2], "│a  b    │ │字  字 │");
         assert_whole(&grid);
+    }
+
+    #[test]
+    fn a_pane_in_reverse_video_shows_its_cells_inverted() {
+        let mut reversed = view(&["ab"], 8, 2);
+        reversed.modes.reverse_video = true;
+        reversed.cells[0][1].attrs = Attrs::REVERSE;
+        let grid = Two {
+            views: [reversed, view(&["right"], 8, 2)],
+            ..Two::default()
+        }
+        .compose(20, 6, 20, 1);
+        // The left pane's cells start in column 1 of row 2.
+        assert!(grid.cells[2][1].attrs.contains(Attrs::REVERSE));
+        assert!(!grid.cells[2][2].attrs.contains(Attrs::REVERSE));
+        assert!(
+            grid.cells[3][1].attrs.contains(Attrs::REVERSE),
+            "a blank too"
+        );
+        assert!(
+            !grid.cells[2][12].attrs.contains(Attrs::REVERSE),
+            "not the other pane"
+        );
     }
 }
