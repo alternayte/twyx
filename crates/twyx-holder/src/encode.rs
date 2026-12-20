@@ -30,7 +30,9 @@ fn encode_paste(text: &str, modes: &Modes, out: &mut Vec<u8>) {
         out.extend_from_slice(text.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
     } else {
-        out.extend_from_slice(text.as_bytes());
+        // Line ends as the Enter key sends them, as xterm and Ghostty paste
+        // into a program that did not ask for bracketed paste.
+        out.extend_from_slice(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
     }
 }
 
@@ -210,10 +212,13 @@ fn encode_kitty(key: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) {
         .flatten()
         .map(codepoints);
 
-    // Kitty omits the modifier field when it carries nothing.
+    // Kitty omits the modifier field when it carries nothing, and leaves
+    // it empty when text follows, as Ghostty does.
     if modifiers != "1" || event.is_some() || text.is_some() {
         sequence.push(';');
-        sequence.push_str(&modifiers);
+        if modifiers != "1" || event.is_some() {
+            sequence.push_str(&modifiers);
+        }
         if let Some(event) = event {
             sequence.push(':');
             sequence.push_str(event);
@@ -826,6 +831,18 @@ mod tests {
             ),
             b"\x1b[120;6u"
         );
+        // The keys behind 0x1c to 0x1f, which Neovim needs by these names
+        // for `ctrl-\ ctrl-n`, tag jumps and `ctrl-_` mappings.
+        for (c, sequence, byte) in [
+            ('\\', &b"\x1b[92;5u"[..], 0x1c),
+            (']', b"\x1b[93;5u", 0x1d),
+            ('^', b"\x1b[94;5u", 0x1e),
+            ('_', b"\x1b[95;5u", 0x1f),
+        ] {
+            let chord = key(KeyCode::Char(c), Modifiers::CTRL);
+            assert_eq!(encode_one(&chord, &modes), sequence, "{c}");
+            assert_eq!(encode_one(&chord, &Modes::default()), [byte], "{c}");
+        }
     }
 
     #[test]
@@ -839,10 +856,16 @@ mod tests {
             b"\x1b[97;1:3u"
         );
 
+        // Text with no modifier leaves the field empty, as kitty and
+        // Ghostty send it.
         modes.kitty_keyboard = KITTY_ALL_KEYS | KITTY_TEXT;
         assert_eq!(
             encode_one(&text(KeyCode::Char('a'), Modifiers::empty(), "a"), &modes),
-            b"\x1b[97;1;97u"
+            b"\x1b[97;;97u"
+        );
+        assert_eq!(
+            encode_one(&text(KeyCode::Char('A'), Modifiers::SHIFT, "A"), &modes),
+            b"\x1b[97;2;65u"
         );
     }
 
@@ -944,10 +967,29 @@ mod tests {
     }
 
     #[test]
+    fn alt_with_a_capital_is_the_capital_for_every_pane() {
+        // Alt with shift and `a`, as the client gets it from a terminal
+        // with the kitty protocol or a legacy one.
+        let chord = key(KeyCode::Char('A'), Modifiers::ALT | Modifiers::SHIFT);
+        assert_eq!(encode_one(&chord, &modes()), b"\x1bA");
+        let mut modes = modes();
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE;
+        assert_eq!(encode_one(&chord, &modes), b"\x1b[97;4u");
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE | KITTY_ALTERNATE_KEYS;
+        assert_eq!(encode_one(&chord, &modes), b"\x1b[97:65;4u");
+        // Alt with `>`: bash's end of history.
+        let chord = key(KeyCode::Char('>'), Modifiers::ALT);
+        assert_eq!(encode_one(&chord, &Modes::default()), b"\x1b>");
+    }
+
+    #[test]
     fn a_paste_is_wrapped_only_while_bracketed_paste_is_on() {
         let mut modes = modes();
         let paste = InputEvent::Paste("hi\nthere".to_owned());
-        assert_eq!(encode_one(&paste, &modes), b"hi\nthere");
+        // Unbracketed, every line end is a carriage return, as Enter sends.
+        assert_eq!(encode_one(&paste, &modes), b"hi\rthere");
+        let crlf = InputEvent::Paste("a\r\nb\nc\r".to_owned());
+        assert_eq!(encode_one(&crlf, &modes), b"a\rb\rc\r");
         modes.bracketed_paste = true;
         assert_eq!(encode_one(&paste, &modes), b"\x1b[200~hi\nthere\x1b[201~");
     }

@@ -29,14 +29,19 @@ const SCREEN_ON: &[u8] =
 const SCREEN_OFF: &[u8] = b"\x1b[?2026l\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1004l\x1b[?1006l\x1b[?1015l\
 \x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l";
 
-/// Pushes kitty keyboard flags with disambiguation alone: Escape, Alt and
-/// Ctrl chords arrive as `CSI u`, and Ctrl-I is not Tab. Event types are
-/// not asked for; that halves the bytes per key and avoids terminals'
-/// mistakes with releases.
-const PUSH_KEYS: &[u8] = b"\x1b[>1u";
+/// Pushes kitty keyboard flags for disambiguation and alternate keys:
+/// Escape, Alt and Ctrl chords arrive as `CSI u`, Ctrl-I is not Tab, and a
+/// chord with shift says the character it types, so alt with shift and `.`
+/// is `alt->` for a shell. Event types are not asked for; that halves the
+/// bytes per key and avoids terminals' mistakes with releases.
+const PUSH_KEYS: &[u8] = b"\x1b[>5u";
 
 /// Sets the flags of [`PUSH_KEYS`] on the entry already pushed.
-const SET_KEYS: &[u8] = b"\x1b[=1;1u";
+const SET_KEYS: &[u8] = b"\x1b[=5;1u";
+
+/// Sets the flags of the terminal's current entry to none: what a shell
+/// runs with, put back over flags a client killed outright left behind.
+const CLEAR_KEYS: &[u8] = b"\x1b[=0;1u";
 
 /// Pops the entry [`PUSH_KEYS`] pushed.
 const POP_KEYS: &[u8] = b"\x1b[<u";
@@ -133,10 +138,17 @@ pub fn enter(tty: &File) -> std::io::Result<()> {
 }
 
 /// Turns on twyx's screen, and the kitty keyboard flags when the terminal
-/// has them.
-pub fn take_screen(kitty: bool) -> std::io::Result<()> {
+/// has them. `stale` says the terminal already had kitty flags on before
+/// twyx: left by a program that could not pop them, such as a client
+/// killed outright. They are cleared first, so the shell gets its keys
+/// back as it sent them once twyx pops its own.
+pub fn take_screen(kitty: bool, stale: bool) -> std::io::Result<()> {
     let mut saved = lock();
-    let mut bytes = SCREEN_ON.to_vec();
+    let mut bytes = Vec::new();
+    if stale {
+        bytes.extend_from_slice(CLEAR_KEYS);
+    }
+    bytes.extend_from_slice(SCREEN_ON);
     if kitty {
         bytes.extend_from_slice(PUSH_KEYS);
     }
@@ -456,7 +468,7 @@ mod tests {
             .open(tty)
             .expect("open the terminal");
         enter(&tty).expect("raw mode");
-        take_screen(true).expect("take the screen");
+        take_screen(true, false).expect("take the screen");
         restore_on_panic();
         // The client loop runs on the main thread, which unwinds.
         let client = std::thread::Builder::new()

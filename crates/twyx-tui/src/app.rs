@@ -16,6 +16,7 @@ use twyx_core::theme::Rgb;
 use twyx_protocol::client::{
     FromDaemon, Launch, PaneInfo, Place, ToDaemon, WorkspaceInfo, request,
 };
+use twyx_protocol::dialog::Dialog;
 use twyx_protocol::grid::{Frame, Snapshot};
 use twyx_protocol::holder::CopyAction;
 use twyx_protocol::input::InputEvent;
@@ -380,6 +381,15 @@ impl Follow {
             .collect()
     }
 
+    /// Whether `pane` is on the shown tab, where the screen shows it.
+    fn shows(&self, pane: u64) -> bool {
+        self.workspace
+            .iter()
+            .flat_map(|workspace| &workspace.tabs)
+            .filter(|tab| Some(tab.tab) == self.tab)
+            .any(|tab| tab.layout.panes().iter().any(|shown| shown.raw() == pane))
+    }
+
     fn is_empty(&self) -> bool {
         self.workspace
             .as_ref()
@@ -457,6 +467,11 @@ fn run(
     let mut copy_open = false;
     // The first client to start offers the agent integrations.
     let mut overlay: Option<Overlay> = twyx_protocol::offers::first_run(paths).map(Overlay::Dialog);
+    // Until it is answered, typing that finds the offer open goes to the
+    // pane and leaves the offer to the palette.
+    let mut unasked = overlay
+        .is_some()
+        .then(|| input::Unasked::new(Instant::now()));
     let mut workspaces = Workspaces::new(false, Some(crate::chrome::dialog::fits));
     let mut reviews = crate::review::Reviews::default();
     let mut documents = Documents::default();
@@ -546,7 +561,11 @@ fn run(
             }
         }
         while let Some(message) = from_daemon.pop_front() {
-            dirty = true;
+            // A frame for a pane on a tab not shown changes nothing on
+            // screen: its view is kept up to date, but nothing is drawn.
+            if !matches!(&message, FromDaemon::Frame { pane, .. } if !follow.shows(*pane)) {
+                dirty = true;
+            }
             match message {
                 FromDaemon::Workspace(workspace) => {
                     let id = workspace.workspace;
@@ -690,8 +709,13 @@ fn run(
                 .unwrap_or_default();
             workspaces.message = Some(format!("reconnecting to the daemon…{detach}"));
             let mut redraw = true;
-            // Keys go nowhere while no daemon answers, but the detach key
+            // Keys and pastes wait while no daemon answers, and go on once
+            // one does, as typing does in a slow terminal; the detach key
             // still leaves, and a signal still ends the client.
+            let mut typed: Vec<Wake> = Vec::new();
+            // Input sent to the lost daemon that never reached it.
+            let unsent = std::sync::Arc::clone(&daemon.unsent);
+            let lost_at = Instant::now();
             daemon = loop {
                 if redraw {
                     redraw = false;
@@ -699,7 +723,14 @@ fn run(
                 }
                 let event = match wake.recv() {
                     Ok(Wake::Reconnected(answer)) => break answer?,
-                    Ok(Wake::Terminal(event, _)) => event,
+                    Ok(Wake::Terminal(event, at)) => {
+                        if matches!(event, Event::Key(_) | Event::Paste(_))
+                            && typed.len() < TYPED_LIMIT
+                        {
+                            typed.push(Wake::Terminal(event.clone(), at));
+                        }
+                        event
+                    }
                     Ok(Wake::TerminalEnded(error)) => return screen.ended(error),
                     Ok(Wake::Signal(signal)) => match screen.signal(signal)? {
                         Some(event) => event,
@@ -728,6 +759,19 @@ fn run(
             };
             workspaces.message = None;
             keymap.reset();
+            // Typing from long ago is not replayed: what the user meant by
+            // it has gone by.
+            let fresh = typed.first().is_none_or(
+                |first| matches!(first, Wake::Terminal(_, at) if at.elapsed() < TYPED_KEPT),
+            );
+            if fresh {
+                from_terminal.extend(typed);
+            }
+            let unsent = std::mem::take(
+                &mut *unsent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             forward(&mut daemon, &wake_tx);
             // The size may have changed while no daemon answered.
             let (cols, rows) = tab_area(size.0, size.1, workspaces.docked);
@@ -748,6 +792,11 @@ fn run(
             // client's own focus goes back to it.
             if let Some(leaf) = follow.leaf {
                 let _ = daemon.outgoing.send(ToDaemon::FocusLeaf { leaf });
+            }
+            if lost_at.elapsed() < TYPED_KEPT {
+                for event in unsent {
+                    let _ = daemon.outgoing.send(ToDaemon::Input(event));
+                }
             }
             follow = Follow {
                 had_panes: follow.had_panes,
@@ -901,6 +950,20 @@ fn run(
                 }
                 dirty = true;
                 workspaces.message = None;
+                if let (Some(guard), Some(chord)) = (unasked.as_mut(), chord) {
+                    let keys = match &overlay {
+                        Some(Overlay::Dialog(Dialog::Confirm { keys, .. })) => {
+                            keys.iter().map(|(key, _)| *key).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let answers = guard.answers(&chord, &keys, at);
+                    unasked = None;
+                    if !answers && overlay.is_some() {
+                        overlay = None;
+                        workspaces.message = Some(offer_left(&keymap));
+                    }
+                }
                 let mode_before = keymap.mode();
                 let had_overlay = overlay.is_some();
                 // Where the press goes; what twyx takes, it takes once
@@ -1287,6 +1350,11 @@ fn run(
                 }
             }
             Event::Paste(text) => {
+                // A paste is for the pane, not for an offer nobody asked for.
+                if unasked.take().is_some() && overlay.is_some() {
+                    overlay = None;
+                    workspaces.message = Some(offer_left(&keymap));
+                }
                 // A paste past what one message carries is cut, and says so.
                 let (text, cut) = capped(text);
                 if cut {
@@ -1307,6 +1375,20 @@ fn run(
                 }
             }
         }
+    }
+}
+
+/// The most keys and pastes kept while no daemon answers.
+const TYPED_LIMIT: usize = 1024;
+
+/// How long typing waits for a daemon to answer before it is dropped.
+const TYPED_KEPT: Duration = Duration::from_secs(3);
+
+/// Where the offer of the agent integrations is once typing closed it.
+fn offer_left(keymap: &twyx_core::keys::Keymap) -> String {
+    match keymap.keys_for(Command::Palette) {
+        Some(keys) => format!("the agent integrations are in the palette, {keys}"),
+        None => "the agent integrations are in the palette".to_owned(),
     }
 }
 
@@ -1433,7 +1515,8 @@ impl Screen {
             Depth::Palette256
         };
         let pen = Pen::on_paper(theme.resolve(answers.paper, answers.ink), depth);
-        terminal::take_screen(capabilities.kitty_keyboard).context("set up the screen")?;
+        let stale = answers.kitty_keyboard.is_some_and(|flags| flags != 0);
+        terminal::take_screen(capabilities.kitty_keyboard, stale).context("set up the screen")?;
 
         Ok(Self {
             // A frame goes out in few writes.

@@ -246,7 +246,24 @@ impl Ghostty {
 impl Ghostty {
     /// Parses output bytes and returns the signals they carried.
     pub fn advance(&mut self, bytes: &[u8]) -> Vec<EngineSignal> {
+        // In copy mode the view holds still, as it does once the wheel
+        // scrolled it back, so output does not carry off the text being
+        // selected. A view on the live screen follows the output, so its
+        // top row is kept and the view put back on it.
+        let held = if self.copy.is_some() && self.term.viewport_active().unwrap_or(false) {
+            self.term
+                .track_grid_ref(Point::Viewport(PointCoordinate { x: 0, y: 0 }))
+                .ok()
+        } else {
+            None
+        };
         self.term.vt_write(bytes);
+        if let Some(top) = held
+            && let Ok(Some(point)) = top.point(PointSpace::Screen)
+        {
+            self.term
+                .scroll_viewport(ScrollViewport::Row(point.y as usize));
+        }
         std::mem::take(&mut *self.signals.borrow_mut())
     }
 
@@ -619,12 +636,17 @@ impl Ghostty {
                     None => Search::new(&mut self.term).ok()?,
                 };
                 let _ = search.set_needle(&mut self.term, needle.as_bytes());
+                // The search reads the scrollback a chunk at a time; it has
+                // to have read all of it, or only the newest lines match.
+                let _ = search.run(&mut self.term);
                 let _ = search.select_next(&mut self.term);
                 self.copy.as_mut()?.search = Some(search);
                 self.follow_match();
             }
             CopyAction::Next | CopyAction::Previous => {
                 let mut search = self.copy.as_mut()?.search.take()?;
+                // Catches up with what the pane printed since.
+                let _ = search.run(&mut self.term);
                 let _ = if action == CopyAction::Next {
                     search.select_next(&mut self.term)
                 } else {
@@ -991,6 +1013,64 @@ mod tests {
             "the viewport scrolled to the match"
         );
         assert_eq!(engine.copy(CopyAction::Yank).as_deref(), Some("line 03"));
+    }
+
+    #[test]
+    fn copy_mode_search_finds_matches_deep_in_a_long_scrollback() {
+        let mut engine = Ghostty::new(
+            Geometry {
+                cols: 20,
+                rows: 5,
+                scrollback_lines: 10_000,
+            },
+            Box::new(std::io::sink()),
+        )
+        .expect("the engine starts");
+        for n in 1..=5000 {
+            engine.advance(format!("n {n}\r\n").as_bytes());
+        }
+        // The line under the copy cursor.
+        let current = |engine: &mut Ghostty| {
+            let view = engine.view();
+            text_of(&view.rows[usize::from(view.cursor.row)])
+                .trim_end()
+                .to_owned()
+        };
+        for needle in ["n 4500", "n 1234", "n 3000"] {
+            engine.copy(CopyAction::Search(needle.to_owned()));
+            assert_eq!(current(&mut engine), needle);
+        }
+        // `n` and `N` reach the older and newer matches too.
+        engine.copy(CopyAction::Search("n 12".to_owned()));
+        let first = current(&mut engine);
+        engine.copy(CopyAction::Next);
+        let second = current(&mut engine);
+        assert!(first.starts_with("n 12") && second.starts_with("n 12"));
+        assert_ne!(first, second);
+        engine.copy(CopyAction::Previous);
+        assert_eq!(current(&mut engine), first);
+    }
+
+    #[test]
+    fn copy_mode_holds_the_view_still_while_output_runs() {
+        let mut engine = scrolled();
+        let top = |engine: &mut Ghostty| text_of(&engine.view().rows[0]);
+        let before = top(&mut engine);
+        engine.copy(CopyAction::Enter);
+        engine.copy(CopyAction::Move(CopyMotion::Up));
+        engine.copy(CopyAction::SelectLine);
+        for n in 21..=40 {
+            engine.advance(format!("line {n:02} word\r\n").as_bytes());
+        }
+        assert_eq!(top(&mut engine), before, "the view moved under copy mode");
+        assert!(engine.viewport().up > 0, "the badge counts the new lines");
+        assert_eq!(
+            engine.copy(CopyAction::Yank).as_deref(),
+            Some("line 20 word")
+        );
+        // Out of copy mode the view follows the output again.
+        engine.advance(b"line 41 word\r\n");
+        assert!(top(&mut engine).starts_with("line 38"));
     }
 
     #[test]

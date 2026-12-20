@@ -181,6 +181,9 @@ struct Key {
     route: Route,
     /// When the read that brought its last press or repeat was made.
     at: Instant,
+    /// Whether that press came as fast as auto-repeat after the one
+    /// before: the key is held and repeating, not pressed twice.
+    fast: bool,
 }
 
 /// The keys held now and where each one's press went, so a key twyx takes
@@ -190,9 +193,10 @@ struct Key {
 /// A terminal that reports event types says which events are repeats and
 /// releases. One that does not, such as one with only the kitty protocol's
 /// disambiguation, sends a held key as more presses; presses of a key twyx
-/// took once that come faster than a person types are taken as repeats.
-/// The first repeat comes after the terminal's repeat delay and looks like
-/// a second press, so it is still handled as one.
+/// took once that come as fast as auto-repeat, once the key is repeating,
+/// are taken as repeats. The first repeat comes after the terminal's repeat
+/// delay and looks like a second press, so it is still handled as one, and
+/// so is a quick second tap of a key that was not repeating.
 ///
 /// Times are those of the reads that brought the keys. Presses that came in
 /// one read were typed or sent together, such as the prefix twice over a
@@ -215,6 +219,7 @@ impl Held {
             KeyKind::Press => match self.keys.iter_mut().find(|held| held.code == code) {
                 Some(held)
                     if held.route == Route::Once
+                        && held.fast
                         && held.mods == mods
                         && at > held.at
                         && at.duration_since(held.at) < REPEAT_GAP =>
@@ -245,6 +250,11 @@ impl Held {
     /// made `at` brought, went.
     pub fn pressed(&mut self, code: KeyCode, mods: Modifiers, route: Route, at: Instant) {
         let code = same_key(code);
+        let fast = self
+            .keys
+            .iter()
+            .find(|held| held.code == code)
+            .is_some_and(|held| at.saturating_duration_since(held.at) < REPEAT_GAP);
         self.keys.retain(|held| held.code != code);
         if self.keys.len() == Self::LIMIT {
             self.keys.remove(0);
@@ -254,6 +264,7 @@ impl Held {
             mods: chord_mods(mods),
             route,
             at,
+            fast,
         });
     }
 
@@ -281,6 +292,53 @@ fn same_key(code: KeyCode) -> KeyCode {
     match code {
         KeyCode::Char(ch) => KeyCode::Char(ch.to_ascii_lowercase()),
         code => code,
+    }
+}
+
+/// Keeps a question twyx asks unbidden, such as the first run's offer of
+/// the agent integrations, from taking keys typed for the pane.
+///
+/// Someone who starts typing as twyx starts types into the pane, not into
+/// a dialog they have not read: the `y` of `echo hey` must not install
+/// anything. A key counts as an answer only when it is `esc`, or the
+/// dialog's own key pressed on its own: after the dialog has been up a
+/// moment and not in a run of typing. Any other key closes the dialog and
+/// goes on to the pane.
+#[derive(Debug, Clone, Copy)]
+pub struct Unasked {
+    shown: Instant,
+    last: Option<Instant>,
+}
+
+impl Unasked {
+    /// How long after the dialog appears keys are still typing begun
+    /// before it.
+    pub const SETTLE: Duration = Duration::from_millis(1000);
+
+    /// Keys closer together than this are typing, not an answer.
+    pub const PAUSE: Duration = Duration::from_millis(500);
+
+    pub fn new(shown: Instant) -> Self {
+        Self { shown, last: None }
+    }
+
+    /// Whether `chord`, which a read made `at` brought, answers the dialog
+    /// whose keys are `keys`; if not, it is the pane's.
+    pub fn answers(&mut self, chord: &twyx_core::keys::Chord, keys: &[char], at: Instant) -> bool {
+        use twyx_core::keys::Key;
+        let typing = at < self.shown + Self::SETTLE
+            || self
+                .last
+                .is_some_and(|last| at.saturating_duration_since(last) < Self::PAUSE);
+        self.last = Some(at);
+        if chord.ctrl || chord.alt {
+            return false;
+        }
+        match chord.key {
+            Key::Escape => true,
+            Key::Char(ch) => !typing && keys.contains(&ch),
+            _ => false,
+        }
     }
 }
 
@@ -403,6 +461,15 @@ mod tests {
         held.pressed(g, Modifiers::empty(), Route::Once, start);
         let again = start + Duration::from_millis(150);
         assert_eq!(held.next(&kitty(g, KeyKind::Press), again), Next::Press);
+        // A double tap of the prefix, however fast, sends it to the pane.
+        for gap in [10, 30, 60] {
+            let mut held = Held::default();
+            held.pressed(g, Modifiers::CTRL, Route::Once, start);
+            let mut prefix = kitty(g, KeyKind::Press);
+            prefix.mods = Modifiers::CTRL;
+            let again = start + Duration::from_millis(gap);
+            assert_eq!(held.next(&prefix, again), Next::Press, "{gap} ms");
+        }
     }
 
     #[test]
@@ -452,6 +519,30 @@ mod tests {
                 held.pressed(code, Modifiers::empty(), route, at);
             }
         }
+    }
+
+    #[test]
+    fn typing_never_answers_a_question_twyx_asked_unbidden() {
+        use twyx_core::keys::Chord;
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let y: Chord = "y".parse().expect("a key");
+        // Typed as twyx starts.
+        assert!(!Unasked::new(start).answers(&y, &['y'], at(200)));
+        // The `y` of `echo hey`, typed at a person's pace later on.
+        let mut unasked = Unasked::new(start);
+        for (n, ch) in "echo hey".chars().enumerate() {
+            let key = Chord::plain(twyx_core::keys::Key::Char(ch));
+            let ms = 3000 + 150 * n as u64;
+            assert!(!unasked.answers(&key, &['y'], at(ms)), "{ch}");
+        }
+        // Any key but the answer is the pane's.
+        let e: Chord = "e".parse().expect("a key");
+        assert!(!Unasked::new(start).answers(&e, &['y'], at(3000)));
+        // `y` on its own once the dialog is up, and `esc` any time, answer.
+        assert!(Unasked::new(start).answers(&y, &['y'], at(3000)));
+        let esc: Chord = "esc".parse().expect("a key");
+        assert!(Unasked::new(start).answers(&esc, &['y'], at(10)));
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //!
 //! Every key goes to the focused pane except the prefix. The prefix opens
 //! command mode for one key; a mode key there opens a sticky mode, which
-//! stays until Esc. The prefix twice sends the prefix to the pane.
+//! stays until Esc or a key that makes, closes or names something. The
+//! prefix twice sends the prefix to the pane.
 
 use std::fmt;
 use std::str::FromStr;
@@ -422,6 +423,29 @@ impl Command {
             Command::SetupWorktree => "set up".to_owned(),
             Command::OpenProject => "open project".to_owned(),
         }
+    }
+
+    /// Whether a sticky mode closes after this command, as Zellij's do:
+    /// it makes, closes, names or shows something, and nobody presses it
+    /// twice in a row. Moving the focus, resizing and the copy motions
+    /// stay.
+    pub fn ends_mode(self) -> bool {
+        matches!(
+            self,
+            Command::SplitRight
+                | Command::SplitDown
+                | Command::NewStacked
+                | Command::NewFloating
+                | Command::NewTab
+                | Command::ClosePane
+                | Command::CloseTab
+                | Command::RenameTab
+                | Command::RunAgain
+                | Command::Resume
+                | Command::ToggleFloating
+                | Command::ToggleZoom
+                | Command::GoToTab(_)
+        )
     }
 
     /// Every command, in the order the palette lists them.
@@ -900,8 +924,11 @@ impl Keymap {
                         Outcome::Consumed
                     }
                     Some(command) => {
-                        // Command mode lasts one key; the sticky modes stay.
-                        if mode == Mode::Command {
+                        // Command mode lasts one key. The sticky modes stay
+                        // for keys pressed again and again, and close after
+                        // one that makes, closes or names something, so the
+                        // next keys typed reach the new pane.
+                        if mode == Mode::Command || command.ends_mode() {
                             self.mode = Mode::Normal;
                         }
                         Outcome::Run(command)
@@ -972,6 +999,56 @@ mod tests {
                 Outcome::ToPane
             ]
         );
+    }
+
+    #[test]
+    fn a_sticky_mode_closes_after_a_key_that_makes_or_closes_something() {
+        // Typing right after a split or a new tab reaches the new pane;
+        // `x` and `r` in the words typed run nothing.
+        let mut keymap = Keymap::default();
+        assert_eq!(
+            press(&mut keymap, "ctrl-g p d l x"),
+            [
+                Outcome::Consumed,
+                Outcome::Consumed,
+                Outcome::Run(Command::SplitDown),
+                Outcome::ToPane,
+                Outcome::ToPane
+            ]
+        );
+        assert_eq!(
+            press(&mut keymap, "ctrl-g t n x r"),
+            [
+                Outcome::Consumed,
+                Outcome::Consumed,
+                Outcome::Run(Command::NewTab),
+                Outcome::ToPane,
+                Outcome::ToPane
+            ]
+        );
+        for keys in [
+            "ctrl-g p x",
+            "ctrl-g p f",
+            "ctrl-g p z",
+            "ctrl-g t x",
+            "ctrl-g t r",
+            "ctrl-g t 2",
+            "ctrl-g f n",
+        ] {
+            press(&mut keymap, keys);
+            assert_eq!(keymap.mode(), Mode::Normal, "{keys}");
+        }
+        // Keys pressed again and again keep the mode.
+        for (keys, mode) in [
+            ("ctrl-g t l h l", Mode::Tab),
+            ("ctrl-g p j k", Mode::Pane),
+            ("ctrl-g r h h", Mode::Resize),
+            ("ctrl-g f h", Mode::Floating),
+        ] {
+            press(&mut keymap, keys);
+            assert_eq!(keymap.mode(), mode, "{keys}");
+            press(&mut keymap, "esc");
+        }
     }
 
     #[test]
