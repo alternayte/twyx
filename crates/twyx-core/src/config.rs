@@ -535,6 +535,9 @@ mod tests {
             keymap.press(Chord::plain(Key::Char('v'))),
             Outcome::Run(Command::SplitRight)
         );
+        // A split closes pane mode; open it again.
+        keymap.press(Chord::ctrl(Key::Char('a')));
+        keymap.press(Chord::plain(Key::Char('p')));
         assert_eq!(
             keymap.press(Chord::plain(Key::Char('r'))),
             Outcome::Consumed

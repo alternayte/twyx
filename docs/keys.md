@@ -3,7 +3,7 @@
 Every key goes to the focused pane, except the prefix. The prefix is `ctrl-g`.
 
 - The prefix opens command mode for one key.
-- In command mode, a mode key opens a sticky mode. A sticky mode stays open until you press `esc`.
+- In command mode, a mode key opens a sticky mode. A sticky mode stays open for keys you press again and again, such as moving the focus or resizing, until you press `esc`. A key that makes, closes or names something, such as a split, a new tab, closing a pane, renaming a tab, zoom, float or going to a tab, closes the mode, as in Zellij, so what you type next reaches the pane.
 - The prefix in a sticky mode goes back to command mode.
 - The prefix twice sends the prefix to the pane.
 - A key with no binding in a mode does nothing.
