@@ -211,6 +211,8 @@ pub struct Daemon {
     pub(crate) ticks: u64,
     /// When each leaf last had its lost shell started again.
     pub(crate) revived: crate::revive::Revived,
+    /// Shells whose holder vanished, and when each starts again.
+    pub(crate) revive_due: BTreeMap<PaneId, std::time::Instant>,
     /// The panes last told they have focus.
     pub(crate) focused: std::collections::BTreeSet<PaneId>,
     /// Whether the input just handled changed what is written or shown
@@ -283,6 +285,7 @@ pub fn run(paths: Paths) -> Result<()> {
         busy: crate::adoption::Busy::default(),
         ticks: 0,
         revived: BTreeMap::new(),
+        revive_due: BTreeMap::new(),
         focused: std::collections::BTreeSet::new(),
         input_changed: false,
         legacy: Vec::new(),
@@ -641,6 +644,7 @@ impl Daemon {
                     self.check_deadlines();
                     self.retry_busy();
                     self.kill_overdue();
+                    self.revive_due_shells();
                     self.look_for_directories();
                     self.ticks += 1;
                     if self.ticks.is_multiple_of(60) {
@@ -1366,17 +1370,25 @@ impl Daemon {
             self.pane_ended(pane);
             self.check_gone(pane);
             self.ship_gone(pane);
-            // A shell comes back in its leaf, its output above.
-            if self.revive(pane, false) {
+            // A shell comes back in its leaf, its output above, after a
+            // moment.
+            if self.revivable(pane) {
+                self.revive_later(pane);
+                self.broadcast_pane(pane);
                 return;
             }
-            // A holder that went without an exit status crashed or was killed.
-            if self.panes.contains_key(&pane) {
-                self.raise(pane, twyx_core::inbox::Reason::Failed);
-            }
-            self.broadcast_pane(pane);
-            self.loop_lost(pane);
+            self.lost_for_good(pane);
         }
+    }
+
+    /// A pane whose holder went without an exit status, and that does not
+    /// come back by itself: it crashed or was killed.
+    pub(crate) fn lost_for_good(&mut self, pane: PaneId) {
+        if self.panes.contains_key(&pane) {
+            self.raise(pane, twyx_core::inbox::Reason::Failed);
+        }
+        self.broadcast_pane(pane);
+        self.loop_lost(pane);
     }
 
     fn signal(&mut self, pane: PaneId, signal: twyx_protocol::holder::Signal) {

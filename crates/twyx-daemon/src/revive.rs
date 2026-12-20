@@ -37,23 +37,27 @@ impl Daemon {
         }
     }
 
-    /// Starts a lost shell pane again in its leaf. False when the pane is
-    /// not one that comes back by itself.
-    pub(crate) fn revive(&mut self, pane: PaneId, at_start: bool) -> bool {
+    /// Whether a lost pane is a shell that comes back by itself: it has a
+    /// leaf, no agent session to resume, and its leaf has not just had its
+    /// shell started again.
+    pub(crate) fn revivable(&self, pane: PaneId) -> bool {
         let Some(entry) = self.panes.get(&pane) else {
             return false;
         };
         if entry.launch != Launch::Shell || self.resume_argv(pane).is_some() {
             return false;
         }
-        let Some((_, leaf)) = self.leaf_of(pane) else {
-            return false;
-        };
-        if self
-            .revived
-            .get(&leaf.id)
-            .is_some_and(|last| last.elapsed() < tuning::SHELL_REVIVE_GAP)
-        {
+        self.leaf_of(pane).is_some_and(|(_, leaf)| {
+            self.revived
+                .get(&leaf.id)
+                .is_none_or(|last| last.elapsed() >= tuning::SHELL_REVIVE_GAP)
+        })
+    }
+
+    /// Starts a lost shell pane again in its leaf. False when the pane is
+    /// not one that comes back by itself.
+    pub(crate) fn revive(&mut self, pane: PaneId, at_start: bool) -> bool {
+        if !self.revivable(pane) {
             return false;
         }
         let directory = self.revive_directory(pane);
@@ -76,6 +80,38 @@ impl Daemon {
         }
         self.broadcast_workspace();
         true
+    }
+
+    /// A shell whose holder vanished while the daemon ran comes back after
+    /// [`tuning::SHELL_CRASH_REVIVE_DELAY`]. When the whole system is going
+    /// down, the daemon ends in that time too, and the shell's history is
+    /// left for the next start, rather than given to a holder that dies
+    /// before it writes it.
+    pub(crate) fn revive_later(&mut self, pane: PaneId) {
+        self.revive_due
+            .insert(pane, Instant::now() + tuning::SHELL_CRASH_REVIVE_DELAY);
+    }
+
+    /// Starts again each shell whose wait is over. One that cannot start
+    /// is shown as lost.
+    pub(crate) fn revive_due_shells(&mut self) {
+        let now = Instant::now();
+        let due: Vec<PaneId> = self
+            .revive_due
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .map(|(pane, _)| *pane)
+            .collect();
+        for pane in due {
+            self.revive_due.remove(&pane);
+            let lost = self
+                .panes
+                .get(&pane)
+                .is_some_and(|entry| entry.state == PaneState::Lost && entry.link.is_none());
+            if lost && !self.revive(pane, false) && self.panes.contains_key(&pane) {
+                self.lost_for_good(pane);
+            }
+        }
     }
 
     /// The directory a lost shell starts again in: the one it was last seen
