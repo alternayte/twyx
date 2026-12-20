@@ -442,7 +442,6 @@ fn run(
     let mut follow = Follow::default();
     let mut panes: HashMap<u64, PaneInfo> = HashMap::new();
     let mut views: HashMap<u64, View> = HashMap::new();
-    let mut title = String::new();
     let mut client_id = daemon.hello.client;
     let known = |panes: &mut HashMap<u64, PaneInfo>, hello: &[PaneInfo]| {
         *panes = hello.iter().map(|info| (info.pane, info.clone())).collect();
@@ -825,10 +824,7 @@ fn run(
                 .and_then(|pane| views.get(&pane))
                 .map(|view| view.title.clone())
                 .unwrap_or_default();
-            if focused_title != title {
-                title = focused_title;
-                screen.set_title(&title)?;
-            }
+            screen.set_title(&focused_title)?;
         }
 
         let woken = match from_terminal.pop_front() {
@@ -1351,6 +1347,12 @@ pub struct Screen {
     hung_up: bool,
     /// Whether a signal asked the client to end.
     leaving: bool,
+    /// The window title twyx last set; empty when it set none since it
+    /// took the terminal.
+    title: String,
+    /// The client took the terminal again on its own after a stop it made,
+    /// so the continue signal that follows has nothing left to do.
+    resumed: bool,
     /// How the terminal takes a notification, if it does.
     notice: Option<crate::notify::Form>,
 }
@@ -1424,6 +1426,8 @@ impl Screen {
             active: true,
             hung_up: false,
             leaving: false,
+            title: String::new(),
+            resumed: false,
             notice: crate::notify::Form::of(
                 answers.name.as_deref(),
                 std::env::var("TERM_PROGRAM").ok().as_deref(),
@@ -1441,9 +1445,24 @@ impl Screen {
         Out.write_all(bytes.as_bytes()).context("write")
     }
 
+    /// Sets the window title, when it is not the one twyx last set.
     fn set_title(&mut self, title: &str) -> Result<()> {
+        if self.title == title {
+            return Ok(());
+        }
+        self.title = title.to_owned();
         let title: String = title.chars().filter(|c| !c.is_control()).collect();
         write!(Out, "\x1b]2;{title}\x07").context("set the title")
+    }
+
+    /// Takes the terminal again after a stop: raw mode and the screen, the
+    /// whole frame, and the title and cursor shape, which the shell may
+    /// have changed in the meantime.
+    fn take_again(&mut self) -> Result<Option<Event>> {
+        terminal::resume(self.capabilities.kitty_keyboard).context("take the terminal again")?;
+        self.emitter.forget_terminal();
+        self.title.clear();
+        Ok(Some(Self::size_event()))
     }
 
     /// What a signal means for the client: an event to handle, or none.
@@ -1460,17 +1479,16 @@ impl Screen {
                 let _ = self.emitter.leave();
                 terminal::suspend();
                 terminal::stop_process();
-                // SIGCONT follows once the process continues.
-                Ok(None)
+                // The stop returns once the process continues, before the
+                // continue signal is handled: the terminal is taken again
+                // now, so no frame is drawn on the shell's screen first.
+                self.resumed = true;
+                self.take_again()
             }
-            Signal::Continue => {
-                // Whatever stopped the client, its shell may have put the
-                // terminal back: take it again and draw everything.
-                terminal::resume(self.capabilities.kitty_keyboard)
-                    .context("take the terminal again")?;
-                self.emitter.invalidate();
-                Ok(Some(Self::size_event()))
-            }
+            Signal::Continue if std::mem::take(&mut self.resumed) => Ok(None),
+            // A stop twyx did not see (SIGSTOP): its shell may have put the
+            // terminal back, so it is taken again and drawn whole.
+            Signal::Continue => self.take_again(),
         }
     }
 

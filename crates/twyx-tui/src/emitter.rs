@@ -105,6 +105,13 @@ impl<W: Write> Emitter<W> {
         self.shown = None;
     }
 
+    /// Forgets what the terminal shows and its cursor shape, after a stop
+    /// twyx may not have seen: the next draw sends both whole.
+    pub fn forget_terminal(&mut self) {
+        self.shown = None;
+        self.shape = None;
+    }
+
     pub fn writer(&self) -> &W {
         &self.out
     }
