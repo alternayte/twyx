@@ -157,6 +157,7 @@ pub fn run(
         dirty: true,
         last_frame: Instant::now(),
         held: None,
+        sync: SyncSplitter::default(),
         exited: None,
         ending: None,
         closed: false,
@@ -189,6 +190,8 @@ struct Core<'a> {
     last_frame: Instant,
     /// When the pane's hold on its screen began, as this thread first saw it.
     held: Option<Instant>,
+    /// Finds each end of a hold in the output, also one split across reads.
+    sync: SyncSplitter,
     exited: Option<ExitState>,
     /// The child's exit, held until the pty has given its last output.
     ending: Option<(ExitState, Instant)>,
@@ -384,9 +387,17 @@ impl Core<'_> {
 
     /// Feeds output to the engine a piece at a time, each ending where the
     /// pane ended a hold on its screen, so a finished frame can go out
-    /// between two held redraws in one read.
+    /// between two held redraws in one read. History takes the read whole,
+    /// as one record.
     fn parse(&mut self, bytes: &[u8]) {
-        for piece in sync_pieces(bytes) {
+        if let Some(history) = &mut self.history {
+            history.output(bytes);
+        }
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let end = self.sync.next_end(rest);
+            let (piece, after) = rest.split_at(end);
+            rest = after;
             self.output(piece);
             self.dirty = true;
             self.publish_due(Instant::now());
@@ -558,9 +569,6 @@ impl Core<'_> {
     fn output(&mut self, bytes: &[u8]) {
         self.watch.changed = true;
         self.watch.output = Instant::now();
-        if let Some(history) = &mut self.history {
-            history.output(bytes);
-        }
         for signal in self.scanner.scan(bytes) {
             let signal = match signal {
                 PaneSignal::Notification { title, body } => Signal::Notification {
@@ -747,18 +755,39 @@ pub fn build_id() -> String {
     twyx_protocol::BUILD_ID.to_owned()
 }
 
-/// Splits output just after each end of synchronized output.
-fn sync_pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let mut rest = bytes;
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
+/// Finds where output is split: just after each end of synchronized
+/// output, also one that a read cut in two.
+#[derive(Debug, Default)]
+struct SyncSplitter {
+    /// How much of `SYNC_END` the output seen so far ends with.
+    matched: usize,
+}
+
+impl SyncSplitter {
+    /// The length of the next piece of `bytes`: up to and including the
+    /// next end of synchronized output, or all of it when none ends there.
+    fn next_end(&mut self, bytes: &[u8]) -> usize {
+        let rest = &SYNC_END[self.matched..];
+        if self.matched > 0 {
+            if bytes.starts_with(rest) {
+                self.matched = 0;
+                return rest.len();
+            }
+            if rest.starts_with(bytes) {
+                self.matched += bytes.len();
+                return bytes.len();
+            }
         }
-        let end = find(rest, SYNC_END).map_or(rest.len(), |at| at + SYNC_END.len());
-        let (piece, after) = rest.split_at(end);
-        rest = after;
-        Some(piece)
-    })
+        if let Some(at) = find(bytes, SYNC_END) {
+            self.matched = 0;
+            return at + SYNC_END.len();
+        }
+        self.matched = (1..SYNC_END.len())
+            .rev()
+            .find(|len| bytes.ends_with(&SYNC_END[..*len]))
+            .unwrap_or(0);
+        bytes.len()
+    }
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -942,19 +971,74 @@ fn serve_daemon(stream: UnixStream, events: Sender<Event>) {
 mod tests {
     use super::*;
 
+    /// The pieces each read is split into, in order.
+    fn pieces<'a>(splitter: &mut SyncSplitter, reads: &[&'a [u8]]) -> Vec<&'a [u8]> {
+        let mut pieces = Vec::new();
+        for read in reads {
+            let mut rest = *read;
+            while !rest.is_empty() {
+                let (piece, after) = rest.split_at(splitter.next_end(rest));
+                pieces.push(piece);
+                rest = after;
+            }
+        }
+        pieces
+    }
+
     #[test]
     fn output_splits_just_after_each_end_of_synchronized_output() {
+        let mut splitter = SyncSplitter::default();
         let bytes = b"a\x1b[?2026hb\x1b[?2026lc\x1b[?2026hd\x1b[?2026l";
-        let pieces: Vec<&[u8]> = sync_pieces(bytes).collect();
         assert_eq!(
-            pieces,
+            pieces(&mut splitter, &[bytes]),
             [
                 &b"a\x1b[?2026hb\x1b[?2026l"[..],
                 &b"c\x1b[?2026hd\x1b[?2026l"[..],
             ]
         );
-        let plain: Vec<&[u8]> = sync_pieces(b"\x1b[1mno hold").collect();
-        assert_eq!(plain, [&b"\x1b[1mno hold"[..]]);
-        assert_eq!(sync_pieces(b"").count(), 0);
+        assert_eq!(
+            pieces(&mut splitter, &[b"\x1b[1mno hold"]),
+            [&b"\x1b[1mno hold"[..]]
+        );
+        assert!(pieces(&mut splitter, &[b""]).is_empty());
+    }
+
+    #[test]
+    fn an_end_of_synchronized_output_cut_by_a_read_still_splits() {
+        let mut splitter = SyncSplitter::default();
+        assert_eq!(
+            pieces(
+                &mut splitter,
+                &[b"a\x1b[?2026hb\x1b[?20", b"26l\x1b[?2026hc"]
+            ),
+            [
+                &b"a\x1b[?2026hb\x1b[?20"[..],
+                &b"26l"[..],
+                &b"\x1b[?2026hc"[..],
+            ]
+        );
+
+        // Cut more than once, down to a byte a read.
+        let mut splitter = SyncSplitter::default();
+        assert_eq!(
+            pieces(&mut splitter, &[b"x\x1b", b"[?", b"2", b"026", b"ly"]),
+            [
+                &b"x\x1b"[..],
+                &b"[?"[..],
+                &b"2"[..],
+                &b"026"[..],
+                &b"l"[..],
+                &b"y"[..],
+            ]
+        );
+
+        // A start of the sequence that the next read does not finish is
+        // forgotten.
+        let mut splitter = SyncSplitter::default();
+        assert_eq!(
+            pieces(&mut splitter, &[b"x\x1b[?20", b"25lz"]),
+            [&b"x\x1b[?20"[..], &b"25lz"[..]]
+        );
+        assert_eq!(splitter.matched, 0);
     }
 }
