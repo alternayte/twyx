@@ -938,13 +938,21 @@ command = "sleep 30"
     assert_eq!(slow.outcome, Some(Outcome::TimedOut));
     assert!(started.elapsed() < Duration::from_secs(10));
     let pid = std::fs::read_to_string(main.parent().unwrap().join("slow.pid")).unwrap();
-    let alive = Command::new("kill")
-        .args(["-0", pid.trim()])
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success();
-    assert!(!alive, "the timeout killed the whole process group");
+    // The killed background sleep is orphaned to init, which may take its
+    // time to reap it: a zombie is dead.
+    let running = || {
+        let stat = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&stat.stdout);
+        !stat.trim().is_empty() && !stat.trim_start().starts_with('Z')
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!running(), "the timeout killed the whole process group");
 
     client
         .send(&ToDaemon::RunCheck {
