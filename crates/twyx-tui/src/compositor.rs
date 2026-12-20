@@ -756,6 +756,7 @@ mod tests {
             rows: cells,
             links: Vec::new(),
             scrollback: 0,
+            viewport: twyx_protocol::grid::Viewport::default(),
         });
         view
     }
@@ -992,6 +993,7 @@ mod tests {
                 changed: vec![twyx_protocol::grid::RowUpdate { row: 0, cells }],
                 links: Vec::new(),
                 scrollback: 0,
+                viewport: twyx_protocol::grid::Viewport::default(),
             });
             view
         };

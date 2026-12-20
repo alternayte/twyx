@@ -10,7 +10,7 @@ use twyx_core::keys::CopyMotion;
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 1;
-pub const MINOR: u16 = 6;
+pub const MINOR: u16 = 7;
 
 /// Sent by the daemon when it connects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +132,14 @@ pub enum ToHolder {
     },
     /// The paper and ink a program in the pane reads. Since minor 5.
     Colours(PaneColours),
+    /// Scrolls the viewport through the pane's history by lines, up when
+    /// negative, without copy mode; in copy mode it is copy mode's scroll.
+    /// The next key or paste brings the viewport back to the live screen,
+    /// and output that arrives meanwhile leaves it where it is. Frames say
+    /// where it is in their [`crate::grid::Viewport`]. Since minor 7.
+    Scroll {
+        lines: i32,
+    },
 }
 
 /// A client's paper and ink, as red, green and blue.

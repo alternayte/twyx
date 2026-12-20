@@ -22,6 +22,7 @@ use twyx_core::keys::CopyMotion;
 use twyx_core::theme::Rgb;
 use twyx_protocol::grid::{
     Attrs, Cell, Colour, Cursor, CursorShape, Modes, MouseEncoding, MouseMode, Row, Underline,
+    Viewport,
 };
 use twyx_protocol::holder::CopyAction;
 
@@ -220,6 +221,7 @@ impl Ghostty {
             modes: Modes::default(),
             title: String::new(),
             scrollback: 0,
+            viewport: Viewport::default(),
             links: Vec::new(),
         }
     }
@@ -367,8 +369,83 @@ impl Ghostty {
             modes: self.modes(),
             title: String::from_utf8_lossy(self.term.title().unwrap_or_default()).into_owned(),
             scrollback: self.term.scrollback_rows().unwrap_or(0) as u32,
+            viewport: self.viewport(),
             links: self.links.take_used(),
         }
+    }
+
+    /// The live screen, wherever the viewport is: what the pane's program
+    /// shows, for reading the screen as an agent's rules or a tail do.
+    pub fn live_view(&mut self) -> View {
+        let Some(offset) = self.scrolled_to() else {
+            return self.view();
+        };
+        self.term.scroll_viewport(ScrollViewport::Bottom);
+        let view = self.view();
+        // The scrollbar's offset is the row space `Row` scrolls to.
+        self.term
+            .scroll_viewport(ScrollViewport::Row(offset as usize));
+        view
+    }
+
+    /// Where the viewport is in the history, and how the wheel scrolls it.
+    pub fn viewport(&self) -> Viewport {
+        let up = match (self.scrolled_to(), self.term.scrollbar()) {
+            (Some(_), Ok(bar)) => bar.total.saturating_sub(bar.offset + bar.len),
+            _ => 0,
+        };
+        Viewport {
+            up: u32::try_from(up).unwrap_or(u32::MAX),
+            alternate_scroll: self.term.mode(Mode::ALT_SCROLL).unwrap_or(true),
+        }
+    }
+
+    /// The viewport's first row, counted from the oldest line of history,
+    /// while it is scrolled up from the live screen.
+    fn scrolled_to(&self) -> Option<u64> {
+        if self.term.viewport_active().unwrap_or(true) {
+            return None;
+        }
+        self.term.scrollbar().ok().map(|bar| bar.offset)
+    }
+
+    /// Whether the viewport is scrolled up from the live screen.
+    pub fn scrolled(&self) -> bool {
+        self.scrolled_to().is_some()
+    }
+
+    /// Scrolls the viewport through the history by lines, up when negative,
+    /// and stays out of copy mode; in copy mode it is copy mode's scroll.
+    /// Returns whether the viewport moved: at the bottom, or on the
+    /// alternate screen, which keeps no history, scrolling down does
+    /// nothing.
+    pub fn scroll(&mut self, lines: i32) -> bool {
+        if self.copy.is_some() {
+            self.copy(CopyAction::Scroll(lines));
+            return true;
+        }
+        if lines == 0 || (lines > 0 && !self.scrolled()) {
+            return false;
+        }
+        let before = self.term.scrollbar().ok().map(|bar| bar.offset);
+        self.term
+            .scroll_viewport(ScrollViewport::Delta(lines as isize));
+        if !self.scrolled() {
+            // Down to the live screen: the viewport follows it again.
+            self.term.scroll_viewport(ScrollViewport::Bottom);
+        }
+        self.term.scrollbar().ok().map(|bar| bar.offset) != before
+    }
+
+    /// Brings a scrolled viewport back to the live screen, as a key typed
+    /// into the pane does. Copy mode keeps its own viewport. Returns
+    /// whether it moved.
+    pub fn snap(&mut self) -> bool {
+        if self.copy.is_some() || !self.scrolled() {
+            return false;
+        }
+        self.term.scroll_viewport(ScrollViewport::Bottom);
+        true
     }
 
     pub fn modes(&self) -> Modes {
@@ -1128,6 +1205,89 @@ mod tests {
         assert!(engine.view().cursor.visible);
         engine.term.scroll_viewport(ScrollViewport::Delta(-5));
         assert!(!engine.view().cursor.visible);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_viewport_into_history_without_copy_mode() {
+        let mut engine = scrolled();
+        assert_eq!(engine.viewport().up, 0);
+        assert!(!engine.scroll(3), "down at the bottom does nothing");
+        assert!(engine.scroll(-3));
+        assert!(!engine.in_copy_mode());
+        let view = engine.view();
+        assert_eq!(view.viewport.up, 3);
+        // The screen showed lines 17 to 20 above an empty line; three lines
+        // up, line 14 is on top.
+        assert_eq!(text_of(&view.rows[0]).trim_end(), "line 14 word");
+        assert!(
+            !view.cursor.visible,
+            "the live cursor is below the viewport"
+        );
+        assert!(engine.scroll(2));
+        assert_eq!(engine.viewport().up, 1);
+        assert!(engine.scroll(3), "down past the bottom stops there");
+        assert_eq!(engine.viewport().up, 0);
+        assert!(!engine.scrolled());
+        assert!(!engine.scroll(3));
+    }
+
+    #[test]
+    fn output_leaves_a_scrolled_viewport_on_its_text() {
+        let mut engine = scrolled();
+        engine.scroll(-6);
+        let top = text_of(&engine.view().rows[0]);
+        for n in 21..=24 {
+            engine.advance(format!("line {n:02} word\r\n").as_bytes());
+        }
+        let view = engine.view();
+        assert_eq!(
+            text_of(&view.rows[0]),
+            top,
+            "the viewport stays on its text"
+        );
+        assert_eq!(view.viewport.up, 10);
+    }
+
+    #[test]
+    fn a_key_snaps_the_viewport_back_unless_copy_mode_holds_it() {
+        let mut engine = scrolled();
+        assert!(!engine.snap(), "nothing to snap at the bottom");
+        engine.scroll(-4);
+        assert!(engine.snap());
+        assert_eq!(engine.viewport().up, 0);
+        assert!(engine.view().cursor.visible);
+
+        engine.copy(CopyAction::Enter);
+        engine.copy(CopyAction::Move(CopyMotion::PageUp));
+        let up = engine.viewport().up;
+        assert!(up > 0);
+        assert!(!engine.snap(), "copy mode keeps its viewport");
+        assert_eq!(engine.viewport().up, up);
+        engine.copy(CopyAction::Exit);
+        assert_eq!(engine.viewport().up, 0);
+    }
+
+    #[test]
+    fn the_live_view_shows_the_screen_and_keeps_the_viewport() {
+        let mut engine = scrolled();
+        let live = engine.view().rows;
+        engine.scroll(-8);
+        assert_ne!(engine.view().rows, live);
+        assert_eq!(engine.live_view().rows, live);
+        assert_eq!(engine.viewport().up, 8);
+    }
+
+    #[test]
+    fn the_alternate_screen_has_no_history_to_scroll_and_reports_alternate_scroll() {
+        let mut engine = scrolled();
+        assert!(engine.viewport().alternate_scroll, "on by default");
+        engine.advance(b"\x1b[?1049h");
+        assert!(!engine.scroll(-3));
+        assert_eq!(engine.viewport().up, 0);
+        engine.advance(b"\x1b[?1007l");
+        assert!(!engine.viewport().alternate_scroll);
+        engine.advance(b"\x1b[?1007h");
+        assert!(engine.viewport().alternate_scroll);
     }
 
     #[test]

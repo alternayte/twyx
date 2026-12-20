@@ -213,15 +213,39 @@ pub struct Screen {
     pub title: String,
 }
 
+/// Where a pane's viewport is in its history, and how the wheel scrolls
+/// it. A body carries it after the cursor's full shape, since holder
+/// protocol minor 7; a body from an older holder ends before it and reads
+/// as the default, a viewport at the bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Viewport {
+    /// Lines the viewport is scrolled up from the live screen; zero at the
+    /// bottom.
+    pub up: u32,
+    /// Alternate scroll (DECSET 1007): on the alternate screen the wheel
+    /// sends the pane arrow keys. On unless the pane turned it off.
+    pub alternate_scroll: bool,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            up: 0,
+            alternate_scroll: true,
+        }
+    }
+}
+
 /// What a holder publishes after output settles.
 ///
 /// The daemon relays a body to every client undecoded, whatever build the
 /// client is, and a postcard decoder reads the fields it knows and ignores
 /// what follows them. So a body only ever grows at its end: after the
-/// fields comes the cursor's full shape, since holder protocol minor 6. A
-/// client from before reads the steady shape in the screen; a body from an
-/// older holder ends early and keeps that shape. Anything added later goes
-/// after the shape and is read the same way.
+/// fields comes the cursor's full shape, since holder protocol minor 6,
+/// then the [`Viewport`], since minor 7. A client from before reads the
+/// steady shape in the screen; a body from an older holder ends early and
+/// keeps that shape and a viewport at the bottom. Anything added later goes
+/// after the viewport and is read the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub seq: u64,
@@ -230,8 +254,9 @@ pub struct Frame {
     pub changed: Vec<RowUpdate>,
     /// Link targets first named by this frame.
     pub links: Vec<(u32, String)>,
-    /// Lines kept above the top of the viewport.
+    /// Lines of history kept above the live screen.
     pub scrollback: u32,
+    pub viewport: Viewport,
 }
 
 /// A complete screen, for a consumer that fell behind. Its body grows at
@@ -243,6 +268,7 @@ pub struct Snapshot {
     pub rows: Vec<Row>,
     pub links: Vec<(u32, String)>,
     pub scrollback: u32,
+    pub viewport: Viewport,
 }
 
 /// The fields of a frame body as protocol 1.0 has them.
@@ -254,6 +280,8 @@ struct FrameFields {
     changed: Vec<RowUpdate>,
     links: Vec<(u32, String)>,
     scrollback: u32,
+    #[serde(skip)]
+    viewport: Viewport,
 }
 
 /// The fields of a snapshot body as protocol 1.0 has them.
@@ -265,12 +293,16 @@ struct SnapshotFields {
     rows: Vec<Row>,
     links: Vec<(u32, String)>,
     scrollback: u32,
+    #[serde(skip)]
+    viewport: Viewport,
 }
 
 /// A body whose fields are followed by what later minors added.
 trait Body: Sized {
     fn cursor(&mut self) -> &mut Cursor;
     fn shape(&self) -> CursorShape;
+    fn viewport(&self) -> Viewport;
+    fn set_viewport(&mut self, viewport: Viewport);
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
     fn deserialize_fields<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
 }
@@ -281,6 +313,12 @@ impl Body for Frame {
     }
     fn shape(&self) -> CursorShape {
         self.screen.cursor.shape
+    }
+    fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+    fn set_viewport(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
     }
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         FrameFields::serialize(self, serializer)
@@ -296,6 +334,12 @@ impl Body for Snapshot {
     }
     fn shape(&self) -> CursorShape {
         self.screen.cursor.shape
+    }
+    fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+    fn set_viewport(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
     }
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         SnapshotFields::serialize(self, serializer)
@@ -322,9 +366,10 @@ impl<'de, T: Body> Deserialize<'de> for Owned<T> {
 }
 
 fn serialize_body<T: Body, S: Serializer>(body: &T, serializer: S) -> Result<S::Ok, S::Error> {
-    let mut tuple = serializer.serialize_tuple(2)?;
+    let mut tuple = serializer.serialize_tuple(3)?;
     tuple.serialize_element(&Fields(body))?;
     tuple.serialize_element(&body.shape())?;
+    tuple.serialize_element(&body.viewport())?;
     tuple.end()
 }
 
@@ -345,13 +390,17 @@ impl<'de, T: Body> Visitor<'de> for BodyVisitor<T> {
         // postcard reports as an error, not as the end of the sequence.
         if let Ok(Some(shape)) = seq.next_element::<CursorShape>() {
             body.cursor().shape = shape;
+            // So does a body from a holder before minor 7, after the shape.
+            if let Ok(Some(viewport)) = seq.next_element::<Viewport>() {
+                body.set_viewport(viewport);
+            }
         }
         Ok(body)
     }
 }
 
 fn deserialize_body<'de, T: Body, D: Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
-    deserializer.deserialize_tuple(2, BodyVisitor(PhantomData))
+    deserializer.deserialize_tuple(3, BodyVisitor(PhantomData))
 }
 
 impl Serialize for Frame {
@@ -457,6 +506,7 @@ mod tests {
             }],
             links: vec![(1, "https://example.com".to_owned())],
             scrollback: 9,
+            viewport: Viewport::default(),
         }
     }
 
@@ -469,6 +519,7 @@ mod tests {
             }],
             links: Vec::new(),
             scrollback: 2,
+            viewport: Viewport::default(),
         }
     }
 
@@ -575,5 +626,47 @@ mod tests {
             wire::decode_body::<Frame>(&body).expect("decode"),
             frame(CursorShape::BlinkingBeam)
         );
+    }
+
+    /// A body as a holder of minor 6 writes it: the fields and the shape.
+    #[derive(Serialize)]
+    struct Minor6<'a>(#[serde(serialize_with = "fields")] &'a Frame, CursorShape);
+
+    fn fields<S: Serializer>(frame: &&Frame, serializer: S) -> Result<S::Ok, S::Error> {
+        frame.serialize_fields(serializer)
+    }
+
+    #[test]
+    fn a_body_carries_the_viewport_and_one_from_before_minor_7_is_at_the_bottom() {
+        let scrolled = Frame {
+            viewport: Viewport {
+                up: 120,
+                alternate_scroll: false,
+            },
+            ..frame(CursorShape::Beam)
+        };
+        let body = wire::encode_body(&scrolled).expect("encode");
+        assert_eq!(wire::decode_body::<Frame>(&body).expect("decode"), scrolled);
+        // A client from before minor 7 reads the body up to the shape.
+        let read: OldFrame = wire::decode_body(&body).expect("an old client reads it");
+        assert_eq!((read.seq, read.scrollback), (3, 9));
+        let snapshot = Snapshot {
+            viewport: scrolled.viewport,
+            ..snapshot(CursorShape::Beam)
+        };
+        let body = wire::encode_body(&snapshot).expect("encode");
+        assert_eq!(
+            wire::decode_body::<Snapshot>(&body).expect("decode"),
+            snapshot
+        );
+
+        let body = wire::encode_body(&Minor6(&scrolled, CursorShape::Beam)).expect("encode");
+        let read = wire::decode_body::<Frame>(&body).expect("decode");
+        assert_eq!(read.viewport, Viewport::default());
+        assert!(
+            read.viewport.alternate_scroll,
+            "on unless the pane turned it off"
+        );
+        assert_eq!(read.screen.cursor.shape, CursorShape::Beam);
     }
 }

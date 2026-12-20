@@ -1,0 +1,117 @@
+//! The wheel's scrollback in a real holder: the viewport moves into history
+//! without copy mode, stays on its text while output comes, and comes back
+//! to the live screen when the user types, not for anything else.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+mod support;
+
+use std::thread;
+use std::time::Duration;
+
+use support::Pane;
+use twyx_protocol::holder::{CopyAction, ToHolder};
+use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, KeyKind, Modifiers};
+
+const COLS: u16 = 40;
+const ROWS: u16 = 10;
+
+/// A pane with two hundred numbered lines of history, then `cat`, which
+/// shows what is typed into it.
+fn numbered() -> Pane {
+    let dir = std::env::temp_dir();
+    let argv = ["sh", "-c", "seq 1 200; exec cat"]
+        .map(str::to_owned)
+        .to_vec();
+    let pane = Pane::start(argv, &dir, COLS, ROWS);
+    pane.wait_for("the numbers", || {
+        pane.text().iter().any(|line| line == "200")
+    });
+    pane
+}
+
+fn scroll(pane: &mut Pane, lines: i32, up: u32) {
+    pane.command(ToHolder::Scroll { lines });
+    pane.wait_for(&format!("the viewport {up} lines up"), || {
+        pane.viewport().up == up
+    });
+}
+
+/// Waits a while and says whether the viewport is still `up` lines up.
+fn stays(pane: &Pane, up: u32) -> bool {
+    thread::sleep(Duration::from_millis(300));
+    pane.viewport().up == up
+}
+
+#[test]
+fn typing_brings_a_scrolled_viewport_back_and_reaches_the_program() {
+    let mut pane = numbered();
+    scroll(&mut pane, -50, 50);
+    assert!(
+        !pane.text().iter().any(|line| line == "200"),
+        "the viewport shows history:\n{}",
+        pane.text().join("\n")
+    );
+    let cursor = pane.screen().expect("a screen").cursor;
+    assert!(!cursor.visible, "the live cursor is below the viewport");
+
+    // Focus reports and key releases leave the viewport where it is.
+    pane.send(InputEvent::Focus(true));
+    pane.send(InputEvent::Key(KeyEvent {
+        kind: KeyKind::Release,
+        ..KeyEvent::press(KeyCode::Char('q'), Modifiers::empty())
+    }));
+    assert!(stays(&pane, 50), "only typing moves the viewport");
+
+    pane.type_text("typed");
+    pane.wait_for("the viewport back at the bottom", || {
+        pane.viewport().up == 0
+    });
+    pane.wait_for("the keys in the program", || {
+        pane.text().iter().any(|line| line == "typed")
+    });
+
+    scroll(&mut pane, -5, 5);
+    pane.send(InputEvent::Paste("pasted".to_owned()));
+    pane.wait_for("a paste bringing it back", || pane.viewport().up == 0);
+    pane.wait_for("the paste in the program", || {
+        pane.text().iter().any(|line| line.ends_with("pasted"))
+    });
+}
+
+#[test]
+fn the_wheel_down_returns_to_the_live_screen_and_stops_there() {
+    let mut pane = numbered();
+    scroll(&mut pane, -6, 6);
+    scroll(&mut pane, 3, 3);
+    scroll(&mut pane, 30, 0);
+    assert!(pane.text().iter().any(|line| line == "200"));
+    assert!(pane.screen().expect("a screen").cursor.visible);
+    pane.command(ToHolder::Scroll { lines: 3 });
+    assert!(stays(&pane, 0));
+}
+
+#[test]
+fn a_daemon_that_goes_away_leaves_no_pane_scrolled_or_in_copy_mode() {
+    let mut pane = numbered();
+    scroll(&mut pane, -20, 20);
+    pane.reattach();
+    pane.wait_for("the next daemon sees the live screen", || {
+        pane.viewport().up == 0 && pane.text().iter().any(|line| line == "200")
+    });
+
+    pane.command(ToHolder::Copy(CopyAction::Enter));
+    for _ in 0..30 {
+        pane.command(ToHolder::Copy(CopyAction::Move(
+            twyx_core::keys::CopyMotion::Up,
+        )));
+    }
+    pane.wait_for("copy mode scrolled up", || pane.viewport().up > 0);
+    pane.reattach();
+    pane.wait_for("copy mode closed", || pane.viewport().up == 0);
+    // Out of copy mode, a key reaches the program again.
+    pane.type_text("after");
+    pane.wait_for("the keys in the program", || {
+        pane.text().iter().any(|line| line == "after")
+    });
+}

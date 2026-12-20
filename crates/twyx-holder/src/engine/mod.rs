@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use twyx_protocol::grid::{Cursor, Modes, Row};
+use twyx_protocol::grid::{Cursor, Modes, Row, Viewport};
 
 pub mod ghostty;
 
@@ -25,8 +25,10 @@ pub struct View {
     pub cursor: Cursor,
     pub modes: Modes,
     pub title: String,
-    /// Lines kept above the top of the viewport.
+    /// Lines of history kept above the live screen.
     pub scrollback: u32,
+    /// Where the viewport is in that history.
+    pub viewport: Viewport,
     /// The link targets the rows above refer to.
     pub links: Vec<(u32, String)>,
 }

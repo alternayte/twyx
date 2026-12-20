@@ -8,7 +8,7 @@ use std::io::Cursor as Bytes;
 
 use twyx_protocol::grid::{
     Attrs, Cell, Colour, Cursor, CursorShape, Frame, Modes, Row, RowUpdate, Screen, Snapshot,
-    Underline,
+    Underline, Viewport,
 };
 use twyx_protocol::holder::{ExitState, FromHolder, PromptMark, Signal, Welcome};
 use twyx_protocol::wire;
@@ -49,6 +49,7 @@ fn messages() -> Vec<FromHolder> {
         }],
         links: vec![(1, "https://example.com".to_owned())],
         scrollback: 12,
+        viewport: Viewport::default(),
     };
     let frame = Frame {
         seq: 8,
@@ -59,6 +60,7 @@ fn messages() -> Vec<FromHolder> {
         }],
         links: Vec::new(),
         scrollback: 13,
+        viewport: Viewport::default(),
     };
     vec![
         FromHolder::Welcome(Welcome {
