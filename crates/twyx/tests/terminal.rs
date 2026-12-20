@@ -240,7 +240,7 @@ fn kitty_flags_a_killed_client_left_are_cleared_for_the_shell() {
     // A terminal with one flag stack, where a client killed outright left
     // its entry: the next client clears it before it takes the screen,
     // and pops only its own on the way out.
-    let mut sandbox = Sandbox::new("terminal-stale-flags");
+    let mut sandbox = Sandbox::new("terminal-stale");
     sandbox.start();
     let mut outer = Outer::start_with_flags(&sandbox, Some(1));
     outer.wait_for(b"\x1b[>5u");
