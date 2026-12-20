@@ -442,6 +442,7 @@ impl Ghostty {
         Viewport {
             up: u32::try_from(up).unwrap_or(u32::MAX),
             alternate_scroll: self.term.mode(Mode::ALT_SCROLL).unwrap_or(true),
+            scrolls: true,
         }
     }
 

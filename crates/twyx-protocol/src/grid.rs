@@ -217,7 +217,7 @@ pub struct Screen {
 /// it. A body carries it after the cursor's full shape, since holder
 /// protocol minor 7; a body from an older holder ends before it and reads
 /// as the default, a viewport at the bottom.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Eq, Serialize, Deserialize)]
 pub struct Viewport {
     /// Lines the viewport is scrolled up from the live screen; zero at the
     /// bottom.
@@ -225,6 +225,19 @@ pub struct Viewport {
     /// Alternate scroll (DECSET 1007): on the alternate screen the wheel
     /// sends the pane arrow keys. On unless the pane turned it off.
     pub alternate_scroll: bool,
+    /// Whether the body carried a viewport at all, so its holder scrolls it
+    /// without copy mode. Not on the wire: set where a body is read, and
+    /// false for a body from a holder before minor 7, which a daemon
+    /// adopted after an upgrade.
+    #[serde(skip)]
+    pub scrolls: bool,
+}
+
+/// Equal on the wire: whether a body carried the viewport is not part of it.
+impl PartialEq for Viewport {
+    fn eq(&self, other: &Self) -> bool {
+        (self.up, self.alternate_scroll) == (other.up, other.alternate_scroll)
+    }
 }
 
 impl Default for Viewport {
@@ -232,6 +245,7 @@ impl Default for Viewport {
         Self {
             up: 0,
             alternate_scroll: true,
+            scrolls: false,
         }
     }
 }
@@ -392,7 +406,10 @@ impl<'de, T: Body> Visitor<'de> for BodyVisitor<T> {
             body.cursor().shape = shape;
             // So does a body from a holder before minor 7, after the shape.
             if let Ok(Some(viewport)) = seq.next_element::<Viewport>() {
-                body.set_viewport(viewport);
+                body.set_viewport(Viewport {
+                    scrolls: true,
+                    ..viewport
+                });
             }
         }
         Ok(body)
@@ -642,6 +659,7 @@ mod tests {
             viewport: Viewport {
                 up: 120,
                 alternate_scroll: false,
+                scrolls: true,
             },
             ..frame(CursorShape::Beam)
         };
@@ -663,6 +681,10 @@ mod tests {
         let body = wire::encode_body(&Minor6(&scrolled, CursorShape::Beam)).expect("encode");
         let read = wire::decode_body::<Frame>(&body).expect("decode");
         assert_eq!(read.viewport, Viewport::default());
+        assert!(
+            !read.viewport.scrolls,
+            "an older holder has no viewport to scroll"
+        );
         assert!(
             read.viewport.alternate_scroll,
             "on unless the pane turned it off"

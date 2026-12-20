@@ -94,6 +94,7 @@ impl Mouse {
             MouseEventKind::Drag(MouseButton::Left) => self.drag(scene, mouse, at),
             MouseEventKind::Up(MouseButton::Left) => self.release(scene, mouse),
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => self.wheel(scene, mouse),
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => self.sideways(scene, mouse),
             _ => to_focused(scene, mouse).into_iter().collect(),
         }
     }
@@ -249,6 +250,38 @@ impl Mouse {
         }
     }
 
+    /// A sideways wheel, which trackpads mix into vertical swipes: only a
+    /// program under the pointer that asked for the mouse gets it, and no
+    /// other pane moves.
+    fn sideways(&self, scene: &Scene<'_>, mouse: MouseEvent) -> Vec<Action> {
+        let placed = scene.placed();
+        let Some(target) = under(&placed, mouse.column, mouse.row).filter(|p| p.content) else {
+            return Vec::new();
+        };
+        let Some(pane) = target.leaf.terminal().map(|pane| pane.raw()) else {
+            return Vec::new();
+        };
+        let focused = Some(target.leaf.id) == scene.focus;
+        let running = scene
+            .panes
+            .get(&pane)
+            .is_some_and(|info| info.state == PaneState::Running);
+        if !running || !wants_mouse(scene, pane) || (!focused && !self.targets) {
+            return Vec::new();
+        }
+        local(target, mouse)
+            .and_then(|local| input::to_input(Event::Mouse(local)))
+            .map(|event| {
+                Action::Send(if focused {
+                    ToDaemon::Input(event)
+                } else {
+                    ToDaemon::InputTo { pane, event }
+                })
+            })
+            .into_iter()
+            .collect()
+    }
+
     /// The wheel over the pane under the pointer.
     fn wheel(&self, scene: &Scene<'_>, mouse: MouseEvent) -> Vec<Action> {
         let placed = scene.placed();
@@ -265,18 +298,28 @@ impl Mouse {
         let up = mouse.kind == MouseEventKind::ScrollUp;
         let notch = i32::from(self.notch.max(1));
         let lines = if up { -notch } else { notch };
-        // Copy mode the user opened scrolls its own cursor, as it always did.
+        // The old way, copy mode, for a daemon from before minor 18 or a
+        // holder from before minor 7 that outlived an upgrade: neither
+        // scrolls a viewport without it, and copy mode reaches only the
+        // focused pane.
+        let old = !self.targets || !view.viewport.scrolls;
+        if old && !focused {
+            return Vec::new();
+        }
+        // Copy mode the user opened scrolls its own cursor, as it always
+        // did. A holder that scrolls does that for a Scroll to its pane, so
+        // a wheel over another pane never moves the one in copy mode.
         if focused && scene.keymap.mode() == Mode::Copy {
-            return vec![Action::Send(ToDaemon::Copy(CopyAction::Scroll(lines)))];
+            return vec![Action::Send(if old {
+                ToDaemon::Copy(CopyAction::Scroll(lines))
+            } else {
+                ToDaemon::Scroll { pane, lines }
+            })];
         }
         let running = scene
             .panes
             .get(&pane)
             .is_some_and(|info| info.state == PaneState::Running);
-        // A daemon from before minor 18 reaches only the focused pane.
-        if !self.targets && !focused {
-            return Vec::new();
-        }
         let input = |event: InputEvent| {
             Action::Send(if focused {
                 ToDaemon::Input(event)
@@ -306,9 +349,9 @@ impl Mouse {
         if !running {
             return Vec::new();
         }
-        if !self.targets {
-            // The old way: copy mode, which shows in the status bar and
-            // closes with its keys; only up into a history there is.
+        if old {
+            // Copy mode shows in the status bar and closes with its keys;
+            // only up into a history there is.
             return if up && view.viewport.up < view.scrollback {
                 vec![
                     Action::OpenCopy,
@@ -392,6 +435,8 @@ mod tests {
         views: [View; 2],
         states: [PaneState; 2],
         keymap: Keymap,
+        /// The holders are from before minor 7, adopted after an upgrade.
+        old_holders: bool,
     }
 
     /// A shell's screen with 100 lines of history, at its live screen.
@@ -407,10 +452,20 @@ mod tests {
                 views: [left, shell()],
                 states: [PaneState::Running, PaneState::Running],
                 keymap: Keymap::default(),
+                old_holders: false,
             }
         }
 
         fn wheel(&self, mouse: &Mouse, up: bool, column: u16) -> Vec<Action> {
+            let kind = if up {
+                MouseEventKind::ScrollUp
+            } else {
+                MouseEventKind::ScrollDown
+            };
+            self.mouse(mouse, kind, column)
+        }
+
+        fn mouse(&self, mouse: &Mouse, kind: MouseEventKind, column: u16) -> Vec<Action> {
             let leaf = |n: u64| Leaf::pane(LeafId(n), PaneId::from_raw(n));
             let mut layout = Layout::default();
             layout.split(None, leaf(1), Axis::Row);
@@ -442,7 +497,9 @@ mod tests {
             };
             let [first, second] = self.states.clone();
             let panes = HashMap::from([(1, info(1, first)), (2, info(2, second))]);
-            let [left, right] = self.views.clone();
+            let [mut left, mut right] = self.views.clone();
+            left.viewport.scrolls = !self.old_holders;
+            right.viewport.scrolls = !self.old_holders;
             let views = HashMap::from([(1, left), (2, right)]);
             let pen = Pen::on_paper(Theme::sheet(Variant::Dark), Depth::Truecolor);
             let scene = Scene {
@@ -473,11 +530,7 @@ mod tests {
             mouse_state.handle(
                 &scene,
                 MouseEvent {
-                    kind: if up {
-                        MouseEventKind::ScrollUp
-                    } else {
-                        MouseEventKind::ScrollDown
-                    },
+                    kind,
                     column,
                     row: 2,
                     modifiers: KeyModifiers::NONE,
@@ -588,12 +641,55 @@ mod tests {
         let mut two = Two::new(shell());
         two.keymap.open(Mode::Copy);
         let mouse = Mouse::default();
+        // The holder scrolls copy mode's cursor for a Scroll to its pane.
+        assert_eq!(two.wheel(&mouse, true, RIGHT), scroll(2, -3));
+        // Another pane scrolls without copy mode, never the one in it.
+        assert_eq!(two.wheel(&mouse, true, LEFT), scroll(1, -3));
+        two.old_holders = true;
         assert_eq!(
             two.wheel(&mouse, true, RIGHT),
             [Action::Send(ToDaemon::Copy(CopyAction::Scroll(-3)))]
         );
-        // Another pane scrolls without copy mode.
-        assert_eq!(two.wheel(&mouse, true, LEFT), scroll(1, -3));
+    }
+
+    #[test]
+    fn a_holder_from_before_an_upgrade_scrolls_the_focused_pane_in_copy_mode() {
+        let mut two = Two::new(shell());
+        two.old_holders = true;
+        let mouse = Mouse::default();
+        assert_eq!(
+            two.wheel(&mouse, true, RIGHT),
+            [
+                Action::OpenCopy,
+                Action::Send(ToDaemon::Copy(CopyAction::Scroll(-3)))
+            ]
+        );
+        // Down at the live screen opens nothing.
+        assert_eq!(two.wheel(&mouse, false, RIGHT), []);
+        // Copy mode reaches only the focused pane.
+        assert_eq!(two.wheel(&mouse, true, LEFT), []);
+    }
+
+    #[test]
+    fn a_sideways_wheel_reaches_only_a_program_under_the_pointer_that_asked_for_the_mouse() {
+        let mut two = Two::new(shell());
+        let mouse = Mouse::default();
+        for kind in [MouseEventKind::ScrollLeft, MouseEventKind::ScrollRight] {
+            // Neither pane asked: nothing moves, the focused pane included.
+            assert_eq!(two.mouse(&mouse, kind, LEFT), []);
+            assert_eq!(two.mouse(&mouse, kind, RIGHT), []);
+        }
+        two.views[0].modes.mouse = MouseMode::Click;
+        let sent = two.mouse(&mouse, MouseEventKind::ScrollLeft, LEFT);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Action::Send(ToDaemon::InputTo { pane: 1, .. })]
+            ),
+            "{sent:?}"
+        );
+        // The focused pane, which did not ask, still gets nothing.
+        assert_eq!(two.mouse(&mouse, MouseEventKind::ScrollLeft, RIGHT), []);
     }
 
     #[test]
