@@ -191,6 +191,7 @@ impl<W: Write> Emitter<W> {
             let link = grid.link(cell);
             let mut end = col + 1;
             while end < limit
+                && !ends_run(&cells[end - 1])
                 && !cells[end].text.is_empty()
                 && grid.link(&cells[end]) == link
                 && same_attributes(cell, &cells[end])
@@ -212,10 +213,10 @@ impl<W: Write> Emitter<W> {
             }
 
             for (offset, cell) in cells[col..end].iter().enumerate() {
-                let at = col + offset;
-                // A wide cell whose second half falls past the edge would wrap.
-                let cut =
-                    at + 1 == limit && cells.get(at + 1).is_some_and(|next| next.text.is_empty());
+                // A wide cell in the last column has no room for its second
+                // half: the terminal would wrap it to the next row, and from
+                // the bottom row scroll the whole screen.
+                let cut = col + offset + 1 == limit && width(&cell.text) > 1;
                 if cell.attrs.contains(Attrs::HIDDEN) || cut {
                     self.frame.push(b' ');
                 } else {
@@ -270,6 +271,21 @@ impl<W: Write> Emitter<W> {
             .context("restore the terminal")?;
         self.out.flush().context("flush")
     }
+}
+
+/// How many columns a grapheme takes, by the width tables the chrome uses.
+pub(crate) fn width(text: &str) -> usize {
+    ratatui::text::Span::raw(text).width()
+}
+
+/// Whether the outer terminal may give a cell another width than the pane
+/// did: emoji sequences, flags, and anything with a variation selector or
+/// combining marks, whose width tables differ between terminals. The run
+/// ends after such a cell, so the next one is placed absolutely and a
+/// disagreement never shifts the rest of the row.
+fn ends_run(cell: &Cell) -> bool {
+    let text = &cell.text;
+    !text.is_ascii() && (text.chars().nth(1).is_some() || text.contains('\u{FE0F}'))
 }
 
 fn same_attributes(a: &Cell, b: &Cell) -> bool {
@@ -358,6 +374,15 @@ mod tests {
             shape: CursorShape::Beam,
             visible: true,
         });
+        grid
+    }
+
+    /// One row of cells, each given as its text: "" for a spacer.
+    fn cells(texts: &[&str]) -> Grid {
+        let mut grid = Grid::blank(texts.len() as u16, 1);
+        for (col, text) in texts.iter().enumerate() {
+            grid.cells[0][col].text = (*text).to_owned();
+        }
         grid
     }
 
@@ -499,6 +524,45 @@ mod tests {
         assert!(!bytes.contains("\x1b[1;1Hab"), "{bytes:?}");
         assert!(!bytes.contains("\x1b[2J"), "{bytes:?}");
         assert_eq!(emit(&mut emitter, &grid(&["ab", "cX"])), "");
+    }
+
+    #[test]
+    fn a_run_never_starts_on_the_second_half_of_a_wide_cell() {
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        let mut grid = cells(&["a", "字", "", "b", "名", "", "c"]);
+        // Another colour after the wide cell starts another run.
+        grid.cells[0][3].fg = Colour::Palette(1);
+        let bytes = emit(&mut emitter, &grid);
+        for tail in [3, 6] {
+            assert!(!bytes.contains(&format!("\x1b[1;{tail}H")), "{bytes:?}");
+        }
+        assert!(bytes.contains("a字\x1b[1;4H"), "{bytes:?}");
+        assert!(bytes.contains("名\x1b[1;7Hc"), "{bytes:?}");
+    }
+
+    #[test]
+    fn a_wide_cell_in_the_last_column_is_drawn_blank() {
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        let bytes = emit(&mut emitter, &cells(&["a", "字"]));
+        assert!(bytes.ends_with("ma "), "{bytes:?}");
+        assert!(!bytes.contains('字'), "{bytes:?}");
+    }
+
+    #[test]
+    fn text_after_an_emoji_sequence_is_placed_absolutely() {
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        let family = "👨\u{200D}👩\u{200D}👧";
+        let heart = "❤\u{FE0F}";
+        let flag = "🇫🇷";
+        let bytes = emit(
+            &mut emitter,
+            &cells(&[family, "", "x", heart, "", "y", flag, "", "z", "é", "w"]),
+        );
+        assert!(bytes.contains(&format!("{family}\x1b[1;3Hx")), "{bytes:?}");
+        assert!(bytes.contains(&format!("{heart}\x1b[1;6Hy")), "{bytes:?}");
+        assert!(bytes.contains(&format!("{flag}\x1b[1;9Hz")), "{bytes:?}");
+        // A single accented letter keeps the run going.
+        assert!(bytes.contains("\x1b[1;9Hzéw"), "{bytes:?}");
     }
 
     #[test]

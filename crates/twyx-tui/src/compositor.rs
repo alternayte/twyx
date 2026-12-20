@@ -27,7 +27,7 @@ use crate::chrome::bars::{HintBar, StatusBar, Tab, TabBar};
 use crate::chrome::frames::{Frame, Frames};
 use crate::chrome::sidebar::Sidebar;
 use crate::document::{DocumentView, Documents, Tops};
-use crate::emitter::Grid;
+use crate::emitter::{Grid, width};
 use crate::mouse::Selection;
 use crate::overlay::Overlay;
 use crate::review::{ReviewView, Reviews};
@@ -490,7 +490,7 @@ impl<'a> Scene<'a> {
                     }) {
                         cell.attrs ^= Attrs::REVERSE;
                     }
-                    grid.cells[y][x] = cell;
+                    put(grid, x, y, cell);
                 }
             }
         }
@@ -604,21 +604,75 @@ fn sentinel(area: Rect) -> Buffer {
 fn clear(grid: &mut Grid, area: Rect) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
-            grid.cells[usize::from(y)][usize::from(x)] = Cell::blank();
+            put(grid, usize::from(x), usize::from(y), Cell::blank());
         }
     }
 }
 
-/// Copies every cell a widget wrote into the grid.
+/// Writes one cell of the grid. A wide cell whose other half this write
+/// covers loses the half that is left: a first half alone would draw over
+/// its neighbour, and a second half alone would leave half a glyph behind.
+/// Cells written left to right keep each other whole.
+fn put(grid: &mut Grid, x: usize, y: usize, cell: Cell) {
+    let Some(row) = grid.cells.get_mut(y) else {
+        return;
+    };
+    let Some(old) = row.get(x) else {
+        return;
+    };
+    if old.text.is_empty() {
+        // A spacer written over a spacer belongs to the cell just written
+        // to its left.
+        if !cell.text.is_empty()
+            && let Some(head) = x.checked_sub(1).and_then(|left| row.get_mut(left))
+        {
+            *head = blank_like(head);
+        }
+    } else if let Some(tail) = row.get_mut(x + 1).filter(|tail| tail.text.is_empty()) {
+        *tail = blank_like(tail);
+    }
+    row[x] = cell;
+}
+
+/// A blank cell on the same paper as `cell`.
+fn blank_like(cell: &Cell) -> Cell {
+    Cell {
+        text: " ".to_owned(),
+        ..cell.clone()
+    }
+}
+
+/// Copies every cell a widget wrote into the grid. Ratatui leaves a plain
+/// blank under the second half of a wide grapheme; here it becomes the
+/// spacer the emitter skips, in the grapheme's style.
 fn overlay_cells(grid: &mut Grid, buf: &Buffer) {
     let area = buf.area;
+    let right = area.right().min(grid.cols);
     for y in area.top()..area.bottom().min(grid.rows) {
-        for x in area.left()..area.right().min(grid.cols) {
+        let mut x = area.left();
+        while x < right {
             let cell = &buf[(x, y)];
             if cell.symbol() == UNTOUCHED {
+                x += 1;
                 continue;
             }
-            grid.cells[usize::from(y)][usize::from(x)] = convert(cell);
+            let mut head = convert(cell);
+            let wide = width(cell.symbol()) > 1;
+            if wide && x + 1 >= right {
+                // No room for the second half.
+                head.text = " ".to_owned();
+            }
+            let (col, row) = (usize::from(x), usize::from(y));
+            let spacer = (wide && x + 1 < right).then(|| Cell {
+                text: String::new(),
+                ..head.clone()
+            });
+            put(grid, col, row, head);
+            x += 1;
+            if let Some(spacer) = spacer {
+                put(grid, col + 1, row, spacer);
+                x += 1;
+            }
         }
     }
 }
@@ -715,64 +769,125 @@ mod tests {
         }
     }
 
-    /// Two panes side by side in a `tab`x4 tab area, on a client of
-    /// `cols`x`rows`.
-    fn screen(cols: u16, rows: u16, tab: u16, lease: u64, states: [PaneState; 2]) -> Vec<String> {
-        let leaf = |n: u64| Leaf::pane(LeafId(n), PaneId::from_raw(n));
-        let mut layout = Layout::default();
-        layout.split(None, leaf(1), Axis::Row);
-        layout.split(Some(LeafId(1)), leaf(2), Axis::Row);
-        let workspace = WorkspaceInfo {
-            workspace: 1,
-            name: "default".to_owned(),
-            directory: "/home/n/project".to_owned(),
-            worktree: None,
-            tabs: vec![TabInfo {
-                tab: 7,
-                name: "main".to_owned(),
-                layout,
-                lease: Some(lease),
-                cols: tab,
-                rows: 4,
-            }],
-        };
-        let [first, second] = states;
-        let panes = HashMap::from([(1, info(1, first)), (2, info(2, second))]);
-        let views = HashMap::from([
-            (1, view(&["left", "wide"], 8, 2)),
-            (2, view(&["right"], 8, 2)),
-        ]);
-        let pen = Pen::on_paper(Theme::sheet(Variant::Dark), Depth::Truecolor);
-        let keymap = Keymap::default();
-        let grid = Scene {
-            pen: &pen,
-            cols,
-            rows,
-            client: 1,
-            workspace: Some(&workspace),
-            tab: Some(7),
-            focus: Some(LeafId(2)),
-            panes: &panes,
-            views: &views,
-            keymap: &keymap,
-            selection: None,
-            overlay: None,
-            notice: None,
-            overview: None,
-            inbox: &[],
-            reviews: &Reviews::default(),
-            documents: &Documents::default(),
-            tops: &Tops::default(),
-            checks: None,
-            files: &[],
-            files_error: None,
-            sidebar: None,
+    /// What two panes side by side show, and what they are called.
+    struct Two {
+        tab: &'static str,
+        states: [PaneState; 2],
+        titles: [&'static str; 2],
+        views: [View; 2],
+    }
+
+    impl Default for Two {
+        fn default() -> Self {
+            Self {
+                tab: "main",
+                states: [PaneState::Running, PaneState::Running],
+                titles: ["", ""],
+                views: [view(&["left", "wide"], 8, 2), view(&["right"], 8, 2)],
+            }
         }
-        .compose();
+    }
+
+    impl Two {
+        /// The panes in a `tab`x4 tab area, on a client of `cols`x`rows`.
+        fn compose(self, cols: u16, rows: u16, tab: u16, lease: u64) -> Grid {
+            let leaf = |n: u64| Leaf::pane(LeafId(n), PaneId::from_raw(n));
+            let mut layout = Layout::default();
+            layout.split(None, leaf(1), Axis::Row);
+            layout.split(Some(LeafId(1)), leaf(2), Axis::Row);
+            let workspace = WorkspaceInfo {
+                workspace: 1,
+                name: "default".to_owned(),
+                directory: "/home/n/project".to_owned(),
+                worktree: None,
+                tabs: vec![TabInfo {
+                    tab: 7,
+                    name: self.tab.to_owned(),
+                    layout,
+                    lease: Some(lease),
+                    cols: tab,
+                    rows: 4,
+                }],
+            };
+            let [first, second] = self.states;
+            let mut panes = HashMap::from([(1, info(1, first)), (2, info(2, second))]);
+            for (pane, title) in [1, 2].into_iter().zip(self.titles) {
+                if let Some(info) = panes.get_mut(&pane) {
+                    info.title = title.to_owned();
+                }
+            }
+            let [left, right] = self.views;
+            let views = HashMap::from([(1, left), (2, right)]);
+            let pen = Pen::on_paper(Theme::sheet(Variant::Dark), Depth::Truecolor);
+            let keymap = Keymap::default();
+            Scene {
+                pen: &pen,
+                cols,
+                rows,
+                client: 1,
+                workspace: Some(&workspace),
+                tab: Some(7),
+                focus: Some(LeafId(2)),
+                panes: &panes,
+                views: &views,
+                keymap: &keymap,
+                selection: None,
+                overlay: None,
+                notice: None,
+                overview: None,
+                inbox: &[],
+                reviews: &Reviews::default(),
+                documents: &Documents::default(),
+                tops: &Tops::default(),
+                checks: None,
+                files: &[],
+                files_error: None,
+                sidebar: None,
+            }
+            .compose()
+        }
+    }
+
+    fn texts(grid: &Grid) -> Vec<String> {
         grid.cells
             .iter()
             .map(|row| row.iter().map(|cell| cell.text.as_str()).collect())
             .collect()
+    }
+
+    /// Two panes side by side in a `tab`x4 tab area, on a client of
+    /// `cols`x`rows`.
+    fn screen(cols: u16, rows: u16, tab: u16, lease: u64, states: [PaneState; 2]) -> Vec<String> {
+        texts(
+            &Two {
+                states,
+                ..Two::default()
+            }
+            .compose(cols, rows, tab, lease),
+        )
+    }
+
+    /// Every wide grapheme in the grid is followed by its spacer, and every
+    /// spacer follows a wide grapheme.
+    fn assert_whole(grid: &Grid) {
+        for (y, row) in grid.cells.iter().enumerate() {
+            for (x, cell) in row.iter().enumerate() {
+                let wide = width(&cell.text) > 1;
+                let next = row.get(x + 1).map(|next| next.text.as_str());
+                assert!(
+                    !wide || next == Some(""),
+                    "row {y} col {x}: {:?}",
+                    texts(grid)[y]
+                );
+                if cell.text.is_empty() {
+                    assert!(
+                        x > 0 && width(&row[x - 1].text) > 1,
+                        "row {y} col {x}: {:?}",
+                        texts(grid)[y]
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -817,5 +932,77 @@ mod tests {
             "{:?}",
             rows[4]
         );
+    }
+
+    #[test]
+    fn wide_letters_in_the_chrome_keep_their_second_half() {
+        let grid = Two {
+            tab: "漢字",
+            titles: ["日本語", "p2"],
+            ..Two::default()
+        }
+        .compose(40, 6, 40, 1);
+        let rows = texts(&grid);
+        assert!(rows[0].contains("漢字"), "{:?}", rows[0]);
+        assert!(rows[1].contains("日本語"), "{:?}", rows[1]);
+        assert_whole(&grid);
+        // The spacer takes the style of its grapheme, so the chip's paper
+        // runs under both halves.
+        let row = &grid.cells[0];
+        let head = row
+            .iter()
+            .position(|cell| cell.text == "漢")
+            .expect("the tab");
+        assert_eq!(row[head + 1].text, "");
+        assert_eq!(row[head + 1].bg, row[head].bg);
+    }
+
+    #[test]
+    fn a_wide_cell_cut_by_a_floating_or_chrome_layer_loses_its_other_half() {
+        let wide = |text: &str| {
+            let mut view = view(&[], 8, 2);
+            let mut cells = Vec::new();
+            for ch in text.chars() {
+                cells.push(Cell {
+                    text: ch.to_string(),
+                    ..Cell::blank()
+                });
+                if width(&ch.to_string()) > 1 {
+                    cells.push(Cell {
+                        text: String::new(),
+                        ..Cell::blank()
+                    });
+                }
+            }
+            cells.resize(8, Cell::blank());
+            view.apply_frame(twyx_protocol::grid::Frame {
+                seq: 2,
+                screen: Screen {
+                    cols: 8,
+                    rows: 2,
+                    cursor: view.cursor,
+                    modes: Modes::default(),
+                    title: String::new(),
+                },
+                changed: vec![twyx_protocol::grid::RowUpdate { row: 0, cells }],
+                links: Vec::new(),
+                scrollback: 0,
+            });
+            view
+        };
+        // Pane 2 is seven columns wide here, so its fourth wide cell has
+        // only its first half inside.
+        let mut grid = Two {
+            views: [wide("a字b"), wide("字字字字")],
+            ..Two::default()
+        }
+        .compose(20, 6, 20, 1);
+        assert_eq!(texts(&grid)[2], "│a字b    │ │字字字 │");
+        assert_whole(&grid);
+        // A layer over only the first half, and over only the second.
+        put(&mut grid, 2, 2, Cell::blank());
+        put(&mut grid, 15, 2, Cell::blank());
+        assert_eq!(texts(&grid)[2], "│a  b    │ │字  字 │");
+        assert_whole(&grid);
     }
 }
