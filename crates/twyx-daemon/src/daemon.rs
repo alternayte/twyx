@@ -28,7 +28,7 @@ use twyx_protocol::input::{InputEvent, KeyKind};
 use twyx_protocol::wire;
 
 use crate::agents::Terminal;
-use crate::holders::{self, HolderLink, Legacy};
+use crate::holders::HolderLink;
 use crate::peer;
 use crate::store::{Saved, SavedPane, SavedTab, SavedWorkspace, Store};
 use crate::workspaces::Workspace;
@@ -66,6 +66,12 @@ pub(crate) enum Event {
     },
     HolderGone {
         pane: PaneId,
+    },
+    /// A holder asked again after it did not answer at start-up.
+    Adopted {
+        pane: PaneId,
+        socket: PathBuf,
+        adoption: crate::holders::Adoption,
     },
     Git(worktrees::Done),
     Tick,
@@ -194,11 +200,28 @@ pub struct Daemon {
     pub(crate) ships: BTreeMap<PaneId, crate::ship::Ship>,
     /// Every loop, by id.
     pub(crate) loops: BTreeMap<u64, crate::loops::Loop>,
+    /// Holders that did not answer at start-up.
+    pub(crate) busy: crate::adoption::Busy,
+    /// Ticks since the daemon started.
+    pub(crate) ticks: u64,
 }
 
-/// Starts the daemon and serves it until the socket closes.
+/// Starts the daemon and serves it until the socket closes. A daemon that
+/// finds another one running leaves quietly.
 pub fn run(paths: Paths) -> Result<()> {
     paths.prepare_runtime()?;
+    // The lock is held until the daemon ends; nothing touches the socket,
+    // the database or a holder without it.
+    let Some(_lock) = lock(&paths.daemon_lock())? else {
+        eprintln!("twyx daemon: another daemon is running");
+        return Ok(());
+    };
+    crate::logs::to_daemon_log(&paths);
+    eprintln!(
+        "twyx daemon: started, pid {}, build {}",
+        std::process::id(),
+        twyx_protocol::BUILD_ID
+    );
     let listener = bind(&paths.socket())?;
     let holder_binary = std::env::current_exe().context("find the twyx binary")?;
     let build = twyx_protocol::BUILD_ID.to_owned();
@@ -245,6 +268,8 @@ pub fn run(paths: Paths) -> Result<()> {
         checks_starting: std::collections::BTreeSet::new(),
         ships: BTreeMap::new(),
         loops: BTreeMap::new(),
+        busy: crate::adoption::Busy::default(),
+        ticks: 0,
         legacy: Vec::new(),
         config: twyx_core::config::load(&config_file).unwrap_or_else(|error| {
             eprintln!("twyx daemon: {error}");
@@ -287,6 +312,29 @@ fn spawn_ticker(events: Sender<Event>) -> Result<()> {
         })
         .context("start the daemon ticker")?;
     Ok(())
+}
+
+/// Takes the lock only one daemon may hold, and writes this daemon's pid
+/// in it. `None` when another daemon holds it.
+fn lock(path: &Path) -> Result<Option<std::fs::File>> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("lock {}", path.display())),
+    }
+    let _ = file
+        .set_len(0)
+        .and_then(|()| writeln!(file, "{}", std::process::id()));
+    Ok(Some(file))
 }
 
 fn bind(path: &Path) -> Result<UnixListener> {
@@ -380,95 +428,10 @@ impl Daemon {
         agents
     }
 
-    /// Takes over every holder that outlived a daemon. A holder with no
-    /// pane row gets one, and is shown in the "Recovered" tab.
-    fn adopt(&mut self) {
-        let Ok(entries) = std::fs::read_dir(self.paths.panes_dir()) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let Ok(pane) = stem.parse::<PaneId>() else {
-                continue;
-            };
-            let (link, welcome) = match HolderLink::connect(
-                path.clone(),
-                pane,
-                self.build.clone(),
-                self.events.clone(),
-            ) {
-                Ok(connected) => connected,
-                Err(error) => {
-                    match error.downcast_ref::<Legacy>() {
-                        // A holder from a build too old to adopt keeps
-                        // running; the user decides when it goes.
-                        Some(legacy) => self.legacy.push(LegacyHolder {
-                            socket: path.to_string_lossy().into_owned(),
-                            major: legacy.major,
-                            pid: legacy.pid,
-                        }),
-                        // A holder that will not answer leaves a stale socket.
-                        None => {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                    }
-                    continue;
-                }
-            };
-            let (cols, rows) = holders::screen_size(&welcome.snapshot);
-            if let Some(entry) = self.panes.get_mut(&pane) {
-                entry.link = Some(link);
-                entry.state = PaneState::Running;
-                entry.screen = Some(welcome.snapshot);
-                entry.cols = cols;
-                entry.rows = rows;
-                continue;
-            }
-            let row = SavedPane {
-                id: pane,
-                workspace: self.default_workspace,
-                cwd: String::new(),
-                spawn_worktree: None,
-                env: Vec::new(),
-                launch: Launch::Unknown,
-                state: PaneState::Running,
-                title: String::new(),
-                cols,
-                rows,
-                history: false,
-                agent: None,
-            };
-            if let Err(error) = self.store.new_pane(&row, Some(pane)) {
-                eprintln!("twyx daemon: {error:#}");
-            }
-            self.panes.insert(
-                pane,
-                Pane {
-                    agent: crate::agents::PaneAgent::default(),
-                    link: Some(link),
-                    cols,
-                    rows,
-                    state: PaneState::Running,
-                    screen: Some(welcome.snapshot),
-                    launch: Launch::Unknown,
-                    cwd: String::new(),
-                    title: String::new(),
-                    history: false,
-                    workspace: self.default_workspace,
-                    spawn_worktree: None,
-                    env: Vec::new(),
-                },
-            );
-        }
-    }
-
     /// Makes the layouts and the panes agree: a leaf without a pane goes, a
     /// live pane without a leaf goes into the "Recovered" tab, and an ended
     /// one without a leaf is forgotten.
-    fn reconcile(&mut self) {
+    pub(crate) fn reconcile(&mut self) {
         for (_, tab) in &mut self.tabs {
             for leaf in tab.layout.leaves() {
                 let known = match &leaf.content {
@@ -630,6 +593,7 @@ impl Daemon {
                 Event::Resync { client, panes } => self.resync(client, &panes),
                 Event::ClientMessage { client, message } => {
                     if message == ToDaemon::Shutdown {
+                        eprintln!("twyx daemon: stopped by client {client}");
                         return Ok(());
                     }
                     self.client_message(client, message);
@@ -637,10 +601,20 @@ impl Daemon {
                 Event::ClientGone { client } => self.client_gone(client),
                 Event::Holder { pane, message } => self.holder_message(pane, message),
                 Event::HolderGone { pane } => self.holder_gone(pane),
+                Event::Adopted {
+                    pane,
+                    socket,
+                    adoption,
+                } => self.adopted_later(pane, socket, adoption),
                 Event::Git(done) => self.git_done(done),
                 Event::Tick => {
                     self.tick();
                     self.check_deadlines();
+                    self.retry_busy();
+                    self.ticks += 1;
+                    if self.ticks.is_multiple_of(60) {
+                        crate::logs::trim(&self.paths.daemon_log());
+                    }
                 }
             }
             if persist {
@@ -1248,6 +1222,7 @@ impl Daemon {
                 // A checkpoint between the close and the exit may have
                 // written the history again.
                 let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
+                crate::logs::forget_empty(&self.paths, pane);
                 self.advance_removals();
             }
             return;
@@ -1327,6 +1302,7 @@ impl Daemon {
     /// Deletes the history of panes that no longer exist, such as one
     /// closed while the daemon went down (Invariant 22).
     fn sweep_history(&self) {
+        crate::logs::sweep_panes(&self.paths, |pane| self.panes.contains_key(&pane));
         let Ok(entries) = std::fs::read_dir(self.paths.history()) else {
             return;
         };
@@ -1346,6 +1322,7 @@ impl Daemon {
         if self.closing.remove(&pane).is_some() {
             // A checkpoint after the close may have written the history again.
             let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
+            crate::logs::forget_empty(&self.paths, pane);
             self.advance_removals();
         }
         let Some(entry) = self.panes.get_mut(&pane) else {

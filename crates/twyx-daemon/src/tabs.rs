@@ -201,6 +201,7 @@ impl Daemon {
                 history: record.history.then(|| self.paths.pane_history(pane)),
                 after,
                 colours: self.colours_for(pane),
+                log: self.paths.pane_log(pane),
             },
             &self.build,
             &self.events,

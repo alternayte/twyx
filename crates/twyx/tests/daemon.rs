@@ -319,6 +319,18 @@ impl Sandbox {
         assert!(status.success(), "no holder for pane {pane}");
     }
 
+    /// Sends a pane's holder a signal, such as `STOP` or `CONT`.
+    fn signal_holder(&self, pane: u64, signal: &str) {
+        let socket = self.panes_dir().join(format!("{}.sock", stem(pane)));
+        let status = Command::new("pkill")
+            .arg(format!("-{signal}"))
+            .arg("-f")
+            .arg(&socket)
+            .status()
+            .expect("run pkill");
+        assert!(status.success(), "no holder for pane {pane}");
+    }
+
     /// Starts a holder the daemon has no row for.
     fn stray_holder(&self, pane: u64) {
         let socket = self.panes_dir().join(format!("{}.sock", stem(pane)));
@@ -930,4 +942,104 @@ fn a_client_that_stops_reading_loses_the_lease_and_catches_up_with_the_screen() 
     fresh.wait_for_text(pane, "caught-up-mark");
     stuck.wait_for_text(pane, "caught-up-mark");
     stuck.wait_for_lease(Some(fresh_id));
+}
+
+#[test]
+fn two_daemons_started_at_once_leave_one_serving_and_it_logs() {
+    let mut sandbox = Sandbox::new("race");
+    let mut started: Vec<std::process::Child> = (0..2)
+        .map(|_| {
+            sandbox
+                .command(&["daemon", "run"])
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start a daemon")
+        })
+        .collect();
+    // The one without the lock leaves at once, and the socket stays good.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let loser = loop {
+        if let Some(index) = started
+            .iter_mut()
+            .position(|child| child.try_wait().expect("poll a daemon").is_some())
+        {
+            break index;
+        }
+        assert!(Instant::now() < deadline, "both daemons kept running");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut lost = started.remove(loser);
+    assert!(lost.wait().expect("the exit").success());
+    sandbox.daemon = started.pop();
+    let client = sandbox.connect(40, 6);
+    assert_eq!(
+        Some(client.hello.pid),
+        sandbox.daemon.as_ref().map(std::process::Child::id),
+        "the daemon with the lock serves the socket"
+    );
+    let log = sandbox.daemon_log();
+    assert!(log.contains("started"), "{log}");
+}
+
+#[test]
+fn a_holder_writes_its_errors_to_its_pane_log() {
+    let mut sandbox = Sandbox::new("panelog");
+    sandbox.start();
+    let mut client = sandbox.connect(40, 6);
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("exec cat"),
+        Place::Split(Axis::Row),
+    );
+    let log = sandbox.log_dir().join(format!("pane-{}.log", stem(pane)));
+    assert!(log.exists(), "no log at {}", log.display());
+}
+
+#[test]
+fn a_stopped_holder_holds_up_nothing_and_is_adopted_once_it_answers() {
+    let mut sandbox = Sandbox::new("stopped");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    let cwd = sandbox.cwd();
+    let live = new_pane_at(
+        &mut client,
+        &cwd,
+        sh("echo live-pane; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    let stopped = new_pane_at(
+        &mut client,
+        &cwd,
+        sh("echo stopped-pane; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(stopped, "stopped-pane");
+    drop(client);
+    sandbox.kill();
+    sandbox.signal_holder(stopped, "STOP");
+
+    let begun = Instant::now();
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    assert!(
+        begun.elapsed() < Duration::from_secs(8),
+        "the daemon waited {:?} for a stopped holder",
+        begun.elapsed()
+    );
+    assert_eq!(client.panes[&live].state, PaneState::Running);
+    assert_eq!(client.panes[&stopped].state, PaneState::Lost);
+    assert!(
+        sandbox
+            .panes_dir()
+            .join(format!("{}.sock", stem(stopped)))
+            .exists(),
+        "a live holder keeps its socket"
+    );
+
+    sandbox.signal_holder(stopped, "CONT");
+    client.wait_until("the woken holder adopted", |c| {
+        c.panes.get(&stopped).map(|info| info.state.clone()) == Some(PaneState::Running)
+    });
+    client.wait_for_text(stopped, "stopped-pane");
 }

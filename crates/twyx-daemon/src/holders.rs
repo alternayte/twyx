@@ -41,6 +41,10 @@ impl HolderLink {
             .with_context(|| format!("connect to {}", socket.display()))?;
         // Read now: a holder that turns us away may close the socket.
         let peer = crate::peer::pid(&stream);
+        // A holder that is stopped or stuck must not hold up the daemon.
+        stream
+            .set_read_timeout(Some(tuning::HOLDER_WELCOME_TIMEOUT))
+            .context("set the holder welcome timeout")?;
         let mut reader = BufReader::new(stream.try_clone().context("clone the holder stream")?);
         let mut writer = BufWriter::new(stream);
 
@@ -55,13 +59,19 @@ impl HolderLink {
         )
         .context("send the holder hello")?;
 
-        let welcome = match wire::read::<FromHolder>(&mut reader).context("read the welcome")? {
-            Some(FromHolder::Welcome(welcome)) => welcome,
-            Some(FromHolder::Unsupported { major, .. }) => {
+        let welcome = match wire::read::<FromHolder>(&mut reader) {
+            Ok(Some(FromHolder::Welcome(welcome))) => welcome,
+            Ok(Some(FromHolder::Unsupported { major, .. })) => {
                 return Err(Legacy { major, pid: peer }.into());
             }
+            Err(error) if timed_out(&error) => return Err(Busy.into()),
+            Err(error) => return Err(error.context("read the welcome")),
             _ => bail!("holder {} did not welcome us", socket.display()),
         };
+        reader
+            .get_ref()
+            .set_read_timeout(None)
+            .context("clear the holder welcome timeout")?;
 
         let (out, queued) = mpsc::channel::<ToHolder>();
         thread::Builder::new()
@@ -136,6 +146,62 @@ impl std::fmt::Display for Legacy {
 
 impl std::error::Error for Legacy {}
 
+/// A holder that took the connection but did not welcome the daemon in
+/// time: stopped or stuck, but alive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the holder did not answer in time")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+fn timed_out(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            )
+        })
+    })
+}
+
+/// What came of connecting to a holder that outlived a daemon.
+pub(crate) enum Adoption {
+    Linked(HolderLink, Box<Welcome>),
+    /// Alive but not answering; try again later.
+    Busy,
+    /// From a build too old to adopt.
+    Legacy(Legacy),
+    /// Nothing listens; the socket is stale.
+    Gone,
+}
+
+/// Connects to a holder that outlived a daemon.
+pub(crate) fn adopt(
+    socket: PathBuf,
+    pane: PaneId,
+    build: String,
+    events: Sender<Event>,
+) -> Adoption {
+    match HolderLink::connect(socket, pane, build, events) {
+        Ok((link, welcome)) => Adoption::Linked(link, Box::new(welcome)),
+        Err(error) => {
+            if let Some(legacy) = error.downcast_ref::<Legacy>() {
+                Adoption::Legacy(*legacy)
+            } else if error.downcast_ref::<Busy>().is_some() {
+                Adoption::Busy
+            } else {
+                Adoption::Gone
+            }
+        }
+    }
+}
+
 /// What a new holder runs, and where.
 #[derive(Debug)]
 pub(crate) struct Start<'a> {
@@ -154,6 +220,8 @@ pub(crate) struct Start<'a> {
     pub after: Option<PathBuf>,
     /// The paper and ink the command reads from the start.
     pub colours: Option<twyx_protocol::holder::PaneColours>,
+    /// Where the holder writes its errors.
+    pub log: PathBuf,
 }
 
 /// Starts a holder and connects to it once it listens.
@@ -200,10 +268,18 @@ pub(crate) fn start(
         .arg("--")
         .args(start.argv)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::null());
+    match crate::logs::open(&start.log) {
+        Ok(log) => command.stderr(log),
+        Err(error) => {
+            eprintln!("twyx daemon: {error:#}");
+            command.stderr(Stdio::null())
+        }
+    };
+    let child = command
         .spawn()
         .with_context(|| format!("start the holder for pane {}", start.pane))?;
+    wait_for_exit(child, start.pane);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -221,6 +297,23 @@ pub(crate) fn start(
                 thread::sleep(Duration::from_millis(20));
             }
         }
+    }
+}
+
+/// Reaps a holder this daemon started, and logs how it ended when it did
+/// not end well. A holder adopted from an earlier daemon is not this
+/// daemon's child; its end shows only as a closed socket.
+fn wait_for_exit(mut child: std::process::Child, pane: PaneId) {
+    let spawned = thread::Builder::new()
+        .name(format!("twyx-holder-wait-{pane}"))
+        .stack_size(64 * 1024)
+        .spawn(move || match child.wait() {
+            Ok(status) if status.success() => {}
+            Ok(status) => eprintln!("twyx daemon: the holder of pane {pane} ended: {status}"),
+            Err(error) => eprintln!("twyx daemon: wait for the holder of pane {pane}: {error}"),
+        });
+    if let Err(error) = spawned {
+        eprintln!("twyx daemon: watch the holder of pane {pane}: {error}");
     }
 }
 

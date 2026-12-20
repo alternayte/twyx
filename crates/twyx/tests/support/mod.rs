@@ -88,8 +88,15 @@ impl Sandbox {
         self.root.to_string_lossy().into_owned()
     }
 
+    /// What the daemon wrote before it opened its log, and its log.
     pub fn daemon_log(&self) -> String {
-        std::fs::read_to_string(self.root.join("daemon.log")).unwrap_or_default()
+        let early = std::fs::read_to_string(self.root.join("daemon.log")).unwrap_or_default();
+        let log = std::fs::read_to_string(self.log_dir().join("daemon.log")).unwrap_or_default();
+        format!("{early}{log}")
+    }
+
+    pub fn log_dir(&self) -> PathBuf {
+        self.root.join("state/twyx/logs")
     }
 }
 
