@@ -23,12 +23,12 @@ use twyx_protocol::client::{
     ClientHello, FromDaemon, Launch, LegacyHolder, MAJOR, MINOR, PaneInfo, PaneState, ServerHello,
     ToDaemon,
 };
-use twyx_protocol::holder::{ExitState, FromHolder, ToHolder};
+use twyx_protocol::holder::{CopyAction, ExitState, FromHolder, ToHolder};
 use twyx_protocol::input::{InputEvent, KeyKind};
 use twyx_protocol::wire;
 
 use crate::agents::Terminal;
-use crate::holders::{self, HolderLink, Legacy};
+use crate::holders::HolderLink;
 use crate::peer;
 use crate::store::{Saved, SavedPane, SavedTab, SavedWorkspace, Store};
 use crate::workspaces::Workspace;
@@ -44,6 +44,14 @@ pub(crate) enum Event {
         client: u64,
         hello: ClientHello,
         out: Sender<FromDaemon>,
+        /// The client's writer, for a client that has its own.
+        watch: Option<crate::outgoing::Watch>,
+    },
+    /// A client fell behind and dropped these panes' frames; it needs each
+    /// whole again.
+    Resync {
+        client: u64,
+        panes: Vec<PaneId>,
     },
     ClientMessage {
         client: u64,
@@ -59,6 +67,12 @@ pub(crate) enum Event {
     HolderGone {
         pane: PaneId,
     },
+    /// A holder asked again after it did not answer at start-up.
+    Adopted {
+        pane: PaneId,
+        socket: PathBuf,
+        adoption: crate::holders::Adoption,
+    },
     Git(worktrees::Done),
     Tick,
 }
@@ -72,7 +86,11 @@ pub(crate) struct Pane {
     /// The last complete screen, for a client that attaches after the exit.
     pub screen: Option<Vec<u8>>,
     pub launch: Launch,
+    /// The directory the pane started in.
     pub cwd: String,
+    /// The directory the pane's shell was last seen in, which a shell that
+    /// comes back after a reboot starts in.
+    pub last_cwd: Option<String>,
     pub title: String,
     /// Whether the pane keeps a history on disk.
     pub history: bool,
@@ -99,6 +117,8 @@ pub(crate) struct Tab {
 #[derive(Debug)]
 pub(crate) struct Client {
     pub out: Sender<FromDaemon>,
+    /// The client's writer, which tells whether the client stopped reading.
+    pub watch: Option<crate::outgoing::Watch>,
     pub cols: u16,
     pub rows: u16,
     pub interactive: bool,
@@ -119,6 +139,8 @@ pub(crate) struct Client {
     pub seen: std::collections::BTreeSet<PaneId>,
     /// The paper and ink the client shows panes on.
     pub colours: Option<twyx_protocol::holder::PaneColours>,
+    /// The pane this client opened copy mode in, until it closes it.
+    pub copying: Option<PaneId>,
 }
 
 #[derive(Debug)]
@@ -128,8 +150,9 @@ pub struct Daemon {
     pub(crate) holder_binary: PathBuf,
     pub(crate) events: Sender<Event>,
     pub(crate) panes: BTreeMap<PaneId, Pane>,
-    /// Panes whose leaf is closed, kept until their holder reports the exit.
-    pub(crate) closing: BTreeMap<PaneId, HolderLink>,
+    /// Panes whose leaf is closed, kept until their holder reports the exit,
+    /// with when they were closed.
+    pub(crate) closing: BTreeMap<PaneId, (HolderLink, std::time::Instant)>,
     pub(crate) clients: BTreeMap<u64, Client>,
     /// Every workspace's tabs, each workspace's in order.
     pub(crate) tabs: Vec<(u64, Tab)>,
@@ -184,11 +207,37 @@ pub struct Daemon {
     pub(crate) ships: BTreeMap<PaneId, crate::ship::Ship>,
     /// Every loop, by id.
     pub(crate) loops: BTreeMap<u64, crate::loops::Loop>,
+    /// Holders that did not answer at start-up.
+    pub(crate) busy: crate::adoption::Busy,
+    /// Ticks since the daemon started.
+    pub(crate) ticks: u64,
+    /// When each leaf last had its lost shell started again.
+    pub(crate) revived: crate::revive::Revived,
+    /// Shells whose holder vanished, and when each starts again.
+    pub(crate) revive_due: BTreeMap<PaneId, std::time::Instant>,
+    /// The panes last told they have focus.
+    pub(crate) focused: std::collections::BTreeSet<PaneId>,
+    /// Whether the input just handled changed what is written or shown
+    /// beyond the pane: the lease, or an agent session.
+    pub(crate) input_changed: bool,
 }
 
-/// Starts the daemon and serves it until the socket closes.
+/// Starts the daemon and serves it until the socket closes. A daemon that
+/// finds another one running leaves quietly.
 pub fn run(paths: Paths) -> Result<()> {
     paths.prepare_runtime()?;
+    // The lock is held until the daemon ends; nothing touches the socket,
+    // the database or a holder without it.
+    let Some(_lock) = lock(&paths.daemon_lock())? else {
+        eprintln!("twyx daemon: another daemon is running");
+        return Ok(());
+    };
+    crate::logs::to_daemon_log(&paths);
+    eprintln!(
+        "twyx daemon: started, pid {}, build {}",
+        std::process::id(),
+        twyx_protocol::BUILD_ID
+    );
     let listener = bind(&paths.socket())?;
     let holder_binary = std::env::current_exe().context("find the twyx binary")?;
     let build = twyx_protocol::BUILD_ID.to_owned();
@@ -235,6 +284,12 @@ pub fn run(paths: Paths) -> Result<()> {
         checks_starting: std::collections::BTreeSet::new(),
         ships: BTreeMap::new(),
         loops: BTreeMap::new(),
+        busy: crate::adoption::Busy::default(),
+        ticks: 0,
+        revived: BTreeMap::new(),
+        revive_due: BTreeMap::new(),
+        focused: std::collections::BTreeSet::new(),
+        input_changed: false,
         legacy: Vec::new(),
         config: twyx_core::config::load(&config_file).unwrap_or_else(|error| {
             eprintln!("twyx daemon: {error}");
@@ -261,6 +316,7 @@ pub fn run(paths: Paths) -> Result<()> {
     }
     daemon.restore_loops();
     daemon.reconcile();
+    daemon.revive_shells();
     daemon.save();
     spawn_ticker(events.clone())?;
     spawn_acceptor(listener, events)?;
@@ -277,6 +333,29 @@ fn spawn_ticker(events: Sender<Event>) -> Result<()> {
         })
         .context("start the daemon ticker")?;
     Ok(())
+}
+
+/// Takes the lock only one daemon may hold, and writes this daemon's pid
+/// in it. `None` when another daemon holds it.
+fn lock(path: &Path) -> Result<Option<std::fs::File>> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("lock {}", path.display())),
+    }
+    let _ = file
+        .set_len(0)
+        .and_then(|()| writeln!(file, "{}", std::process::id()));
+    Ok(Some(file))
 }
 
 fn bind(path: &Path) -> Result<UnixListener> {
@@ -359,6 +438,7 @@ impl Daemon {
                     screen,
                     launch: pane.launch,
                     cwd: pane.cwd,
+                    last_cwd: pane.last_cwd,
                     title: pane.title,
                     history: pane.history,
                     workspace: pane.workspace,
@@ -370,95 +450,10 @@ impl Daemon {
         agents
     }
 
-    /// Takes over every holder that outlived a daemon. A holder with no
-    /// pane row gets one, and is shown in the "Recovered" tab.
-    fn adopt(&mut self) {
-        let Ok(entries) = std::fs::read_dir(self.paths.panes_dir()) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let Ok(pane) = stem.parse::<PaneId>() else {
-                continue;
-            };
-            let (link, welcome) = match HolderLink::connect(
-                path.clone(),
-                pane,
-                self.build.clone(),
-                self.events.clone(),
-            ) {
-                Ok(connected) => connected,
-                Err(error) => {
-                    match error.downcast_ref::<Legacy>() {
-                        // A holder from a build too old to adopt keeps
-                        // running; the user decides when it goes.
-                        Some(legacy) => self.legacy.push(LegacyHolder {
-                            socket: path.to_string_lossy().into_owned(),
-                            major: legacy.major,
-                            pid: legacy.pid,
-                        }),
-                        // A holder that will not answer leaves a stale socket.
-                        None => {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                    }
-                    continue;
-                }
-            };
-            let (cols, rows) = holders::screen_size(&welcome.snapshot);
-            if let Some(entry) = self.panes.get_mut(&pane) {
-                entry.link = Some(link);
-                entry.state = PaneState::Running;
-                entry.screen = Some(welcome.snapshot);
-                entry.cols = cols;
-                entry.rows = rows;
-                continue;
-            }
-            let row = SavedPane {
-                id: pane,
-                workspace: self.default_workspace,
-                cwd: String::new(),
-                spawn_worktree: None,
-                env: Vec::new(),
-                launch: Launch::Unknown,
-                state: PaneState::Running,
-                title: String::new(),
-                cols,
-                rows,
-                history: false,
-                agent: None,
-            };
-            if let Err(error) = self.store.new_pane(&row, Some(pane)) {
-                eprintln!("twyx daemon: {error:#}");
-            }
-            self.panes.insert(
-                pane,
-                Pane {
-                    agent: crate::agents::PaneAgent::default(),
-                    link: Some(link),
-                    cols,
-                    rows,
-                    state: PaneState::Running,
-                    screen: Some(welcome.snapshot),
-                    launch: Launch::Unknown,
-                    cwd: String::new(),
-                    title: String::new(),
-                    history: false,
-                    workspace: self.default_workspace,
-                    spawn_worktree: None,
-                    env: Vec::new(),
-                },
-            );
-        }
-    }
-
     /// Makes the layouts and the panes agree: a leaf without a pane goes, a
     /// live pane without a leaf goes into the "Recovered" tab, and an ended
     /// one without a leaf is forgotten.
-    fn reconcile(&mut self) {
+    pub(crate) fn reconcile(&mut self) {
         for (_, tab) in &mut self.tabs {
             for leaf in tab.layout.leaves() {
                 let known = match &leaf.content {
@@ -491,6 +486,9 @@ impl Daemon {
                 .is_some_and(|entry| entry.link.is_some())
             {
                 recovered.push(pane);
+            } else if self.busy.holders.contains_key(&pane) {
+                // Its holder has not answered yet: the pane keeps its row
+                // and is placed, or dropped, once the holder answers.
             } else {
                 self.panes.remove(&pane);
             }
@@ -558,6 +556,7 @@ impl Daemon {
                     id: *id,
                     workspace: pane.workspace,
                     cwd: pane.cwd.clone(),
+                    last_cwd: pane.last_cwd.clone(),
                     spawn_worktree: pane.spawn_worktree,
                     env: pane.env.clone(),
                     launch: pane.launch.clone(),
@@ -587,6 +586,7 @@ impl Daemon {
             id: PaneId::from_raw(0),
             workspace: pane.workspace,
             cwd: pane.cwd.clone(),
+            last_cwd: None,
             spawn_worktree: pane.spawn_worktree,
             env: pane.env.clone(),
             launch: pane.launch.clone(),
@@ -603,17 +603,40 @@ impl Daemon {
     fn serve(&mut self, inbound: &Receiver<Event>) -> Result<()> {
         while let Ok(event) = inbound.recv() {
             // Screens are not state; everything else is written after it lands.
-            let persist = !matches!(
+            let screens = matches!(
                 &event,
                 Event::Holder {
                     message: FromHolder::Frame { .. } | FromHolder::Snapshot { .. },
                     ..
                 } | Event::Tick
             );
+            // Keys, pastes and the mouse reach a pane and change nothing
+            // written, unless they move the lease or an agent session; each
+            // keystroke is not worth a database write and an overview.
+            let input = matches!(
+                &event,
+                Event::ClientMessage {
+                    message: ToDaemon::Input(event) | ToDaemon::InputTo { event, .. },
+                    ..
+                } if !matches!(event, InputEvent::Focus(_))
+            ) || matches!(
+                &event,
+                Event::ClientMessage {
+                    message: ToDaemon::Scroll { .. },
+                    ..
+                }
+            );
             match event {
-                Event::ClientHello { client, hello, out } => self.client_hello(client, hello, out),
+                Event::ClientHello {
+                    client,
+                    hello,
+                    out,
+                    watch,
+                } => self.client_hello(client, hello, out, watch),
+                Event::Resync { client, panes } => self.resync(client, &panes),
                 Event::ClientMessage { client, message } => {
                     if message == ToDaemon::Shutdown {
+                        eprintln!("twyx daemon: stopped by client {client}");
                         return Ok(());
                     }
                     self.client_message(client, message);
@@ -621,16 +644,33 @@ impl Daemon {
                 Event::ClientGone { client } => self.client_gone(client),
                 Event::Holder { pane, message } => self.holder_message(pane, message),
                 Event::HolderGone { pane } => self.holder_gone(pane),
+                Event::Adopted {
+                    pane,
+                    socket,
+                    adoption,
+                } => self.adopted_later(pane, socket, adoption),
                 Event::Git(done) => self.git_done(done),
                 Event::Tick => {
                     self.tick();
                     self.check_deadlines();
+                    self.retry_busy();
+                    self.kill_overdue();
+                    self.revive_due_shells();
+                    self.look_for_directories();
+                    self.ticks += 1;
+                    if self.ticks.is_multiple_of(60) {
+                        crate::logs::trim(&self.paths.daemon_log());
+                    }
                 }
             }
-            if persist {
+            let changed = std::mem::take(&mut self.input_changed);
+            if !screens && (!input || changed) {
                 self.save();
                 self.settle_inbox();
                 self.send_overview();
+            }
+            if !screens && !input {
+                self.send_pane_focus();
             }
             for (out, message) in self.outbox.take() {
                 let _ = out.send(message);
@@ -639,7 +679,13 @@ impl Daemon {
         Ok(())
     }
 
-    fn client_hello(&mut self, id: u64, hello: ClientHello, out: Sender<FromDaemon>) {
+    fn client_hello(
+        &mut self,
+        id: u64,
+        hello: ClientHello,
+        out: Sender<FromDaemon>,
+        watch: Option<crate::outgoing::Watch>,
+    ) {
         self.post(
             &out,
             FromDaemon::Welcome(ServerHello {
@@ -672,6 +718,7 @@ impl Daemon {
             id,
             Client {
                 out: out.clone(),
+                watch,
                 cols: hello.cols,
                 rows: hello.rows,
                 interactive: hello.interactive,
@@ -684,14 +731,19 @@ impl Daemon {
                 focused: true,
                 seen: std::collections::BTreeSet::new(),
                 colours: None,
+                copying: None,
             },
         );
         if !hello.interactive {
             self.post(&out, FromDaemon::Workspace(self.workspace_info(workspace)));
             return;
         }
+        // A tab whose leaseholder stopped reading follows the new client.
         if let Some(tab) = tab
-            && self.tab(tab).is_some_and(|tab| tab.lease.is_none())
+            && self.tab(tab).is_some_and(|tab| match tab.lease {
+                None => true,
+                Some(lease) => self.stalled(lease),
+            })
         {
             self.take_lease(tab, id);
         }
@@ -826,9 +878,14 @@ impl Daemon {
                     self.refuse(id, format!("pane {pane} is not running"));
                     return;
                 };
-                // Not the user's own keys, so an integration's state stays.
+                // Not the user's own keys, so an integration's state stays,
+                // and a pane the user scrolled back stays where it is.
                 for event in input {
-                    link.send(ToHolder::Input(event));
+                    link.send(if link.scrolls() {
+                        ToHolder::Scripted(event)
+                    } else {
+                        ToHolder::Input(event)
+                    });
                 }
             }
             ToDaemon::Commit { worktree, message } => self.commit(id, worktree, message),
@@ -886,43 +943,26 @@ impl Daemon {
                 }
                 self.broadcast_workspace();
             }
+            // The panes hear of it once the event is handled.
             ToDaemon::Input(InputEvent::Focus(focused)) => {
                 if let Some(client) = self.clients.get_mut(&id) {
                     client.focused = focused;
                 }
-                if let Some(pane) = self.focused_pane(id)
-                    && let Some(link) = self.panes.get(&pane).and_then(|entry| entry.link.as_ref())
-                {
-                    link.send(ToHolder::Input(InputEvent::Focus(focused)));
-                }
             }
-            ToDaemon::Input(event) => {
-                self.uses += 1;
-                if let Some(client) = self.clients.get_mut(&id) {
-                    client.used = self.uses;
-                }
-                let Some(tab) = self.client(id).and_then(|client| client.tab) else {
-                    return;
-                };
-                // Input from an interactive client takes the lease before the
-                // input reaches the pane.
-                if self.tab(tab).is_some_and(|tab| tab.lease != Some(id)) {
-                    self.take_lease(tab, id);
-                }
-                let answers = match &event {
-                    InputEvent::Key(key) => key.kind != KeyKind::Release,
-                    InputEvent::Paste(_) => true,
-                    InputEvent::Mouse(_) | InputEvent::Focus(_) => false,
-                };
-                if let Some(pane) = self.focused_pane(id)
+            ToDaemon::Input(event) => self.input(id, None, event),
+            ToDaemon::InputTo { pane, event } => {
+                self.input(id, Some(PaneId::from_raw(pane)), event);
+            }
+            // Only a pane of the tab the client shows: the viewport is the
+            // pane's, so a scroll moves it for every client.
+            ToDaemon::Scroll { pane, lines } => {
+                let pane = PaneId::from_raw(pane);
+                if self.shows(id, pane)
                     && let Some(entry) = self.panes.get(&pane)
                     && let Some(link) = &entry.link
-                    && entry.state == PaneState::Running
+                    && link.scrolls()
                 {
-                    link.send(ToHolder::Input(event));
-                    if answers {
-                        self.user_input(pane);
-                    }
+                    link.send(ToHolder::Scroll { lines });
                 }
             }
             ToDaemon::TakeLease => {
@@ -993,9 +1033,31 @@ impl Daemon {
                 }
             }
             ToDaemon::Copy(action) => {
-                if let Some(pane) = self.focused_pane(id)
-                    && let Some(entry) = self.panes.get(&pane)
+                // Copy mode stays in the pane it opened in, wherever the
+                // focus went since, so its keys and its Esc reach that pane.
+                let copying = self.client(id).and_then(|client| client.copying);
+                let pane = match copying {
+                    Some(pane) if action != CopyAction::Enter => Some(pane),
+                    _ => self.focused_pane(id),
+                };
+                let Some(pane) = pane else {
+                    return;
+                };
+                if let Some(client) = self.clients.get_mut(&id) {
+                    client.copying = match action {
+                        CopyAction::Exit | CopyAction::Yank => None,
+                        _ => Some(pane),
+                    };
+                }
+                // Copy mode opened again elsewhere closes where it was.
+                if let Some(left) = copying
+                    && left != pane
+                {
+                    self.release_copy(left);
+                }
+                if let Some(entry) = self.panes.get(&pane)
                     && let Some(link) = &entry.link
+                    && link.copies()
                 {
                     link.send(ToHolder::Copy(action));
                 }
@@ -1085,6 +1147,21 @@ impl Daemon {
         }
     }
 
+    /// Whether a client stopped reading what the daemon writes it.
+    fn stalled(&self, id: u64) -> bool {
+        self.clients
+            .get(&id)
+            .and_then(|client| client.watch.as_ref())
+            .is_some_and(crate::outgoing::Watch::stalled)
+    }
+
+    /// Sends a client that fell behind each pane whose frames it dropped.
+    fn resync(&self, id: u64, panes: &[PaneId]) {
+        for pane in panes {
+            self.snapshot(id, *pane);
+        }
+    }
+
     fn snapshot(&self, id: u64, pane: PaneId) {
         let Some(entry) = self.panes.get(&pane) else {
             return;
@@ -1108,6 +1185,84 @@ impl Daemon {
         }
     }
 
+    /// An input event from a client for a pane of the tab it shows: the
+    /// focused one, or `to`.
+    fn input(&mut self, id: u64, to: Option<PaneId>, event: InputEvent) {
+        self.uses += 1;
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.used = self.uses;
+        }
+        let Some(tab) = self.client(id).and_then(|client| client.tab) else {
+            return;
+        };
+        let pane = match to {
+            None => self.focused_pane(id),
+            // A pane the client does not show gets nothing, and the input
+            // takes no lease.
+            Some(pane) if !self.shows(id, pane) => return,
+            Some(pane) => Some(pane),
+        };
+        // Input from an interactive client takes the lease before the
+        // input reaches the pane.
+        if self.tab(tab).is_some_and(|tab| tab.lease != Some(id)) {
+            self.take_lease(tab, id);
+            self.input_changed = true;
+        }
+        // What the wheel sends a pane that is not the focused one, such as
+        // its arrow keys, answers no agent.
+        let answers = to.is_none()
+            && match &event {
+                InputEvent::Key(key) => key.kind != KeyKind::Release,
+                InputEvent::Paste(_) => true,
+                InputEvent::Mouse(_) | InputEvent::Focus(_) => false,
+            };
+        if let Some(pane) = pane
+            && let Some(entry) = self.panes.get(&pane)
+            && let Some(link) = &entry.link
+            && entry.state == PaneState::Running
+        {
+            link.send(ToHolder::Input(event));
+            if answers {
+                self.input_changed |= self.user_input(pane);
+            }
+        }
+    }
+
+    /// Whether a pane is in the tab the client shows.
+    fn shows(&self, id: u64, pane: PaneId) -> bool {
+        self.client(id)
+            .and_then(|client| client.tab)
+            .and_then(|tab| self.tab(tab))
+            .is_some_and(|entry| {
+                entry
+                    .layout
+                    .leaves()
+                    .iter()
+                    .any(|leaf| leaf.terminal() == Some(pane))
+            })
+    }
+
+    /// Closes copy mode in a pane that no client has open any more. Copy
+    /// mode is the pane's, shared by every client that opened it there.
+    fn release_copy(&self, pane: PaneId) {
+        if !self
+            .clients
+            .values()
+            .any(|client| client.copying == Some(pane))
+        {
+            self.close_copy(pane);
+        }
+    }
+
+    /// Closes copy mode in a pane, in a holder that has it.
+    fn close_copy(&self, pane: PaneId) {
+        if let Some(link) = self.panes.get(&pane).and_then(|entry| entry.link.as_ref())
+            && link.copies()
+        {
+            link.send(ToHolder::Copy(CopyAction::Exit));
+        }
+    }
+
     fn client_gone(&mut self, id: u64) {
         self.waiting.retain(|waiting| waiting.client != id);
         let Some(gone) = self.clients.remove(&id) else {
@@ -1115,6 +1270,21 @@ impl Daemon {
         };
         if !gone.interactive {
             return;
+        }
+        // Copy mode the client left open would stay open with no keymap in
+        // copy mode to close it. When the last client goes, no pane stays in
+        // copy mode or scrolled into its history: the next client to attach
+        // finds every pane at its live screen.
+        if let Some(pane) = gone.copying {
+            self.release_copy(pane);
+        }
+        if !self.clients.values().any(|client| client.interactive) {
+            let panes: Vec<PaneId> = self.panes.keys().copied().collect();
+            for pane in panes {
+                if Some(pane) != gone.copying {
+                    self.close_copy(pane);
+                }
+            }
         }
         let leased: Vec<u64> = self
             .tabs
@@ -1200,12 +1370,13 @@ impl Daemon {
     fn holder_message(&mut self, pane: PaneId, message: FromHolder) {
         if self.closing.contains_key(&pane) {
             if let FromHolder::Exited(_) = message
-                && let Some(link) = self.closing.remove(&pane)
+                && let Some((link, _)) = self.closing.remove(&pane)
             {
                 link.send(ToHolder::AckExit);
                 // A checkpoint between the close and the exit may have
                 // written the history again.
                 let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
+                crate::logs::forget_empty(&self.paths, pane);
                 self.advance_removals();
             }
             return;
@@ -1285,6 +1456,7 @@ impl Daemon {
     /// Deletes the history of panes that no longer exist, such as one
     /// closed while the daemon went down (Invariant 22).
     fn sweep_history(&self) {
+        crate::logs::sweep_panes(&self.paths, |pane| self.panes.contains_key(&pane));
         let Ok(entries) = std::fs::read_dir(self.paths.history()) else {
             return;
         };
@@ -1304,6 +1476,7 @@ impl Daemon {
         if self.closing.remove(&pane).is_some() {
             // A checkpoint after the close may have written the history again.
             let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
+            crate::logs::forget_empty(&self.paths, pane);
             self.advance_removals();
         }
         let Some(entry) = self.panes.get_mut(&pane) else {
@@ -1315,13 +1488,25 @@ impl Daemon {
             self.pane_ended(pane);
             self.check_gone(pane);
             self.ship_gone(pane);
-            // A holder that went without an exit status crashed or was killed.
-            if self.panes.contains_key(&pane) {
-                self.raise(pane, twyx_core::inbox::Reason::Failed);
+            // A shell comes back in its leaf, its output above, after a
+            // moment.
+            if self.revivable(pane) {
+                self.revive_later(pane);
+                self.broadcast_pane(pane);
+                return;
             }
-            self.broadcast_pane(pane);
-            self.loop_lost(pane);
+            self.lost_for_good(pane);
         }
+    }
+
+    /// A pane whose holder went without an exit status, and that does not
+    /// come back by itself: it crashed or was killed.
+    pub(crate) fn lost_for_good(&mut self, pane: PaneId) {
+        if self.panes.contains_key(&pane) {
+            self.raise(pane, twyx_core::inbox::Reason::Failed);
+        }
+        self.broadcast_pane(pane);
+        self.loop_lost(pane);
     }
 
     fn signal(&mut self, pane: PaneId, signal: twyx_protocol::holder::Signal) {
@@ -1357,7 +1542,8 @@ impl Daemon {
             Signal::PromptMark(mark) => self.terminal(pane, Terminal::Mark(mark)),
             Signal::Foreground { pid, name } => self.foreground(pane, pid, &name),
             Signal::Screen(found) => self.screen(pane, found),
-            Signal::WorkingDirectory(_) | Signal::Link(_) => {}
+            Signal::WorkingDirectory(url) => self.working_directory(pane, &url),
+            Signal::Link(_) => {}
         }
     }
 
@@ -1437,6 +1623,37 @@ impl Daemon {
             .or(tab.focus.filter(|leaf| tab.layout.contains(*leaf)))
             .or_else(|| tab.layout.leaves().first().map(|leaf| leaf.id))?;
         Some((tab_id, leaf))
+    }
+
+    /// Tells each pane that gained or lost focus. A pane has focus while a
+    /// focused interactive client shows it focused, so switching panes,
+    /// tabs or workspaces reaches the programs that ask for focus events,
+    /// such as Neovim.
+    fn send_pane_focus(&mut self) {
+        let now: std::collections::BTreeSet<PaneId> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.interactive && client.focused)
+            .filter_map(|(id, _)| self.focused_pane(*id))
+            .collect();
+        if now == self.focused {
+            return;
+        }
+        let tell = |pane: &PaneId, focused: bool| {
+            if let Some(entry) = self.panes.get(pane)
+                && entry.state == PaneState::Running
+                && let Some(link) = &entry.link
+            {
+                link.send(ToHolder::Input(InputEvent::Focus(focused)));
+            }
+        };
+        for pane in self.focused.difference(&now) {
+            tell(pane, false);
+        }
+        for pane in now.difference(&self.focused) {
+            tell(pane, true);
+        }
+        self.focused = now;
     }
 
     fn focused_pane(&self, id: u64) -> Option<PaneId> {
@@ -1594,23 +1811,17 @@ fn serve_client(stream: UnixStream, events: Sender<Event>) {
     }
 
     let client = CLIENTS.fetch_add(1, Ordering::Relaxed);
-    let (out, queued) = mpsc::channel::<FromDaemon>();
-    // A client that stops reading is dropped, not buffered without end.
-    let _ = stream.set_write_timeout(Some(twyx_core::tuning::CLIENT_WRITE_TIMEOUT));
-    let mut writer = BufWriter::new(stream);
-    thread::spawn(move || {
-        for message in queued {
-            if wire::write(&mut writer, &message).is_err() {
-                break;
-            }
-        }
-    });
-
+    // A client that stops reading is never waited on: its screens are
+    // coalesced, and one that falls too far behind is shut down.
+    let Ok((out, watch)) = crate::outgoing::spawn(stream, client, events.clone()) else {
+        return;
+    };
     if events
         .send(Event::ClientHello {
             client,
             hello,
-            out: out.clone(),
+            out,
+            watch: Some(watch),
         })
         .is_err()
     {

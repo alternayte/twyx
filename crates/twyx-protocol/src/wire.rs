@@ -26,7 +26,10 @@ pub fn decode_body<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
     postcard::from_bytes(body).context("decode a body")
 }
 
-pub fn write<T: Serialize>(writer: &mut impl Write, message: &T) -> Result<()> {
+/// Encodes one message with its length, ready to write. A message over the
+/// size cap fails here, before any byte reaches the socket, so the
+/// connection stays usable.
+pub fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>> {
     let body = postcard::to_stdvec(message).context("encode a message")?;
     if body.len() > tuning::MAX_MESSAGE_BYTES {
         bail!(
@@ -36,11 +39,20 @@ pub fn write<T: Serialize>(writer: &mut impl Write, message: &T) -> Result<()> {
         );
     }
     let len = u32::try_from(body.len()).context("message length does not fit in 32 bits")?;
-    writer
-        .write_all(&len.to_be_bytes())
-        .and_then(|()| writer.write_all(&body))
-        .and_then(|()| writer.flush())
-        .context("write a message")
+    let mut framed = Vec::with_capacity(4 + body.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(&body);
+    Ok(framed)
+}
+
+/// Writes bytes from [`encode`] and flushes them.
+pub fn write_encoded(writer: &mut impl Write, framed: &[u8]) -> std::io::Result<()> {
+    writer.write_all(framed).and_then(|()| writer.flush())
+}
+
+pub fn write<T: Serialize>(writer: &mut impl Write, message: &T) -> Result<()> {
+    let framed = encode(message)?;
+    write_encoded(writer, &framed).context("write a message")
 }
 
 /// Reads one message, or `None` when the peer closed the stream cleanly.

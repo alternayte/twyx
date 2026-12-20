@@ -1,4 +1,7 @@
-//! Turns outer terminal events into the input events a pane receives.
+//! Turns outer terminal events into the input events a pane receives, and
+//! keeps each held key's repeats and release with whatever took its press.
+
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     Event, KeyCode as CrosstermCode, KeyEvent as CrosstermKey, KeyEventKind as CrosstermKind,
@@ -140,9 +143,407 @@ fn mouse_button(button: CrosstermButton) -> MouseButton {
     }
 }
 
+/// Where a key's press went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// To this pane: its release goes there too.
+    Pane(u64),
+    /// To twyx, which would do the same again: a key held in a sticky mode,
+    /// in an overlay that stays open, or in a review or document leaf.
+    Again,
+    /// To twyx, once: the prefix, or a key that ran a command and changed
+    /// the mode. Holding it does nothing more.
+    Once,
+}
+
+/// What becomes of a key event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    /// Handle it as a press.
+    Press,
+    /// A release for this pane, which took the press.
+    Pane(u64),
+    /// Nothing: a repeat or release of a key twyx took.
+    Drop,
+}
+
+/// Presses of one key closer together than this are the terminal's
+/// auto-repeat, not a person pressing it again: repeat rates run from about
+/// 15 to 50 a second, and pressing a key twice takes longer.
+pub const REPEAT_GAP: Duration = Duration::from_millis(80);
+
+/// One key held, as far as twyx knows.
+#[derive(Debug, Clone, Copy)]
+struct Key {
+    code: KeyCode,
+    /// The modifiers its last press or repeat was made with.
+    mods: Modifiers,
+    route: Route,
+    /// When the read that brought its last press or repeat was made.
+    at: Instant,
+    /// Whether that press came as fast as auto-repeat after the one
+    /// before: the key is held and repeating, not pressed twice.
+    fast: bool,
+}
+
+/// The keys held now and where each one's press went, so a key twyx takes
+/// is all twyx's: its repeats do not toggle a mode back, and its release
+/// does not reach a pane as a stray key.
+///
+/// A terminal that reports event types says which events are repeats and
+/// releases. One that does not, such as one with only the kitty protocol's
+/// disambiguation, sends a held key as more presses; presses of a key twyx
+/// took once that come as fast as auto-repeat, once the key is repeating,
+/// are taken as repeats. The first repeat comes after the terminal's repeat
+/// delay and looks like a second press, so it is still handled as one, and
+/// so is a quick second tap of a key that was not repeating.
+///
+/// Times are those of the reads that brought the keys. Presses that came in
+/// one read were typed or sent together, such as the prefix twice over a
+/// slow link, so each counts; so does the same key with other modifiers.
+#[derive(Debug, Default)]
+pub struct Held {
+    keys: Vec<Key>,
+}
+
+impl Held {
+    /// The most keys held at once that are remembered.
+    const LIMIT: usize = 32;
+
+    /// What to do with `key`, which a read made `at` brought, before it is
+    /// handled.
+    pub fn next(&mut self, key: &KeyEvent, at: Instant) -> Next {
+        let code = same_key(key.code);
+        let mods = chord_mods(key.mods);
+        match key.kind {
+            KeyKind::Press => match self.keys.iter_mut().find(|held| held.code == code) {
+                Some(held)
+                    if held.route == Route::Once
+                        && held.fast
+                        && held.mods == mods
+                        && at > held.at
+                        && at.duration_since(held.at) < REPEAT_GAP =>
+                {
+                    held.at = at;
+                    Next::Drop
+                }
+                _ => Next::Press,
+            },
+            // A repeat whose press is unknown, say from before a
+            // reconnect, is a press.
+            KeyKind::Repeat => match self.route(code) {
+                Some(Route::Once) => Next::Drop,
+                _ => Next::Press,
+            },
+            KeyKind::Release => {
+                let route = self.route(code);
+                self.keys.retain(|held| held.code != code);
+                match route {
+                    Some(Route::Pane(pane)) => Next::Pane(pane),
+                    _ => Next::Drop,
+                }
+            }
+        }
+    }
+
+    /// Notes where a press or repeat of `code` with `mods`, which a read
+    /// made `at` brought, went.
+    pub fn pressed(&mut self, code: KeyCode, mods: Modifiers, route: Route, at: Instant) {
+        let code = same_key(code);
+        let fast = self
+            .keys
+            .iter()
+            .find(|held| held.code == code)
+            .is_some_and(|held| at.saturating_duration_since(held.at) < REPEAT_GAP);
+        self.keys.retain(|held| held.code != code);
+        if self.keys.len() == Self::LIMIT {
+            self.keys.remove(0);
+        }
+        self.keys.push(Key {
+            code,
+            mods: chord_mods(mods),
+            route,
+            at,
+            fast,
+        });
+    }
+
+    /// Forgets every held key, when the keys' targets are gone.
+    pub fn clear(&mut self) {
+        self.keys.clear();
+    }
+
+    fn route(&self, code: KeyCode) -> Option<Route> {
+        self.keys
+            .iter()
+            .find(|held| held.code == code)
+            .map(|held| held.route)
+    }
+}
+
+/// The modifiers that make a chord, without the lock keys.
+fn chord_mods(mods: Modifiers) -> Modifiers {
+    mods - (Modifiers::CAPS_LOCK | Modifiers::NUM_LOCK)
+}
+
+/// The key as presses and releases both name it: a shifted letter is sent
+/// as its capital when pressed and as its small letter when released.
+fn same_key(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(ch) => KeyCode::Char(ch.to_ascii_lowercase()),
+        code => code,
+    }
+}
+
+/// Keeps a question twyx asks unbidden, such as the first run's offer of
+/// the agent integrations, from taking keys typed for the pane.
+///
+/// Someone who starts typing as twyx starts types into the pane, not into
+/// a dialog they have not read: the `y` of `echo hey` must not install
+/// anything. A key counts as an answer only when it is `esc`, or the
+/// dialog's own key pressed on its own: after the dialog has been up a
+/// moment and not in a run of typing. Any other key closes the dialog and
+/// goes on to the pane.
+#[derive(Debug, Clone, Copy)]
+pub struct Unasked {
+    shown: Instant,
+    last: Option<Instant>,
+}
+
+impl Unasked {
+    /// How long after the dialog appears keys are still typing begun
+    /// before it.
+    pub const SETTLE: Duration = Duration::from_millis(1000);
+
+    /// Keys closer together than this are typing, not an answer.
+    pub const PAUSE: Duration = Duration::from_millis(500);
+
+    pub fn new(shown: Instant) -> Self {
+        Self { shown, last: None }
+    }
+
+    /// Whether `chord`, which a read made `at` brought, answers the dialog
+    /// whose keys are `keys`; if not, it is the pane's.
+    pub fn answers(&mut self, chord: &twyx_core::keys::Chord, keys: &[char], at: Instant) -> bool {
+        use twyx_core::keys::Key;
+        let typing = at < self.shown + Self::SETTLE
+            || self
+                .last
+                .is_some_and(|last| at.saturating_duration_since(last) < Self::PAUSE);
+        self.last = Some(at);
+        if chord.ctrl || chord.alt {
+            return false;
+        }
+        match chord.key {
+            Key::Escape => true,
+            Key::Char(ch) => !typing && keys.contains(&ch),
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kitty(code: KeyCode, kind: KeyKind) -> KeyEvent {
+        KeyEvent {
+            code,
+            mods: Modifiers::empty(),
+            kind,
+            text: None,
+            shifted: None,
+            base: None,
+        }
+    }
+
+    #[test]
+    fn a_key_the_keymap_took_once_sends_no_repeat_and_no_release() {
+        let mut held = Held::default();
+        let now = Instant::now();
+        let g = KeyCode::Char('g');
+        assert_eq!(held.next(&kitty(g, KeyKind::Press), now), Next::Press);
+        held.pressed(g, Modifiers::empty(), Route::Once, now);
+        assert_eq!(held.next(&kitty(g, KeyKind::Repeat), now), Next::Drop);
+        assert_eq!(held.next(&kitty(g, KeyKind::Release), now), Next::Drop);
+        // Released, it is a fresh key again.
+        assert_eq!(held.next(&kitty(g, KeyKind::Repeat), now), Next::Press);
+    }
+
+    #[test]
+    fn a_key_a_pane_took_is_released_to_that_pane() {
+        let mut held = Held::default();
+        let now = Instant::now();
+        let j = KeyCode::Char('j');
+        held.pressed(j, Modifiers::empty(), Route::Pane(7), now);
+        assert_eq!(held.next(&kitty(j, KeyKind::Repeat), now), Next::Press);
+        held.pressed(j, Modifiers::empty(), Route::Pane(7), now);
+        assert_eq!(held.next(&kitty(j, KeyKind::Release), now), Next::Pane(7));
+        assert_eq!(held.next(&kitty(j, KeyKind::Release), now), Next::Drop);
+    }
+
+    #[test]
+    fn a_key_held_in_a_sticky_mode_repeats_but_is_not_released_to_a_pane() {
+        let mut held = Held::default();
+        let now = Instant::now();
+        let h = KeyCode::Char('h');
+        held.pressed(h, Modifiers::empty(), Route::Again, now);
+        assert_eq!(held.next(&kitty(h, KeyKind::Repeat), now), Next::Press);
+        assert_eq!(held.next(&kitty(h, KeyKind::Release), now), Next::Drop);
+    }
+
+    #[test]
+    fn a_release_nobody_saw_pressed_is_dropped() {
+        let mut held = Held::default();
+        let now = Instant::now();
+        assert_eq!(
+            held.next(&kitty(KeyCode::Char('z'), KeyKind::Release), now),
+            Next::Drop
+        );
+    }
+
+    #[test]
+    fn a_shifted_letter_is_released_by_its_small_letter() {
+        let mut held = Held::default();
+        let now = Instant::now();
+        held.pressed(KeyCode::Char('A'), Modifiers::empty(), Route::Pane(1), now);
+        assert_eq!(
+            held.next(&kitty(KeyCode::Char('a'), KeyKind::Release), now),
+            Next::Pane(1)
+        );
+    }
+
+    #[test]
+    fn only_the_last_keys_are_remembered() {
+        let mut held = Held::default();
+        let now = Instant::now();
+        for ch in ('a'..='z').chain('0'..='9') {
+            held.pressed(KeyCode::Char(ch), Modifiers::empty(), Route::Once, now);
+        }
+        assert_eq!(held.keys.len(), Held::LIMIT);
+        held.clear();
+        assert_eq!(
+            held.next(&kitty(KeyCode::Char('9'), KeyKind::Repeat), now),
+            Next::Press
+        );
+    }
+
+    #[test]
+    fn presses_of_a_key_twyx_took_that_come_as_fast_as_auto_repeat_are_repeats() {
+        // A terminal without event types sends a held prefix as presses:
+        // the first after the repeat delay, then one every 30 ms or so.
+        let mut held = Held::default();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let g = KeyCode::Char('g');
+        let press = kitty(g, KeyKind::Press);
+        assert_eq!(held.next(&press, at(0)), Next::Press);
+        held.pressed(g, Modifiers::empty(), Route::Once, at(0));
+        // The first repeat looks like a second press: the prefix twice,
+        // which sends it to the pane.
+        assert_eq!(held.next(&press, at(500)), Next::Press);
+        held.pressed(g, Modifiers::empty(), Route::Pane(1), at(500));
+        // The next opens command mode again, and the rest do nothing.
+        assert_eq!(held.next(&press, at(530)), Next::Press);
+        held.pressed(g, Modifiers::empty(), Route::Once, at(530));
+        for ms in (560..2000).step_by(30) {
+            assert_eq!(held.next(&press, at(ms)), Next::Drop, "at {ms} ms");
+        }
+        // Let go and pressed again, it is a press.
+        assert_eq!(held.next(&press, at(2200)), Next::Press);
+    }
+
+    #[test]
+    fn a_quick_second_press_of_a_key_twyx_took_is_a_press() {
+        let mut held = Held::default();
+        let start = Instant::now();
+        let g = KeyCode::Char('g');
+        held.pressed(g, Modifiers::empty(), Route::Once, start);
+        let again = start + Duration::from_millis(150);
+        assert_eq!(held.next(&kitty(g, KeyKind::Press), again), Next::Press);
+        // A double tap of the prefix, however fast, sends it to the pane.
+        for gap in [10, 30, 60] {
+            let mut held = Held::default();
+            held.pressed(g, Modifiers::CTRL, Route::Once, start);
+            let mut prefix = kitty(g, KeyKind::Press);
+            prefix.mods = Modifiers::CTRL;
+            let again = start + Duration::from_millis(gap);
+            assert_eq!(held.next(&prefix, again), Next::Press, "{gap} ms");
+        }
+    }
+
+    #[test]
+    fn presses_that_came_in_one_read_each_count() {
+        // The prefix twice in one read, over a slow link: the second sends
+        // the prefix to the pane, and the next key is the pane's.
+        let mut held = Held::default();
+        let read = Instant::now();
+        let g = KeyCode::Char('g');
+        let mut prefix = kitty(g, KeyKind::Press);
+        prefix.mods = Modifiers::CTRL;
+        assert_eq!(held.next(&prefix, read), Next::Press);
+        held.pressed(g, Modifiers::CTRL, Route::Once, read);
+        assert_eq!(held.next(&prefix, read), Next::Press);
+        // A read a moment later is auto-repeat again.
+        held.pressed(g, Modifiers::CTRL, Route::Once, read);
+        let later = read + Duration::from_millis(30);
+        assert_eq!(held.next(&prefix, later), Next::Drop);
+    }
+
+    #[test]
+    fn the_same_key_with_other_modifiers_is_another_key() {
+        let mut held = Held::default();
+        let start = Instant::now();
+        let g = KeyCode::Char('g');
+        held.pressed(g, Modifiers::CTRL, Route::Once, start);
+        let soon = start + Duration::from_millis(20);
+        assert_eq!(held.next(&kitty(g, KeyKind::Press), soon), Next::Press);
+        // Caps lock is not a modifier of the chord.
+        let mut locked = kitty(g, KeyKind::Press);
+        locked.mods = Modifiers::CTRL | Modifiers::CAPS_LOCK;
+        held.pressed(g, Modifiers::CTRL, Route::Once, start);
+        assert_eq!(held.next(&locked, soon), Next::Drop);
+    }
+
+    #[test]
+    fn fast_presses_of_a_key_for_a_pane_or_a_sticky_mode_all_count() {
+        let mut held = Held::default();
+        let start = Instant::now();
+        for (code, route) in [
+            (KeyCode::Char('j'), Route::Pane(3)),
+            (KeyCode::Char('h'), Route::Again),
+        ] {
+            for ms in (0..300).step_by(30) {
+                let at = start + Duration::from_millis(ms);
+                assert_eq!(held.next(&kitty(code, KeyKind::Press), at), Next::Press);
+                held.pressed(code, Modifiers::empty(), route, at);
+            }
+        }
+    }
+
+    #[test]
+    fn typing_never_answers_a_question_twyx_asked_unbidden() {
+        use twyx_core::keys::Chord;
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let y: Chord = "y".parse().expect("a key");
+        // Typed as twyx starts.
+        assert!(!Unasked::new(start).answers(&y, &['y'], at(200)));
+        // The `y` of `echo hey`, typed at a person's pace later on.
+        let mut unasked = Unasked::new(start);
+        for (n, ch) in "echo hey".chars().enumerate() {
+            let key = Chord::plain(twyx_core::keys::Key::Char(ch));
+            let ms = 3000 + 150 * n as u64;
+            assert!(!unasked.answers(&key, &['y'], at(ms)), "{ch}");
+        }
+        // Any key but the answer is the pane's.
+        let e: Chord = "e".parse().expect("a key");
+        assert!(!Unasked::new(start).answers(&e, &['y'], at(3000)));
+        // `y` on its own once the dialog is up, and `esc` any time, answer.
+        assert!(Unasked::new(start).answers(&y, &['y'], at(3000)));
+        let esc: Chord = "esc".parse().expect("a key");
+        assert!(Unasked::new(start).answers(&esc, &['y'], at(10)));
+    }
 
     #[test]
     fn a_plain_key_carries_the_text_a_pane_would_insert() {

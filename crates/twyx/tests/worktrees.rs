@@ -938,13 +938,21 @@ command = "sleep 30"
     assert_eq!(slow.outcome, Some(Outcome::TimedOut));
     assert!(started.elapsed() < Duration::from_secs(10));
     let pid = std::fs::read_to_string(main.parent().unwrap().join("slow.pid")).unwrap();
-    let alive = Command::new("kill")
-        .args(["-0", pid.trim()])
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success();
-    assert!(!alive, "the timeout killed the whole process group");
+    // The killed background sleep is orphaned to init, which may take its
+    // time to reap it: a zombie is dead.
+    let running = || {
+        let stat = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid.trim()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&stat.stdout);
+        !stat.trim().is_empty() && !stat.trim_start().starts_with('Z')
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while running() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!running(), "the timeout killed the whole process group");
 
     client
         .send(&ToDaemon::RunCheck {
@@ -1153,4 +1161,60 @@ fn staging_follows_review_hunks_and_commit_and_push_run_in_panes() {
         git(&main, &["rev-parse", "--abbrev-ref", "@{upstream}"]),
         "origin/main\n"
     );
+}
+
+/// Sends a signal, such as `STOP` or `CONT`, to the holder of `pane`.
+fn signal_holder(sandbox: &Sandbox, pane: u64, signal: &str) {
+    let socket = sandbox.root.join("run/twyx/panes").join(format!(
+        "{}.sock",
+        twyx_core::pane::PaneId::from_raw(pane).stem()
+    ));
+    let status = Command::new("pkill")
+        .arg(format!("-{signal}"))
+        .arg("-f")
+        .arg(&socket)
+        .status()
+        .unwrap();
+    assert!(status.success(), "no holder for pane {pane}");
+}
+
+#[test]
+fn a_check_whose_holder_answers_late_after_a_restart_keeps_its_result() {
+    let mut sandbox = Sandbox::new("latecheck");
+    std::fs::create_dir_all(sandbox.root.join("config/twyx")).unwrap();
+    std::fs::write(
+        sandbox.root.join("config/twyx/config.toml"),
+        "[[check]]\nname = \"slow\"\ncommand = \"sleep 3\"\n",
+    )
+    .unwrap();
+    sandbox.start();
+    let main = repo(&sandbox, "app");
+    let mut client = Client::command(&sandbox.socket());
+    open(&mut client, &main);
+    let worktree = overview(&mut client).projects[0].worktrees[0].worktree;
+    client
+        .send(&ToDaemon::RunCheck {
+            worktree,
+            name: "slow".to_owned(),
+        })
+        .unwrap();
+    let pane = client.expect("the start", |message| match message {
+        FromDaemon::CheckStarted { name, pane, .. } if name == "slow" => Some(*pane),
+        _ => None,
+    });
+    drop(client);
+
+    // The daemon restarts while the check's holder is stopped, so it does
+    // not answer in time; the check's command goes on and ends meanwhile.
+    sandbox.kill();
+    signal_holder(&sandbox, pane, "STOP");
+    sandbox.start();
+    let mut client = Client::command(&sandbox.socket());
+    std::thread::sleep(Duration::from_secs(3));
+    signal_holder(&sandbox, pane, "CONT");
+    let run = client.expect("the check's end", |message| match message {
+        FromDaemon::CheckEnded(run) if run.name == "slow" => Some(run.clone()),
+        _ => None,
+    });
+    assert_eq!(run.outcome, Some(Outcome::Pass), "{run:?}");
 }

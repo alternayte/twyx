@@ -190,6 +190,7 @@ impl Daemon {
             launch: Launch::Command(argv),
             spawn_worktree: Some(worktree),
             cwd,
+            last_cwd: None,
             title: command.clone(),
             history: self.config.history,
             workspace,

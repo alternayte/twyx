@@ -14,7 +14,7 @@ use twyx_core::pane::PaneId;
 use twyx_holder::engine::{self, Geometry};
 use twyx_holder::pty::Spawn;
 use twyx_holder::runtime::{self, Config};
-use twyx_protocol::grid::{Cell, Frame, Row, Screen, Snapshot};
+use twyx_protocol::grid::{Cell, Frame, Row, Screen, Snapshot, Viewport};
 use twyx_protocol::holder::{FromHolder, Hello, MAJOR, MINOR, Signal, ToHolder, Welcome};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 use twyx_protocol::wire;
@@ -25,12 +25,14 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct Seen {
     pub screen: Option<Screen>,
     pub rows: Vec<Row>,
+    pub viewport: Viewport,
     pub clipboard: Vec<String>,
     pub exited: bool,
 }
 
 pub struct Pane {
     socket_dir: PathBuf,
+    socket: PathBuf,
     writer: UnixStream,
     pub seen: Arc<Mutex<Seen>>,
 }
@@ -74,27 +76,31 @@ impl Pane {
             .expect("the holder runs");
         });
 
-        let (reader, mut writer) = connect(&socket);
-        wire::write(
-            &mut writer,
-            &ToHolder::Hello(Hello {
-                major: MAJOR,
-                minor: MINOR,
-                pane: 1,
-                build: "test".to_owned(),
-            }),
-        )
-        .expect("send the hello");
-
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let sink = Arc::clone(&seen);
-        thread::spawn(move || follow(reader, &sink));
-
+        let writer = attach(&socket, &seen);
         Self {
             socket_dir,
+            socket,
             writer,
             seen,
         }
+    }
+
+    /// Closes this daemon's link to the holder, as a daemon that goes away
+    /// does, and attaches again as the next daemon.
+    pub fn reattach(&mut self) {
+        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+        // The holder sees the link close before the next one attaches.
+        thread::sleep(Duration::from_millis(200));
+        self.writer = attach(&self.socket, &self.seen);
+    }
+
+    pub fn command(&mut self, command: ToHolder) {
+        wire::write(&mut self.writer, &command).expect("send a command");
+    }
+
+    pub fn viewport(&self) -> Viewport {
+        self.seen.lock().unwrap().viewport
     }
 
     pub fn send(&mut self, event: InputEvent) {
@@ -197,6 +203,24 @@ impl Drop for Pane {
     }
 }
 
+/// Connects as a daemon does, and follows what the holder sends.
+fn attach(socket: &Path, seen: &Arc<Mutex<Seen>>) -> UnixStream {
+    let (reader, mut writer) = connect(socket);
+    wire::write(
+        &mut writer,
+        &ToHolder::Hello(Hello {
+            major: MAJOR,
+            minor: MINOR,
+            pane: 1,
+            build: "test".to_owned(),
+        }),
+    )
+    .expect("send the hello");
+    let sink = Arc::clone(seen);
+    thread::spawn(move || follow(reader, &sink));
+    writer
+}
+
 fn connect(socket: &Path) -> (BufReader<UnixStream>, UnixStream) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -218,6 +242,7 @@ fn follow(mut reader: BufReader<UnixStream>, seen: &Mutex<Seen>) {
                 let snapshot: Snapshot = wire::decode_body(&snapshot).expect("decode a snapshot");
                 seen.screen = Some(snapshot.screen);
                 seen.rows = snapshot.rows;
+                seen.viewport = snapshot.viewport;
             }
             FromHolder::Frame { body, .. } => {
                 let frame: Frame = wire::decode_body(&body).expect("decode a frame");
@@ -229,6 +254,7 @@ fn follow(mut reader: BufReader<UnixStream>, seen: &Mutex<Seen>) {
                     }
                 }
                 seen.screen = Some(frame.screen);
+                seen.viewport = frame.viewport;
             }
             FromHolder::Signal(Signal::ClipboardWrite(text)) => seen.clipboard.push(text),
             FromHolder::Exited(_) => seen.exited = true,

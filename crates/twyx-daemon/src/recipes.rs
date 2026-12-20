@@ -428,6 +428,7 @@ impl Daemon {
                     },
                     spawn_worktree: self.worktree_at(&cwd),
                     cwd,
+                    last_cwd: None,
                     title: String::new(),
                     history: self.config.history,
                     workspace,

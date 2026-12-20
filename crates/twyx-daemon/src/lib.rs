@@ -3,6 +3,7 @@
 //!
 //! This crate is the only place that opens the database or runs Git.
 
+mod adoption;
 mod agents;
 mod api;
 mod checks;
@@ -14,11 +15,15 @@ mod git;
 mod holders;
 mod inbox;
 mod inject;
+mod logs;
 mod loops;
 mod notes;
+mod outgoing;
 pub mod peer;
+mod reap;
 mod recipes;
 mod review;
+mod revive;
 mod setup;
 mod ship;
 mod store;

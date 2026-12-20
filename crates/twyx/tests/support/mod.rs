@@ -15,7 +15,7 @@ use twyx_protocol::client::{
     ClientHello, FromDaemon, Launch, MAJOR, MINOR, PaneInfo, Place, ServerHello, ToDaemon,
     WorkspaceInfo,
 };
-use twyx_protocol::grid::{Frame, Snapshot};
+use twyx_protocol::grid::{Frame, Snapshot, Viewport};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 use twyx_protocol::wire;
 
@@ -26,8 +26,20 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new(name: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("twyx-daemon-test-{}-{name}", std::process::id()));
+        // A Unix socket path holds at most 103 bytes on macOS, where the
+        // temporary directory alone takes about 50; this says so on Linux
+        // too, where the temporary directory is short.
+        assert!(
+            name.len() <= 16,
+            "the sandbox name {name:?} is too long for a socket path on macOS"
+        );
+        let root = std::env::temp_dir().join(format!("twyx-t-{}-{name}", std::process::id()));
+        let longest = root.join("run/twyx/panes/1.sock");
+        assert!(
+            longest.as_os_str().len() <= 103,
+            "the sandbox name {name:?} makes a socket path too long for macOS: {}",
+            longest.display()
+        );
         let _ = std::fs::remove_dir_all(&root);
         let runtime = root.join("run/twyx");
         std::fs::create_dir_all(&runtime).expect("create the runtime directory");
@@ -49,6 +61,9 @@ impl Sandbox {
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
+            // macOS's /bin/bash prints four lines about zsh as it starts,
+            // which push a narrow pane's screen into its scrollback.
+            .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         command
@@ -88,14 +103,28 @@ impl Sandbox {
         self.root.to_string_lossy().into_owned()
     }
 
+    /// What the daemon wrote before it opened its log, and its log.
     pub fn daemon_log(&self) -> String {
-        std::fs::read_to_string(self.root.join("daemon.log")).unwrap_or_default()
+        let early = std::fs::read_to_string(self.root.join("daemon.log")).unwrap_or_default();
+        let log = std::fs::read_to_string(self.log_dir().join("daemon.log")).unwrap_or_default();
+        format!("{early}{log}")
+    }
+
+    pub fn log_dir(&self) -> PathBuf {
+        self.root.join("state/twyx/logs")
     }
 }
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
         self.kill();
+        // A failing test shows what the daemon said, as CI keeps no sandbox.
+        if std::thread::panicking() {
+            eprintln!(
+                "--- the daemon's log ---\n{}--- end of the daemon's log ---",
+                self.daemon_log()
+            );
+        }
         // Holders outlive the daemon by design; the sandbox's own end here.
         let _ = Command::new("pkill")
             .arg("-f")
@@ -110,6 +139,8 @@ pub struct Client {
     pub writer: UnixStream,
     pub hello: ServerHello,
     pub screens: HashMap<u64, Vec<Vec<String>>>,
+    /// Where each pane's viewport is, as its last frame said.
+    pub viewports: HashMap<u64, Viewport>,
     pub panes: HashMap<u64, PaneInfo>,
     pub workspace: Option<WorkspaceInfo>,
     pub tab: Option<u64>,
@@ -157,6 +188,7 @@ impl Client {
                 legacy: Vec::new(),
             },
             screens: HashMap::new(),
+            viewports: HashMap::new(),
             panes: HashMap::new(),
             workspace: None,
             tab: None,
@@ -231,9 +263,11 @@ impl Client {
                     .map(|row| row.cells.into_iter().map(|cell| cell.text).collect())
                     .collect();
                 self.screens.insert(*pane, rows);
+                self.viewports.insert(*pane, snapshot.viewport);
             }
             FromDaemon::Frame { pane, body, .. } => {
                 let frame: Frame = wire::decode_body(body).expect("decode a frame");
+                self.viewports.insert(*pane, frame.viewport);
                 let cols = frame.screen.cols as usize;
                 let rows = frame.screen.rows as usize;
                 let screen = self
@@ -310,12 +344,56 @@ impl Client {
         }
     }
 
+    /// Lines the pane's viewport is up from its live screen.
+    pub fn scrolled_up(&self, pane: u64) -> u32 {
+        self.viewports.get(&pane).map_or(0, |viewport| viewport.up)
+    }
+
     pub fn wait_until(&mut self, what: &str, mut done: impl FnMut(&Client) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // As long as a wait could take when each read had its own timeout.
         while !done(self) {
-            assert!(Instant::now() < deadline, "timed out waiting: {what}");
-            self.pump();
+            if !self.pump_before(deadline) {
+                panic!("timed out waiting: {what}");
+            }
         }
+    }
+
+    /// Pumps one message, or says false when none comes before `deadline`,
+    /// so a wait that fails says what it waited for.
+    fn pump_before(&mut self, deadline: Instant) -> bool {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let socket = self.reader.get_ref();
+        let _ = socket.set_read_timeout(Some(left));
+        let read = wire::read::<FromDaemon>(&mut self.reader);
+        let _ = self
+            .reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(10)));
+        let message = match read {
+            Ok(Some(message)) => message,
+            Ok(None) => panic!("the daemon went away"),
+            Err(error) => {
+                let timed_out = error.chain().any(|cause| {
+                    cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        )
+                    })
+                });
+                assert!(timed_out, "read a message: {error:?}");
+                return false;
+            }
+        };
+        if let FromDaemon::Refused { reason } = &message {
+            panic!("the daemon refused: {reason}");
+        }
+        self.track(&message);
+        true
     }
 
     pub fn wait_for_pane(&mut self) -> PaneInfo {
@@ -346,14 +424,15 @@ impl Client {
     }
 
     pub fn wait_for_text(&mut self, pane: u64, needle: &str) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // As long as a wait could take when each read had its own timeout.
         while !self.text(pane).contains(needle) {
-            assert!(
-                Instant::now() < deadline,
-                "the screen never showed {needle:?}: {:?}",
-                self.text(pane)
-            );
-            self.pump();
+            if !self.pump_before(deadline) {
+                panic!(
+                    "pane {pane}'s screen never showed {needle:?}: {:?}",
+                    self.text(pane)
+                );
+            }
         }
     }
 

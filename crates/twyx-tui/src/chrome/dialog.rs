@@ -108,6 +108,7 @@ impl Widget for Dialog<'_> {
             frames: &[Frame {
                 outer,
                 title: self.title,
+                badge: "",
             }],
             focused: Some(0),
         }

@@ -472,6 +472,7 @@ impl Daemon {
                     launch: step.launch,
                     spawn_worktree: Some(worktree),
                     cwd: path,
+                    last_cwd: None,
                     title: String::new(),
                     history: self.config.history,
                     workspace,
@@ -1114,7 +1115,11 @@ impl Daemon {
             let pane = entry
                 .pane
                 .and_then(|pane| self.panes.get(&pane).map(|entry| (pane, entry)));
-            let running = pane.is_some_and(|(_, entry)| entry.state == PaneState::Running);
+            // A pane whose holder has not answered yet is undecided: it is
+            // settled when the holder answers or turns out gone.
+            let running = pane.is_some_and(|(pane, entry)| {
+                entry.state == PaneState::Running || self.busy.holders.contains_key(&pane)
+            });
             let exited = pane.is_some_and(|(_, entry)| {
                 matches!(
                     entry.state,

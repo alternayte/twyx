@@ -17,7 +17,11 @@ notes carry the measured results.
 | Truecolor | Neovim `:hi` with a 24-bit colour | the engine's screen model and the known RGB value |
 | Wide cells and grapheme clusters | CJK text, ZWJ emoji, combining marks | the cursor column from Neovim's RPC does not drift |
 | Osc 8 hyperlinks | a link printed by a program | the client's link state and the visible cells |
-| Synchronized output | a program that draws in one flush | no torn frame while it draws |
+| Synchronized output | a program that holds its screen (mode 2026) while it draws | no frame shows a redraw halfway; a hold that never ends shows after a second |
+| Whole frames from twyx | a resize, a sidebar toggle and a reattach | each frame reaches the outer terminal in one write, its clear inside the synchronized update and the cursor hidden until the frame is done (`crates/twyx-tui/src/emitter.rs` tests) |
+| Cursor shape and blink | Neovim's insert and replace modes, `CSI 5 SP q` from a shell | the engine's cursor shape; the outer terminal gets DECSCUSR only when the shape changes, and its own cursor (`CSI 0 SP q`) and window title back on exit |
+| Wide graphemes in the chrome | a CJK tab name and pane title, a floating pane over half of a wide cell | every wide cell on screen is followed by its spacer, and no spacer stands alone (`crates/twyx-tui/src/compositor.rs` tests) |
+| Reverse video | `CSI ? 5 h` from a pane, as Vim's visual bell | the pane's cells shown inverted |
 | Scroll region and alternate screen | Neovim entering and leaving the alternate screen | screen content after leave |
 | OSC 52 write | Neovim `yy` with `clipboard=unnamed` | the clipboard contains the yanked text |
 
@@ -28,9 +32,13 @@ notes carry the measured results.
 | `<C-i>`, `<Tab>`, `<S-CR>`, `<C-S-x>` arrive as different keys | Ghostty, kitty keyboard protocol on | Neovim's `:map` for each key, each mapping reported separately |
 | Legacy keys through tmux | tmux as the outer terminal | Neovim receives the same keys as above, except the ones legacy encoding cannot express |
 | A 1 MB bracketed paste arrives intact | a script that pastes a generated 1 MB line | byte count in the pane and no lost paste markers |
-| Focus gained and lost | switching windows | Neovim's `FocusGained` and `FocusLost` autocmds fire |
+| Focus gained and lost | switching windows, and moving between panes, tabs and workspaces | Neovim's `FocusGained` and `FocusLost` autocmds fire |
 | Mouse drag resizes a Neovim split | a drag on a split border | Neovim's window layout after the drag |
 | Mouse wheel scrolls a TUI | wheel events in a pager | the visible line range |
+| Alternate scroll (DECSET 1007) | the wheel over `less`, and over a program that sent `CSI ? 1007 l` | three arrow keys a notch reach the program, and none once it turned alternate scroll off (`crates/twyx-tui/src/mouse.rs` tests) |
+| The wheel scrolls a shell's history without copy mode | the wheel over a shell after `seq 1 300`, down at the bottom, then a typed command | down at the bottom draws nothing; up shows older lines and the frame says how far; the status bar stays in normal mode; the typed command runs and the pane is back at the bottom (`crates/twyx/tests/terminal.rs`, `crates/twyx-holder/tests/scroll.rs`) |
+| The wheel reaches the pane under the pointer | the wheel over a pane without the focus | that pane scrolls and the focus stays; what a script sends it leaves it scrolled (`crates/twyx/tests/daemon.rs`) |
+| A scrolled pane stays where the user reads | output, focus reports and key releases in a scrolled pane; then its program ends | the viewport stays on the same text while the history grows under it; only typing brings it back; an ended pane shows its live screen last (`crates/twyx-holder/tests/scroll.rs`) |
 
 ## Agent CLIs
 
@@ -60,7 +68,9 @@ Local only, because they need credentials.
 | A pane survives a daemon crash | `kill -9` the daemon, start it again | the pane is adopted with its screen |
 | A pane survives a daemon upgrade | replace the daemon while a pane runs | the pane is adopted by the new daemon |
 | Pane history after a holder crash | `kill -9` a holder | the restored screen equals the last write, plus any recorded gap |
-| Restore after a host restart | restart the machine | layouts restore, panes show as ended with history |
+| Restore after a host restart | restart the machine | layouts restore; shell panes run again in their last directory with their history above; command panes show as ended with history |
+| A shell survives its holder | `kill -9` a shell pane's holder | a new shell runs in the same leaf and directory, the old output above |
+| No pane stays in copy mode or scrolled back without a client | a client in copy mode goes away, the last client goes away, the daemon goes away; the focus moves while a client is in copy mode | the next client finds every pane at its live screen and out of copy mode; copy mode another client still has open stays open; Esc closes copy mode in the pane it opened in (`crates/twyx/tests/daemon.rs`, `crates/twyx-holder/tests/scroll.rs`) |
 
 ## Running the items
 

@@ -9,15 +9,23 @@
 //!
 //! A thread of its own does the writing. The holder hands it output without
 //! waiting; when it falls behind, the output is dropped and the log records
-//! a gap (Invariant 2).
+//! a gap (Invariant 2). It holds at most one checkpoint and
+//! `HISTORY_QUEUE_BYTES` of output at a time.
+//!
+//! A checkpoint is due when the log has grown about as large as the last
+//! checkpoint, or on a timer that stretches with the checkpoint's size, so a
+//! pane with a deep scrollback that redraws all the time writes it at
+//! `HISTORY_CHECKPOINT_RATE` on average, not every few seconds.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use twyx_core::tuning;
@@ -39,17 +47,33 @@ pub enum Entry {
     Gap,
 }
 
+/// What the holder handed the writer that it has not written yet.
+#[derive(Debug, Default)]
+struct Backlog {
+    records: AtomicUsize,
+    /// Bytes of output.
+    bytes: AtomicUsize,
+    /// A checkpoint waits or is being written.
+    checkpoint: AtomicBool,
+}
+
 /// The holder's end of the history writer.
 #[derive(Debug)]
 pub struct History {
     records: SyncSender<Record>,
+    backlog: Arc<Backlog>,
     /// Output was dropped since the last record that reached the writer.
     gap: bool,
     /// Output arrived since the last checkpoint.
     changed: bool,
     last_checkpoint: Instant,
+    /// No checkpoint is tried before this, after one that could not be
+    /// written.
+    retry: Instant,
     /// Bytes logged since the last checkpoint.
     logged: usize,
+    /// The size of the last checkpoint.
+    last_size: usize,
 }
 
 impl History {
@@ -58,20 +82,29 @@ impl History {
         create_dir(&dir)?;
         let generation = generations(&dir).last().copied().unwrap_or(0);
         let (records, inbound) = mpsc::sync_channel(tuning::HISTORY_QUEUE);
+        let backlog = Arc::new(Backlog::default());
+        let written = Arc::clone(&backlog);
         thread::Builder::new()
             .name("twyx-history".to_owned())
-            .spawn(move || write_records(&dir, generation, &inbound))
+            .spawn(move || write_records(&dir, generation, &inbound, &written))
             .context("start the history writer")?;
-        Ok(Self {
+        Ok(Self::with_writer(records, backlog))
+    }
+
+    fn with_writer(records: SyncSender<Record>, backlog: Arc<Backlog>) -> Self {
+        Self {
             records,
+            backlog,
             gap: false,
             changed: true,
             // The first checkpoint is due at once.
             last_checkpoint: Instant::now()
                 .checked_sub(tuning::HISTORY_CHECKPOINT_INTERVAL)
                 .unwrap_or_else(Instant::now),
+            retry: Instant::now(),
             logged: 0,
-        })
+            last_size: 0,
+        }
     }
 
     /// Hands output to the writer, or records a gap if it is behind.
@@ -81,40 +114,114 @@ impl History {
             return;
         }
         self.gap = false;
-        if self.send(Record::Output(bytes.to_vec())) {
+        let queued = self.backlog.bytes.load(Ordering::Relaxed);
+        if queued + bytes.len() <= tuning::HISTORY_QUEUE_BYTES
+            && self.send(Record::Output(bytes.to_vec()))
+        {
+            self.backlog.bytes.fetch_add(bytes.len(), Ordering::Relaxed);
             self.logged += bytes.len();
         } else {
             self.gap = true;
         }
     }
 
-    /// Whether a checkpoint is due: output changed and the interval passed,
-    /// or the log outgrew its share of the pane's disk cap.
-    pub fn due(&self) -> bool {
-        self.changed
-            && (self.last_checkpoint.elapsed() >= tuning::HISTORY_CHECKPOINT_INTERVAL
-                || self.logged >= tuning::HISTORY_LOG_BYTES)
+    /// How long after the last checkpoint the next is due by time: the
+    /// interval, stretched so timed checkpoints write no more than
+    /// `HISTORY_CHECKPOINT_RATE` on average.
+    fn interval(&self) -> Duration {
+        let stretched =
+            Duration::from_secs((self.last_size / tuning::HISTORY_CHECKPOINT_RATE) as u64);
+        stretched.clamp(
+            tuning::HISTORY_CHECKPOINT_INTERVAL,
+            tuning::HISTORY_CHECKPOINT_MAX_INTERVAL,
+        )
     }
 
-    /// Hands a snapshot to the writer. A writer that is behind gets it on a
-    /// later try.
+    /// How much the log may grow before a checkpoint is due early: its
+    /// share of the pane's disk cap, or as much as the last checkpoint took,
+    /// so a large checkpoint is not rewritten after a little output.
+    fn log_limit(&self) -> usize {
+        tuning::HISTORY_LOG_BYTES.max(self.last_size.min(tuning::HISTORY_DISK_BYTES / 2))
+    }
+
+    /// Whether the writer has room for a checkpoint: none is waiting or
+    /// being written, and its queue is not full.
+    fn writer_ready(&self) -> bool {
+        !self.backlog.checkpoint.load(Ordering::Acquire)
+            && self.backlog.records.load(Ordering::Relaxed) < tuning::HISTORY_QUEUE
+    }
+
+    /// Whether a checkpoint is due: output changed and the interval passed,
+    /// or the log outgrew its limit. None is due while the writer has no
+    /// room for it, so the holder does not encode a snapshot only to drop
+    /// it.
+    pub fn due(&self) -> bool {
+        let now = Instant::now();
+        self.changed
+            && now >= self.retry
+            && (now >= self.last_checkpoint + self.interval() || self.logged >= self.log_limit())
+            && self.writer_ready()
+    }
+
+    /// When the next checkpoint falls due if no more output comes, so the
+    /// holder can sleep until then.
+    pub fn next_due(&self) -> Option<Instant> {
+        if !self.changed {
+            return None;
+        }
+        if !self.writer_ready() {
+            return Some(Instant::now() + tuning::HISTORY_RETRY);
+        }
+        let interval = if self.logged >= self.log_limit() {
+            self.last_checkpoint
+        } else {
+            self.last_checkpoint + self.interval()
+        };
+        Some(interval.max(self.retry))
+    }
+
+    /// Puts the next checkpoint off by an interval, after one that could not
+    /// be made.
+    pub fn postpone(&mut self) {
+        self.retry = Instant::now() + tuning::HISTORY_CHECKPOINT_INTERVAL;
+    }
+
+    /// Hands a snapshot to the writer. A checkpoint that cannot be written
+    /// now is tried again later, never on the next turn of the holder's
+    /// loop, which would encode a snapshot every few milliseconds.
     pub fn checkpoint(&mut self, snapshot: Vec<u8>) {
         if snapshot.len() > tuning::HISTORY_DISK_BYTES {
             // The engine's scrollback budget keeps snapshots well below the
             // cap; one above it is not written, and the log goes on.
+            self.postpone();
+            return;
+        }
+        let size = snapshot.len();
+        // Marked before it is sent, so the writer's mark that it is done
+        // cannot come first. One checkpoint at a time: the next waits until
+        // the writer is done with this one.
+        if self.backlog.checkpoint.swap(true, Ordering::AcqRel) {
+            self.retry = Instant::now() + tuning::HISTORY_RETRY;
             return;
         }
         if self.send(Record::Checkpoint(snapshot)) {
             self.changed = false;
             self.gap = false;
             self.logged = 0;
+            self.last_size = size;
             self.last_checkpoint = Instant::now();
+        } else {
+            self.backlog.checkpoint.store(false, Ordering::Release);
+            self.retry = Instant::now() + tuning::HISTORY_RETRY;
         }
     }
 
     fn send(&self, record: Record) -> bool {
         match self.records.try_send(record) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.backlog.records.fetch_add(1, Ordering::Relaxed);
+                true
+            }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
         }
     }
@@ -157,17 +264,23 @@ fn generations(dir: &Path) -> Vec<u64> {
     found
 }
 
-fn write_records(dir: &Path, mut generation: u64, inbound: &Receiver<Record>) {
+fn write_records(dir: &Path, mut generation: u64, inbound: &Receiver<Record>, backlog: &Backlog) {
     let mut log: Option<File> = None;
     for record in inbound {
         match record {
             Record::Checkpoint(snapshot) => {
                 generation += 1;
                 log = write_checkpoint(dir, generation, &snapshot).ok();
+                drop(snapshot);
+                backlog.checkpoint.store(false, Ordering::Release);
             }
-            Record::Output(bytes) => append(&mut log, OUTPUT, &bytes),
+            Record::Output(bytes) => {
+                append(&mut log, OUTPUT, &bytes);
+                backlog.bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
+            }
             Record::Gap => append(&mut log, GAP, &[]),
         }
+        backlog.records.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -237,10 +350,10 @@ mod tests {
     use super::*;
 
     fn wait_for(mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while !done() {
             assert!(Instant::now() < deadline, "timed out");
-            thread::sleep(std::time::Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -286,18 +399,14 @@ mod tests {
     fn invariant_2_a_writer_that_falls_behind_costs_a_gap_never_a_wait() {
         // A writer that takes nothing: the queue fills and stays full.
         let (records, inbound) = mpsc::sync_channel(2);
-        let mut history = History {
-            records,
-            gap: false,
-            changed: false,
-            last_checkpoint: Instant::now(),
-            logged: 0,
-        };
+        let mut history = History::with_writer(records, Arc::default());
+        history.changed = false;
+        history.last_checkpoint = Instant::now();
         let started = Instant::now();
         for _ in 0..1000 {
             history.output(b"output");
         }
-        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_millis(100));
         assert!(history.gap);
         // Once the writer catches up, the gap is recorded before new output.
         let drained: Vec<Record> = inbound.try_iter().collect();
@@ -307,6 +416,122 @@ mod tests {
         assert!(
             matches!(next.as_slice(), [Record::Gap, Record::Output(bytes)] if bytes == b"later")
         );
+    }
+
+    #[test]
+    fn a_checkpoint_that_cannot_be_written_waits_before_it_is_tried_again() {
+        // A writer that takes nothing, with room for one record.
+        let (records, inbound) = mpsc::sync_channel(1);
+        let mut history = History::with_writer(records, Arc::default());
+        assert!(history.due(), "the first checkpoint is due at once");
+        history.checkpoint(b"first".to_vec());
+        assert!(!history.due(), "written");
+        // The writer would mark it done once written.
+        history.backlog.checkpoint.store(false, Ordering::Release);
+
+        // The writer is full: the next checkpoint is not sent, and the
+        // holder does not try again on its next turn.
+        history.output(b"more");
+        history.last_checkpoint = Instant::now()
+            .checked_sub(tuning::HISTORY_CHECKPOINT_INTERVAL)
+            .expect("an uptime past the interval");
+        history.checkpoint(b"second".to_vec());
+        assert!(!history.due(), "a full writer backs off");
+        assert!(history.next_due().is_some_and(|at| at > Instant::now()));
+
+        // Once the writer took the record, the checkpoint is due again
+        // after the back-off.
+        assert_eq!(inbound.try_iter().count(), 1);
+        history.backlog.records.store(0, Ordering::Relaxed);
+        history.retry = Instant::now();
+        assert!(history.due());
+    }
+
+    #[test]
+    fn a_checkpoint_past_the_disk_cap_is_not_encoded_again_on_every_turn() {
+        let (records, _inbound) = mpsc::sync_channel(4);
+        let mut history = History::with_writer(records, Arc::default());
+        history.output(b"output");
+        history.checkpoint(vec![0; tuning::HISTORY_DISK_BYTES + 1]);
+        assert!(!history.due());
+        let next = history.next_due().expect("still changed");
+        assert!(next >= Instant::now() + tuning::HISTORY_CHECKPOINT_INTERVAL / 2);
+    }
+
+    #[test]
+    fn no_checkpoint_is_due_while_the_writer_queue_is_full() {
+        let (records, _inbound) = mpsc::sync_channel(tuning::HISTORY_QUEUE);
+        let history = History::with_writer(records, Arc::default());
+        assert!(history.due());
+        history
+            .backlog
+            .records
+            .store(tuning::HISTORY_QUEUE, Ordering::Relaxed);
+        assert!(!history.due());
+    }
+
+    #[test]
+    fn one_checkpoint_at_a_time_waits_for_the_writer() {
+        let (records, inbound) = mpsc::sync_channel(tuning::HISTORY_QUEUE);
+        let mut history = History::with_writer(records, Arc::default());
+        history.checkpoint(b"first".to_vec());
+        history.output(b"more");
+        history.logged = tuning::HISTORY_LOG_BYTES;
+        assert!(
+            !history.due(),
+            "no checkpoint while the last is still being written"
+        );
+        assert!(history.next_due().is_some_and(|at| at > Instant::now()));
+
+        // A checkpoint handed over anyway is not queued behind the first.
+        history.checkpoint(b"second".to_vec());
+        assert_eq!(inbound.try_iter().count(), 2, "the first and the output");
+
+        history.backlog.checkpoint.store(false, Ordering::Release);
+        history.retry = Instant::now();
+        assert!(history.due(), "due once the writer is done");
+    }
+
+    #[test]
+    fn a_large_checkpoint_waits_longer_for_the_next() {
+        let (records, _inbound) = mpsc::sync_channel(tuning::HISTORY_QUEUE);
+        let mut history = History::with_writer(records, Arc::default());
+        history.checkpoint(b"small".to_vec());
+        assert_eq!(history.interval(), tuning::HISTORY_CHECKPOINT_INTERVAL);
+        assert_eq!(history.log_limit(), tuning::HISTORY_LOG_BYTES);
+
+        history.backlog.checkpoint.store(false, Ordering::Release);
+        history.checkpoint(vec![0; 8 << 20]);
+        // Eight megabytes at the timed rate: several minutes, never more
+        // than the longest interval.
+        assert!(history.interval() >= Duration::from_secs(240));
+        assert!(history.interval() <= tuning::HISTORY_CHECKPOINT_MAX_INTERVAL);
+        // The log may grow as large as the checkpoint before the next.
+        assert_eq!(history.log_limit(), 8 << 20);
+
+        history.backlog.checkpoint.store(false, Ordering::Release);
+        history.output(b"a spinner");
+        history.logged = tuning::HISTORY_LOG_BYTES;
+        assert!(!history.due());
+        history.logged = 8 << 20;
+        assert!(history.due());
+    }
+
+    #[test]
+    fn queued_output_is_bounded_in_bytes() {
+        // A writer that takes nothing, with room for many records.
+        let (records, _inbound) = mpsc::sync_channel(tuning::HISTORY_QUEUE);
+        let mut history = History::with_writer(records, Arc::default());
+        let chunk = vec![b'x'; 64 << 10];
+        let mut sent = 0;
+        while !history.gap {
+            history.output(&chunk);
+            sent += 1;
+            assert!(sent <= tuning::HISTORY_QUEUE, "never dropped");
+        }
+        let queued = history.backlog.bytes.load(Ordering::Relaxed);
+        assert!(queued <= tuning::HISTORY_QUEUE_BYTES);
+        assert!(queued + chunk.len() > tuning::HISTORY_QUEUE_BYTES);
     }
 
     #[test]

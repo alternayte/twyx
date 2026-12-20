@@ -28,7 +28,7 @@ To update, run the same command again. Then run `twyx daemon stop`. Your panes k
 You need these on PATH:
 
 - Rust through rustup. The repository pins the toolchain, and rustup installs it on the first build.
-- Zig 0.16. The terminal engine builds with it.
+- Zig 0.17. The terminal engine builds with it.
 
 ```sh
 git clone https://github.com/alternayte/twyx.git
@@ -110,8 +110,10 @@ Install twyx on the remote host and run `twyx` there. [docs/ssh.md](docs/ssh.md)
 ## When something is wrong
 
 - `twyx doctor` prints what your terminal supports.
-- `twyx daemon status` tells you if the daemon runs.
+- `twyx daemon status` tells you if the daemon runs, and where its log is.
+- `twyx daemon log` prints the end of the daemon's log, and `twyx daemon log --pane ID` the log of one pane's holder. The logs are in `~/.local/state/twyx/logs`; each is moved aside to a `.1` file past 2 MiB.
 - `twyx daemon stop` stops the daemon. The panes keep running, and the next `twyx` starts a new daemon.
 - The daemon keeps its database and pane history in `~/.local/state/twyx`.
+- Only one daemon runs at a time. When several terminal tabs start `twyx` at once, as after a reboot, they all attach to the same daemon.
 
 Licence: MIT.

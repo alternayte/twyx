@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use twyx_core::keys::CopyMotion;
 use twyx_core::layout::Axis;
 use twyx_protocol::client::{
     FromDaemon, Launch, MAJOR, MINOR, PaneState, Place, ServerHello, ToDaemon,
 };
-use twyx_protocol::holder::PaneColours;
+use twyx_protocol::holder::{CopyAction, PaneColours, ToHolder};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 use twyx_protocol::wire;
 
@@ -319,6 +320,18 @@ impl Sandbox {
         assert!(status.success(), "no holder for pane {pane}");
     }
 
+    /// Sends a pane's holder a signal, such as `STOP` or `CONT`.
+    fn signal_holder(&self, pane: u64, signal: &str) {
+        let socket = self.panes_dir().join(format!("{}.sock", stem(pane)));
+        let status = Command::new("pkill")
+            .arg(format!("-{signal}"))
+            .arg("-f")
+            .arg(&socket)
+            .status()
+            .expect("run pkill");
+        assert!(status.success(), "no holder for pane {pane}");
+    }
+
     /// Starts a holder the daemon has no row for.
     fn stray_holder(&self, pane: u64) {
         let socket = self.panes_dir().join(format!("{}.sock", stem(pane)));
@@ -614,14 +627,11 @@ fn a_command_keeps_a_daemon_from_another_build_that_clients_use() {
     assert_eq!(stopped.recv_timeout(Duration::from_secs(5)), Ok(false));
 }
 
-#[test]
-fn a_holder_too_old_to_adopt_is_listed_with_its_pid() {
+/// Listens on `socket` as a holder from a build too old to adopt.
+fn old_holder(socket: &Path) {
     use std::os::unix::net::UnixListener;
     use twyx_protocol::holder::{FromHolder, ToHolder};
-    let mut sandbox = Sandbox::new("legacy");
-    std::fs::create_dir_all(sandbox.panes_dir()).expect("create the panes directory");
-    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(7)));
-    let listener = UnixListener::bind(&socket).expect("listen as an old holder");
+    let listener = UnixListener::bind(socket).expect("listen as an old holder");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
@@ -632,6 +642,14 @@ fn a_holder_too_old_to_adopt_is_listed_with_its_pid() {
             }
         }
     });
+}
+
+#[test]
+fn a_holder_too_old_to_adopt_is_listed_with_its_pid() {
+    let mut sandbox = Sandbox::new("legacy");
+    std::fs::create_dir_all(sandbox.panes_dir()).expect("create the panes directory");
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(7)));
+    old_holder(&socket);
     sandbox.start();
     let client = sandbox.connect(80, 10);
     assert_eq!(client.hello.legacy.len(), 1);
@@ -895,4 +913,896 @@ fn a_pane_reports_the_leaseholders_paper_and_hears_when_it_changes() {
     ))))
     .unwrap();
     light.wait_for_text(pane, "ESC[?997;1|");
+}
+
+#[test]
+fn a_client_that_stops_reading_loses_the_lease_and_catches_up_with_the_screen() {
+    let mut sandbox = Sandbox::new("stall");
+    sandbox.start();
+    let mut stuck = sandbox.connect(80, 20);
+    let stuck_id = stuck.hello.client;
+    let cwd = sandbox.cwd();
+    let stop = sandbox.root.join("stop");
+    let pane = new_pane_at(
+        &mut stuck,
+        &cwd,
+        sh(&format!(
+            "n=0; while [ ! -e '{}' ]; do n=$((n+1)); echo \"flood line $n\"; done; \
+             echo caught-up-mark; exec cat",
+            stop.display()
+        )),
+        Place::Split(Axis::Row),
+    );
+    stuck.wait_for_text(pane, "flood line");
+
+    // The client stops reading while the pane floods; its writes block.
+    std::thread::sleep(Duration::from_secs(5));
+    let mut fresh = sandbox.connect(70, 12);
+    let fresh_id = fresh.hello.client;
+    fresh.wait_for_lease(Some(fresh_id));
+    assert_ne!(fresh_id, stuck_id);
+
+    // Once the stuck client reads again it gets the pane whole, with no
+    // frame missing in between.
+    std::fs::write(&stop, "").expect("stop the flood");
+    fresh.wait_for_text(pane, "caught-up-mark");
+    stuck.wait_for_text(pane, "caught-up-mark");
+    stuck.wait_for_lease(Some(fresh_id));
+}
+
+#[test]
+fn two_daemons_started_at_once_leave_one_serving_and_it_logs() {
+    let mut sandbox = Sandbox::new("race");
+    let mut started: Vec<std::process::Child> = (0..2)
+        .map(|_| {
+            sandbox
+                .command(&["daemon", "run"])
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start a daemon")
+        })
+        .collect();
+    // The one without the lock leaves at once, and the socket stays good.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let loser = loop {
+        if let Some(index) = started
+            .iter_mut()
+            .position(|child| child.try_wait().expect("poll a daemon").is_some())
+        {
+            break index;
+        }
+        assert!(Instant::now() < deadline, "both daemons kept running");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut lost = started.remove(loser);
+    assert!(lost.wait().expect("the exit").success());
+    sandbox.daemon = started.pop();
+    let client = sandbox.connect(40, 6);
+    assert_eq!(
+        Some(client.hello.pid),
+        sandbox.daemon.as_ref().map(std::process::Child::id),
+        "the daemon with the lock serves the socket"
+    );
+    let log = sandbox.daemon_log();
+    assert!(log.contains("started"), "{log}");
+}
+
+#[test]
+fn a_holder_writes_its_errors_to_its_pane_log() {
+    let mut sandbox = Sandbox::new("panelog");
+    sandbox.start();
+    let mut client = sandbox.connect(40, 6);
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("exec cat"),
+        Place::Split(Axis::Row),
+    );
+    let log = sandbox.log_dir().join(format!("pane-{}.log", stem(pane)));
+    assert!(log.exists(), "no log at {}", log.display());
+}
+
+#[test]
+fn a_stopped_holder_holds_up_nothing_and_is_adopted_once_it_answers() {
+    let mut sandbox = Sandbox::new("stopped");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    let cwd = sandbox.cwd();
+    let live = new_pane_at(
+        &mut client,
+        &cwd,
+        sh("echo live-pane; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    let stopped = new_pane_at(
+        &mut client,
+        &cwd,
+        sh("echo stopped-pane; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(stopped, "stopped-pane");
+    drop(client);
+    sandbox.kill();
+    sandbox.signal_holder(stopped, "STOP");
+
+    let begun = Instant::now();
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    assert!(
+        begun.elapsed() < Duration::from_secs(8),
+        "the daemon waited {:?} for a stopped holder",
+        begun.elapsed()
+    );
+    assert_eq!(client.panes[&live].state, PaneState::Running);
+    assert_eq!(client.panes[&stopped].state, PaneState::Lost);
+    assert!(
+        sandbox
+            .panes_dir()
+            .join(format!("{}.sock", stem(stopped)))
+            .exists(),
+        "a live holder keeps its socket"
+    );
+
+    sandbox.signal_holder(stopped, "CONT");
+    client.wait_until("the woken holder adopted", |c| {
+        c.panes.get(&stopped).map(|info| info.state.clone()) == Some(PaneState::Running)
+    });
+    client.wait_for_text(stopped, "stopped-pane");
+}
+
+#[test]
+fn a_closed_pane_whose_holder_does_not_exit_is_killed() {
+    let mut sandbox = Sandbox::new("stuckclose");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    // A job that ignores the hangup, as nohup does, would outlive the
+    // terminal; it goes with the holder.
+    let job = sandbox.root.join("stuckclose-job");
+    std::fs::write(&job, "trap '' HUP\nsleep 300\n").expect("write the job");
+    let job = job.to_string_lossy().into_owned();
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh(&format!("/bin/sh '{job}' & echo job-started; exec cat")),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(pane, "job-started");
+    let running = |pattern: &str| {
+        Command::new("pgrep")
+            .arg("-f")
+            .arg(pattern)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run pgrep")
+            .success()
+    };
+    assert!(running(&job), "the job did not start");
+    sandbox.signal_holder(pane, "STOP");
+    client.send(&ToDaemon::ClosePane).expect("close the pane");
+    client.wait_until("the pane closed", |c| !c.panes.contains_key(&pane));
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(pane)));
+    let socket = socket.to_string_lossy().into_owned();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while running(&socket) || running(&job) {
+        assert!(
+            Instant::now() < deadline,
+            "the stuck holder or its job outlived the pane"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A shell pane that went to `dir` and printed a line, with its history
+/// written.
+fn shell_in(sandbox: &Sandbox, client: &mut Client, dir: &Path) -> u64 {
+    std::fs::create_dir_all(dir).expect("create the directory");
+    let pane = new_pane_at(
+        client,
+        &sandbox.cwd(),
+        Launch::Shell,
+        Place::Split(Axis::Row),
+    );
+    sandbox.wait_for_history(pane);
+    client.type_text(&format!("cd '{}'; echo old-run-line\r", dir.display()));
+    client.wait_for_text(pane, "\nold-run-line");
+    sandbox.wait_for_history_writes(pane);
+    // The daemon reads where the shell is once a second.
+    std::thread::sleep(Duration::from_millis(2500));
+    pane
+}
+
+/// Waits for the pane that took the leaf of `old`, and checks it is a live
+/// shell in `dir` with the old run above.
+fn wait_for_revived(client: &mut Client, old: u64, dir: &Path) {
+    let mut revived = None;
+    client.wait_until("a shell in the old pane's leaf", |c| {
+        revived = c
+            .panes
+            .values()
+            .find(|info| info.pane != old && info.launch == Launch::Shell)
+            .filter(|info| info.state == PaneState::Running)
+            .map(|info| info.pane);
+        revived.is_some() && !c.panes.contains_key(&old)
+    });
+    let revived = revived.expect("the revived pane");
+    client.wait_for_text(revived, "old-run-line");
+    let leaf_of = |c: &Client| {
+        c.workspace.as_ref().and_then(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.layout.leaves())
+                .find(|leaf| leaf.terminal().map(|pane| pane.raw()) == Some(revived))
+        })
+    };
+    client.wait_until("the revived pane's leaf", |c| leaf_of(c).is_some());
+    let leaf = leaf_of(client).expect("the leaf");
+    client
+        .send(&ToDaemon::FocusLeaf { leaf: leaf.id })
+        .expect("focus the shell");
+    client.type_text("basename \"$PWD\" | tr a-z A-Z\r");
+    let name = dir.file_name().expect("a name").to_string_lossy();
+    client.wait_for_text(revived, &name.to_uppercase());
+}
+
+#[test]
+fn a_shell_pane_comes_back_after_a_reboot_in_its_last_directory() {
+    let mut sandbox = Sandbox::new("revive");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("went-here");
+    let shell = shell_in(&sandbox, &mut client, &dir);
+    let command = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("echo a-command; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(command, "a-command");
+    drop(client);
+
+    // A reboot ends the daemon and every holder.
+    sandbox.kill();
+    sandbox.kill_holder(shell);
+    sandbox.kill_holder(command);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    wait_for_revived(&mut client, shell, &dir);
+    // A command does not run again by itself.
+    assert_eq!(client.panes[&command].state, PaneState::Lost);
+}
+
+#[test]
+fn a_shell_a_holder_too_old_to_adopt_still_runs_is_not_started_again() {
+    let mut sandbox = Sandbox::new("legacy-shell");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("old-build-here");
+    let shell = shell_in(&sandbox, &mut client, &dir);
+    drop(client);
+
+    // An upgrade across a holder protocol bump: the old holder still runs
+    // the shell, and answers the new daemon that it is too old.
+    sandbox.kill();
+    sandbox.kill_holder(shell);
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(shell)));
+    let _ = std::fs::remove_file(&socket);
+    old_holder(&socket);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    assert_eq!(client.hello.legacy.len(), 1);
+    settle(&mut client);
+    assert_eq!(
+        client.panes.get(&shell).map(|info| info.state.clone()),
+        Some(PaneState::Lost)
+    );
+    assert!(
+        !client
+            .panes
+            .values()
+            .any(|info| info.pane != shell && info.launch == Launch::Shell),
+        "a second shell started in the old one's leaf"
+    );
+    assert!(
+        sandbox.history(shell).exists(),
+        "the old shell's history went"
+    );
+}
+
+#[test]
+fn a_shell_whose_holder_dies_comes_back_in_its_leaf() {
+    let mut sandbox = Sandbox::new("crash");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("crashed-here");
+    let shell = shell_in(&sandbox, &mut client, &dir);
+    sandbox.kill_holder(shell);
+    wait_for_revived(&mut client, shell, &dir);
+}
+
+#[test]
+fn moving_focus_between_panes_tells_both_panes() {
+    let mut sandbox = Sandbox::new("panefocus");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    // Each pane asks for focus events; the terminal echoes them.
+    let script = |name: &str| {
+        sh(&format!(
+            "printf '\\033[?1004h'; echo ready-{name}; exec cat"
+        ))
+    };
+    let first = new_pane_at(&mut client, &cwd, script("first"), Place::Split(Axis::Row));
+    client.wait_for_text(first, "ready-first");
+    let second = new_pane_at(&mut client, &cwd, script("second"), Place::Split(Axis::Row));
+    client.wait_for_text(second, "ready-second");
+    // The new pane took the focus from the first.
+    client.wait_for_text(first, "^[[O");
+
+    let leaf = client
+        .workspace
+        .as_ref()
+        .and_then(|workspace| {
+            workspace.tabs[0]
+                .layout
+                .leaves()
+                .into_iter()
+                .find(|leaf| leaf.terminal().map(|pane| pane.raw()) == Some(first))
+        })
+        .expect("the first pane's leaf");
+    client
+        .send(&ToDaemon::FocusLeaf { leaf: leaf.id })
+        .expect("focus the first pane");
+    client.wait_for_text(first, "^[[O^[[I");
+    client.wait_for_text(second, "^[[O");
+
+    // A client whose window loses focus takes it from its pane.
+    client
+        .send(&ToDaemon::Input(InputEvent::Focus(false)))
+        .expect("lose focus");
+    client.wait_for_text(first, "^[[O^[[I^[[O");
+}
+
+#[test]
+fn the_wheel_scrolls_a_pane_without_the_focus_and_typing_into_it_brings_it_back() {
+    let mut sandbox = Sandbox::new("wheel");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let numbers = sh("seq 1 100; exec cat");
+    let left = new_pane_at(&mut client, &cwd, numbers, Place::Split(Axis::Row));
+    client.wait_for_text(left, "100");
+    let right = new_pane_at(&mut client, &cwd, sh("exec cat"), Place::Split(Axis::Row));
+
+    // The right pane has the focus; the wheel scrolls the left one.
+    client
+        .send(&ToDaemon::Scroll {
+            pane: left,
+            lines: -10,
+        })
+        .expect("scroll");
+    client.wait_until("the left pane scrolled", |c| c.scrolled_up(left) == 10);
+    assert!(!client.text(left).contains("100"), "{}", client.text(left));
+
+    // Keys go to the focused pane and leave the scrolled one as it is.
+    client.type_text("right-keys");
+    client.wait_for_text(right, "right-keys");
+    // So does what a script sends it, such as `twyx pane send`.
+    client
+        .send(&ToDaemon::SendToPane {
+            pane: left,
+            input: vec![InputEvent::Key(KeyEvent::press(
+                KeyCode::Char('s'),
+                Modifiers::empty(),
+            ))],
+        })
+        .expect("send to the left pane");
+    std::thread::sleep(Duration::from_millis(300));
+    settle(&mut client);
+    assert_eq!(client.scrolled_up(left), 10);
+
+    // Down past the bottom stops at the live screen.
+    client
+        .send(&ToDaemon::Scroll {
+            pane: left,
+            lines: 30,
+        })
+        .expect("scroll down");
+    client.wait_until("the left pane at the bottom", |c| c.scrolled_up(left) == 0);
+
+    // A key sent to the pane under the pointer brings its viewport back.
+    client
+        .send(&ToDaemon::Scroll {
+            pane: left,
+            lines: -5,
+        })
+        .expect("scroll");
+    client.wait_until("the left pane scrolled", |c| c.scrolled_up(left) == 5);
+    client
+        .send(&ToDaemon::InputTo {
+            pane: left,
+            event: InputEvent::Key(KeyEvent::press(KeyCode::Char('z'), Modifiers::empty())),
+        })
+        .expect("a key for the left pane");
+    client.wait_until("the left pane back at the bottom", |c| {
+        c.scrolled_up(left) == 0
+    });
+    client.wait_for_text(left, "sz");
+    assert!(!client.text(right).contains('z'));
+}
+
+#[test]
+fn a_client_that_goes_away_leaves_no_pane_in_copy_mode_or_scrolled() {
+    let mut sandbox = Sandbox::new("copygone");
+    sandbox.start();
+    let mut first = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let copied = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(copied, "100");
+    let scrolled = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(scrolled, "100");
+    first
+        .send(&ToDaemon::Scroll {
+            pane: scrolled,
+            lines: -10,
+        })
+        .expect("scroll");
+    focus_pane(&mut first, copied);
+    first
+        .send(&ToDaemon::Copy(CopyAction::Enter))
+        .expect("open copy mode");
+    first
+        .send(&ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
+        .expect("move up a page");
+    first.wait_until("both panes up in their history", |c| {
+        c.scrolled_up(copied) > 0 && c.scrolled_up(scrolled) == 10
+    });
+    drop(first);
+
+    let mut next = sandbox.connect(80, 12);
+    next.wait_until("both panes at their live screens", |c| {
+        c.screens.contains_key(&copied)
+            && c.screens.contains_key(&scrolled)
+            && c.scrolled_up(copied) == 0
+            && c.scrolled_up(scrolled) == 0
+    });
+    // Copy mode is closed: a key reaches the program again.
+    focus_pane(&mut next, copied);
+    next.type_text("after");
+    next.wait_for_text(copied, "after");
+}
+
+/// Reads every message the daemon sent before it handled a sync.
+fn settle(client: &mut Client) {
+    client
+        .send(&ToDaemon::Sync { token: 4242 })
+        .expect("send a sync");
+    client.expect("the sync", |message| {
+        matches!(message, FromDaemon::Synced { token: 4242 }).then_some(())
+    });
+}
+
+/// Focuses the leaf that shows a pane, for the client.
+fn focus_pane(client: &mut Client, pane: u64) {
+    let leaf_of = |client: &Client| {
+        client.workspace.as_ref().and_then(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.layout.leaves())
+                .find(|leaf| leaf.terminal().map(|shown| shown.raw()) == Some(pane))
+        })
+    };
+    client.wait_until("the pane's leaf", |c| leaf_of(c).is_some());
+    let leaf = leaf_of(client).expect("the pane's leaf");
+    client
+        .send(&ToDaemon::FocusLeaf { leaf: leaf.id })
+        .expect("focus the pane");
+}
+
+/// Restarts the daemon with the holder of `pane` stopped, so the pane
+/// waits, lost, for its holder to answer.
+fn restart_with_stopped_holder(sandbox: &mut Sandbox, pane: u64) -> Client {
+    sandbox.kill();
+    sandbox.signal_holder(pane, "STOP");
+    sandbox.start();
+    let client = sandbox.connect(80, 12);
+    assert_eq!(client.panes[&pane].state, PaneState::Lost);
+    client
+}
+
+#[test]
+fn a_holder_adopted_late_reports_the_end_it_saw_while_stopped() {
+    let mut sandbox = Sandbox::new("lateexit");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let job = sandbox.root.join("lateexit-job");
+    std::fs::write(&job, "sleep 300\n").expect("write the job");
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh(&format!(
+            "echo late-ready; exec /bin/sh '{}'",
+            job.display()
+        )),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(pane, "late-ready");
+    drop(client);
+    let mut client = restart_with_stopped_holder(&mut sandbox, pane);
+    let before = client.panes.len();
+
+    // The command ends while its holder cannot say so. The holder wakes
+    // between two of the daemon's tries, so when it next answers, its
+    // welcome and the end come at once.
+    std::thread::sleep(twyx_core::tuning::HOLDER_WELCOME_TIMEOUT + Duration::from_millis(500));
+    // Anchored, so the holder, whose arguments name the job too, is spared.
+    let status = Command::new("pkill")
+        .arg("-f")
+        .arg(format!("^/bin/sh {}", job.display()))
+        .status()
+        .expect("run pkill");
+    assert!(status.success(), "the job was not running");
+    sandbox.signal_holder(pane, "CONT");
+    client.wait_until("the end the holder saw", |c| {
+        matches!(
+            c.panes.get(&pane).map(|info| &info.state),
+            Some(PaneState::Killed { .. } | PaneState::Exited { .. })
+        )
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    settle(&mut client);
+    assert_eq!(
+        client.panes.len(),
+        before,
+        "a pane appeared: {:?}",
+        client.panes
+    );
+    assert!(matches!(
+        client.panes[&pane].state,
+        PaneState::Killed { .. } | PaneState::Exited { .. }
+    ));
+}
+
+#[test]
+fn a_pane_closed_before_its_holder_answers_does_not_come_back() {
+    let mut sandbox = Sandbox::new("lateclose");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("echo close-me; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(pane, "close-me");
+    drop(client);
+    let mut client = restart_with_stopped_holder(&mut sandbox, pane);
+    focus_pane(&mut client, pane);
+    client.send(&ToDaemon::ClosePane).expect("close the pane");
+    client.wait_until("the pane closed", |c| !c.panes.contains_key(&pane));
+
+    // Once the holder answers it is told to end, and its pane stays closed.
+    sandbox.signal_holder(pane, "CONT");
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(pane)));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let alive = Command::new("pgrep")
+            .arg("-f")
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run pgrep")
+            .success();
+        if !alive {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the holder outlived its pane");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    settle(&mut client);
+    assert!(
+        !client.panes.contains_key(&pane),
+        "the closed pane came back"
+    );
+}
+
+#[test]
+fn a_shell_whose_stopped_holder_dies_comes_back_in_its_leaf() {
+    let mut sandbox = Sandbox::new("latedead");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("waited-here");
+    let shell = shell_in(&sandbox, &mut client, &dir);
+    drop(client);
+    let mut client = restart_with_stopped_holder(&mut sandbox, shell);
+    sandbox.kill_holder(shell);
+    wait_for_revived(&mut client, shell, &dir);
+}
+
+#[test]
+fn copy_mode_keys_reach_the_pane_it_opened_in_after_the_focus_moves() {
+    let mut sandbox = Sandbox::new("copyfocus");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let copied = new_pane_at(
+        &mut client,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(copied, "100");
+    let other = new_pane_at(&mut client, &cwd, sh("exec cat"), Place::Split(Axis::Row));
+    focus_pane(&mut client, copied);
+    client
+        .send(&ToDaemon::Copy(CopyAction::Enter))
+        .expect("open copy mode");
+    client
+        .send(&ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
+        .expect("move up a page");
+    client.wait_until("copy mode up in the history", |c| c.scrolled_up(copied) > 0);
+
+    // The focus moves without the client's keymap, as `twyx pane focus` or
+    // a jump to the inbox moves it; the client's Esc still closes copy mode
+    // where it is open.
+    focus_pane(&mut client, other);
+    client
+        .send(&ToDaemon::Copy(CopyAction::Exit))
+        .expect("close copy mode");
+    client.wait_until("the pane back at its live screen", |c| {
+        c.scrolled_up(copied) == 0
+    });
+    focus_pane(&mut client, copied);
+    client.type_text("after");
+    client.wait_for_text(copied, "after");
+    assert!(!client.text(other).contains("after"));
+}
+
+#[test]
+fn copy_mode_stays_open_while_another_client_has_it_open() {
+    let mut sandbox = Sandbox::new("copyshared");
+    sandbox.start();
+    let mut first = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let pane = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(pane, "100");
+    let mut second = sandbox.connect(80, 12);
+    focus_pane(&mut first, pane);
+    focus_pane(&mut second, pane);
+    for client in [&mut first, &mut second] {
+        client
+            .send(&ToDaemon::Copy(CopyAction::Enter))
+            .expect("open copy mode");
+        settle(client);
+    }
+    first
+        .send(&ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
+        .expect("move up a page");
+    second.wait_until("copy mode up in the history", |c| c.scrolled_up(pane) > 0);
+    let up = second.scrolled_up(pane);
+    drop(first);
+    std::thread::sleep(Duration::from_millis(300));
+    settle(&mut second);
+    assert_eq!(second.scrolled_up(pane), up, "copy mode is still open");
+    second
+        .send(&ToDaemon::Copy(CopyAction::Exit))
+        .expect("close copy mode");
+    second.wait_until("the pane back at its live screen", |c| {
+        c.scrolled_up(pane) == 0
+    });
+}
+
+/// A holder from an older build that outlived an upgrade, which welcomes
+/// the daemon at holder protocol `minor` and hands the test every message
+/// the daemon sends it.
+fn holder_at_minor(
+    sandbox: &Sandbox,
+    pane: u64,
+    minor: u16,
+) -> std::sync::mpsc::Receiver<ToHolder> {
+    use std::os::unix::net::UnixListener;
+    use twyx_protocol::grid::{Cell, Cursor, CursorShape, Modes, Row, Screen, Snapshot, Viewport};
+    use twyx_protocol::holder::{FromHolder, Welcome};
+    std::fs::create_dir_all(sandbox.panes_dir()).expect("create the panes directory");
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(pane)));
+    let listener = UnixListener::bind(&socket).expect("listen as an old holder");
+    let (cols, rows) = (20, 4);
+    let snapshot = wire::encode_body(&Snapshot {
+        seq: 1,
+        screen: Screen {
+            cols,
+            rows,
+            cursor: Cursor {
+                col: 0,
+                row: 0,
+                shape: CursorShape::Block,
+                visible: true,
+            },
+            modes: Modes::default(),
+            title: String::new(),
+        },
+        rows: (0..rows)
+            .map(|_| Row {
+                cells: vec![Cell::blank(); usize::from(cols)],
+            })
+            .collect(),
+        links: Vec::new(),
+        scrollback: 0,
+        viewport: Viewport::default(),
+    })
+    .expect("encode a snapshot");
+    let (heard, hear) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut writer = stream;
+            let Ok(Some(ToHolder::Hello(_))) = wire::read::<ToHolder>(&mut reader) else {
+                continue;
+            };
+            let welcome = FromHolder::Welcome(Welcome {
+                major: twyx_protocol::holder::MAJOR,
+                minor,
+                pane,
+                build: "an-older-build".to_owned(),
+                snapshot: snapshot.clone(),
+            });
+            if wire::write(&mut writer, &welcome).is_err() {
+                continue;
+            }
+            while let Ok(Some(message)) = wire::read::<ToHolder>(&mut reader) {
+                if heard.send(message).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    hear
+}
+
+/// What the holder heard up to and including its first key.
+fn heard_until_input(hear: &std::sync::mpsc::Receiver<ToHolder>) -> Vec<ToHolder> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut heard = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let message = hear
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("no key reached the holder: {heard:?}"));
+        let input = matches!(message, ToHolder::Input(InputEvent::Key(_)));
+        heard.push(message);
+        if input {
+            return heard;
+        }
+    }
+}
+
+fn key(ch: char) -> InputEvent {
+    InputEvent::Key(KeyEvent::press(KeyCode::Char(ch), Modifiers::empty()))
+}
+
+#[test]
+fn a_holder_before_minor_7_is_not_scrolled_and_gets_what_a_script_sends_as_input() {
+    let mut sandbox = Sandbox::new("oldscroll");
+    let pane = 7;
+    let hear = holder_at_minor(&sandbox, pane, 6);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    focus_pane(&mut client, pane);
+    settle(&mut client);
+    for message in [
+        ToDaemon::Scroll { pane, lines: -3 },
+        ToDaemon::Copy(CopyAction::Enter),
+        ToDaemon::SendToPane {
+            pane,
+            input: vec![key('s')],
+        },
+    ] {
+        client.send(&message).expect("send");
+    }
+    let heard = heard_until_input(&hear);
+    assert!(
+        !heard
+            .iter()
+            .any(|message| matches!(message, ToHolder::Scroll { .. } | ToHolder::Scripted(_))),
+        "{heard:?}"
+    );
+    assert!(
+        heard.contains(&ToHolder::Copy(CopyAction::Enter)),
+        "{heard:?}"
+    );
+    assert_eq!(heard.last(), Some(&ToHolder::Input(key('s'))));
+}
+
+#[test]
+fn a_holder_before_minor_1_gets_no_copy_mode() {
+    let mut sandbox = Sandbox::new("oldcopy");
+    let pane = 7;
+    let hear = holder_at_minor(&sandbox, pane, 0);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    focus_pane(&mut client, pane);
+    settle(&mut client);
+    client
+        .send(&ToDaemon::Copy(CopyAction::Enter))
+        .expect("open copy mode");
+    client.type_text("k");
+    let heard = heard_until_input(&hear);
+    assert!(
+        !heard
+            .iter()
+            .any(|message| matches!(message, ToHolder::Copy(_))),
+        "{heard:?}"
+    );
+}
+
+#[test]
+fn the_wheel_and_keys_for_a_pane_in_another_tab_reach_nothing() {
+    let mut sandbox = Sandbox::new("othertab");
+    sandbox.start();
+    let mut first = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let hidden = new_pane_at(
+        &mut first,
+        &cwd,
+        sh("seq 1 100; exec cat"),
+        Place::Split(Axis::Row),
+    );
+    first.wait_for_text(hidden, "100");
+    let shown = new_pane_at(&mut first, &cwd, sh("exec cat"), Place::NewTab);
+    let mut second = sandbox.connect(80, 12);
+    let second_id = second.hello.client;
+    focus_pane(&mut second, shown);
+    second.type_text("x");
+    first.wait_for_lease(Some(second_id));
+
+    // The first client shows the new tab, not the pane's.
+    first
+        .send(&ToDaemon::Scroll {
+            pane: hidden,
+            lines: -10,
+        })
+        .expect("scroll");
+    first
+        .send(&ToDaemon::InputTo {
+            pane: hidden,
+            event: key('y'),
+        })
+        .expect("a key");
+    settle(&mut first);
+    assert_eq!(first.lease(), Some(second_id), "no lease for nothing sent");
+
+    focus_pane(&mut first, hidden);
+    first
+        .send(&ToDaemon::Scroll {
+            pane: hidden,
+            lines: -5,
+        })
+        .expect("scroll");
+    first.wait_until("the pane scrolled once", |c| c.scrolled_up(hidden) == 5);
+    first
+        .send(&ToDaemon::InputTo {
+            pane: hidden,
+            event: key('z'),
+        })
+        .expect("a key");
+    first.wait_for_text(hidden, "z");
+    assert!(!first.text(hidden).contains('y'), "{}", first.text(hidden));
 }

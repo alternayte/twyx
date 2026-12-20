@@ -92,6 +92,25 @@ impl Paths {
     pub fn database(&self) -> PathBuf {
         self.state.join("twyx.db")
     }
+
+    /// The file the running daemon holds a lock on, so only one daemon
+    /// serves the socket.
+    pub fn daemon_lock(&self) -> PathBuf {
+        self.runtime.join("twyx.lock")
+    }
+
+    /// Where the daemon and the holders write their errors.
+    pub fn logs(&self) -> PathBuf {
+        self.state.join("logs")
+    }
+
+    pub fn daemon_log(&self) -> PathBuf {
+        self.logs().join("daemon.log")
+    }
+
+    pub fn pane_log(&self, pane: PaneId) -> PathBuf {
+        self.logs().join(format!("pane-{pane}.log"))
+    }
 }
 
 fn xdg(variable: &str, fallback: &str) -> Result<PathBuf> {

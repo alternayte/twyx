@@ -316,6 +316,7 @@ impl Daemon {
             launch,
             spawn_worktree: self.worktree_at(&directory),
             cwd: directory,
+            last_cwd: None,
             title: String::new(),
             history: self.config.history,
             workspace,

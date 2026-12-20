@@ -3,18 +3,36 @@
 Every key goes to the focused pane, except the prefix. The prefix is `ctrl-g`.
 
 - The prefix opens command mode for one key.
-- In command mode, a mode key opens a sticky mode. A sticky mode stays open until you press `esc`.
+- In command mode, a mode key opens a sticky mode. A sticky mode stays open for keys you press again and again, such as moving the focus or resizing, until you press `esc`. A key that makes, closes or names something, such as a split, a new tab, closing a pane, renaming a tab, zoom, float or going to a tab, closes the mode, as in Zellij, so what you type next reaches the pane.
 - The prefix in a sticky mode goes back to command mode.
 - The prefix twice sends the prefix to the pane.
 - A key with no binding in a mode does nothing.
 - The TUI and the desktop client use the same keymap.
 - `ctrl-g ?` shows every bound key, by mode, with your own bindings. `j` and `k` scroll it. `esc` or `?` closes it.
 
-Copy mode (`ctrl-g c`) moves a cursor over the pane and its scrollback. `v` starts a selection, and `y` or `enter` copies it to the clipboard and leaves copy mode. `/` searches from the newest output toward the oldest, and `n` and `N` move between the matches. Every client of the pane sees the same copy cursor. The mouse wheel over a shell opens copy mode too.
+Copy mode (`ctrl-g c`) moves a cursor over the pane and its scrollback, up to 10,000 lines at usual widths. `v` starts a selection, and `y` or `enter` copies it to the clipboard and leaves copy mode. `/` searches the whole scrollback from the newest output toward the oldest, and `n` and `N` move between the matches. Output that arrives while copy mode is open does not move the view, so what you select stays where it is. Every client of the pane sees the same copy cursor. Copy mode opened in a pane the wheel scrolled back starts on the last row it shows. In copy mode the wheel moves the copy cursor's view. Copy mode stays in the pane it opened in when the focus moves, as with `twyx pane focus`, so `esc` still closes it there. Copy mode closes when the last client that opened it in the pane goes away, so a pane never waits in copy mode for a client that cannot leave it.
 
 Workspace mode (`ctrl-g w`) shows the sidebar while it is open and moves a cursor over it: `j` and `k` move, `enter` shows the workspace, worktree or pane under the cursor, `h` and `l` go to the previous and next workspace, `n` makes a worktree of the project under the cursor, `x` removes the worktree under the cursor after a prompt, and `u` sets it up again, and `o` opens a project: type its directory, `tab` completes it, and `enter` opens it. The desktop sidebar has an `open project` row that does the same. `ctrl-g b` keeps the sidebar open beside the panes, and `ctrl-g s` opens the workspace switcher.
 
 These are all the keys twyx can take from a pane: the prefix, the keys below once the prefix has opened a mode, and the desktop shortcuts.
+
+A key twyx takes is twyx's until you let it go. Its release never reaches the pane, and a key held in a sticky mode, such as `h` in resize mode or `j` in copy mode, repeats. Holding the prefix, or a key that ran a command and left the mode, does nothing more once the key repeats, with one exception: most terminals send the first repeat after a pause, as a second press, so that one still counts. Holding the prefix therefore sends it to the pane once, as pressing it twice does, and leaves command mode open.
+
+## Keys in the TUI
+
+The TUI asks your terminal for the kitty keyboard protocol when it has one, with disambiguated keys and the shifted key of each chord: `ctrl-i` and `tab`, `esc` and `alt` chords arrive as different keys, `alt-shift-.` reaches a shell as `alt->`, and the terminal sends no key releases. A program in a pane that asks the kitty protocol for releases or repeats therefore gets presses only, and a held key as more presses.
+
+Without the protocol, `esc` reaches a pane after 25 milliseconds, the time the TUI waits to tell it from the start of a longer key. `esc` and another key in that time are `alt` with that key, as in any terminal program, and so are `alt-]`, `alt-_` and the other chords whose bytes begin a terminal's answer. `esc` followed fast by `O` or `[` and a key that no terminal sends after them, as `esc O h` in vim, stays `esc` and the keys you typed. The answers your terminal gives to the TUI's questions never reach a pane, however late they come or however their bytes are split.
+
+A paste larger than 8 MiB is cut to its first 8 MiB, and the status bar says so.
+
+### The mouse
+
+A click on a pane focuses it. A drag on a rule between panes resizes them.
+
+The wheel goes to the pane under the pointer, whether it has the focus or not, and leaves the focus where it is. Over a shell or any program on the main screen, the wheel scrolls the pane back through its history, three lines a notch (`[mouse] scroll-lines` in the [config](config.md#mouse) changes that). No mode opens and the status bar does not change. The pane's frame shows how far it is scrolled, as `[lines up/lines of history]`. Output that arrives meanwhile does not pull the pane down. The wheel down brings it back, and does nothing at the bottom. A key typed or a paste into the pane brings it back to the bottom at once and reaches the program; a focus change does not, nor does what a script sends with `twyx pane send`. A pane whose program ended shows its live screen last, and the wheel does nothing over a pane whose holder is gone.
+
+A program on the alternate screen, such as `less` or Neovim, gets arrow keys from the wheel, three a notch, as most terminals send them, unless it turned that off (alternate scroll, `CSI ? 1007 l`). A program that asked for the mouse gets the wheel itself.
 
 ## Change a key
 

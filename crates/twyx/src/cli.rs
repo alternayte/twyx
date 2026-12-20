@@ -294,6 +294,15 @@ enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Print the end of the daemon's log, or of one pane's holder.
+    Log {
+        /// The pane whose holder log to print.
+        #[arg(long)]
+        pane: Option<String>,
+        /// How many lines from the end.
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -518,6 +527,7 @@ fn daemon(command: DaemonCommand) -> Result<()> {
                             "panes": hello.panes.len(),
                             "legacy": hello.legacy,
                             "config_error": config,
+                            "log": paths.daemon_log(),
                         }));
                     }
                     let plural = if hello.panes.len() == 1 { "" } else { "s" };
@@ -550,6 +560,7 @@ fn daemon(command: DaemonCommand) -> Result<()> {
                         return print_json(&json!({
                             "running": unsupported.is_some(),
                             "pid": unsupported.map(|unsupported| unsupported.pid),
+                            "log": paths.daemon_log(),
                         }));
                     }
                     match unsupported {
@@ -557,6 +568,29 @@ fn daemon(command: DaemonCommand) -> Result<()> {
                         None => say!("stopped"),
                     }
                 }
+            }
+            say!("log: {}", paths.daemon_log().display());
+            Ok(())
+        }
+        DaemonCommand::Log { pane, lines } => {
+            let path = match pane {
+                Some(pane) => paths.pane_log(
+                    pane.parse::<PaneId>()
+                        .map_err(|_| anyhow::anyhow!("{pane} is not a pane id"))?,
+                ),
+                None => paths.daemon_log(),
+            };
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", path.display()));
+                }
+            };
+            eprintln!("{}", path.display());
+            let all: Vec<&str> = text.lines().collect();
+            for line in &all[all.len().saturating_sub(lines)..] {
+                say!("{line}");
             }
             Ok(())
         }

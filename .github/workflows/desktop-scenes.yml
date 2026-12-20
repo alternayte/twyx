@@ -21,10 +21,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      # The terminal engine, libghostty-vt, builds with Zig 0.16.
+      # The terminal engine, libghostty-vt, builds with Zig 0.17.
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
       # Mesa's lavapipe gives wgpu a Vulkan device without a GPU.
       # The desktop client's Linux backends link fontconfig, xkbcommon and
       # Wayland.

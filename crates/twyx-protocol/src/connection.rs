@@ -25,6 +25,10 @@ pub struct Parts {
     pub incoming: Receiver<FromDaemon>,
     pub outgoing: Sender<ToDaemon>,
     pub hello: ServerHello,
+    /// Input that never reached the daemon: from the first write that
+    /// failed on, every key, paste and focus change sent, for a client to
+    /// send again once it has a daemon.
+    pub unsent: std::sync::Arc<std::sync::Mutex<Vec<crate::input::InputEvent>>>,
 }
 
 /// Connects as a client. An interactive client is a TUI or desktop client;
@@ -64,7 +68,23 @@ pub fn connect(
         interactive,
         workspace,
     }))?;
-    match connection.receive()? {
+    // A daemon that takes the connection but never answers is hung; the
+    // client says so rather than wait without end.
+    connection
+        .writer
+        .set_read_timeout(Some(twyx_core::tuning::DAEMON_WELCOME_TIMEOUT))
+        .context("set the welcome timeout")?;
+    let greeting = connection.receive().with_context(|| {
+        format!(
+            "the daemon on {} did not welcome this client",
+            socket.display()
+        )
+    })?;
+    connection
+        .writer
+        .set_read_timeout(None)
+        .context("clear the welcome timeout")?;
+    match greeting {
         FromDaemon::Welcome(hello) => {
             connection.hello = hello;
             Ok(connection)
@@ -268,11 +288,29 @@ impl Connection {
         let (inbound, incoming) = channel::<FromDaemon>();
 
         let mut writer = self.writer;
+        let unsent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = std::sync::Arc::clone(&unsent);
         std::thread::spawn(move || {
-            for message in outbound {
-                if wire::write(&mut writer, &message).is_err() {
+            let mut outbound = outbound.into_iter();
+            for message in outbound.by_ref() {
+                // A message too large to send is left out, and the
+                // connection stays good.
+                let Ok(framed) = wire::encode(&message) else {
+                    continue;
+                };
+                if wire::write_encoded(&mut writer, &framed).is_err() {
+                    // The reader sees the end too, so the client notices the
+                    // lost daemon and reconnects instead of dropping every
+                    // key from here on.
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
+                    keep_input(&kept, message);
                     break;
                 }
+            }
+            // What the client sends until it notices is kept for the next
+            // daemon.
+            for message in outbound {
+                keep_input(&kept, message);
             }
         });
 
@@ -289,6 +327,22 @@ impl Connection {
             incoming,
             outgoing,
             hello: self.hello,
+            unsent,
+        }
+    }
+}
+
+/// The most input events a lost connection keeps.
+const UNSENT_LIMIT: usize = 1024;
+
+/// Keeps `message` when it is input, to send again.
+fn keep_input(kept: &std::sync::Mutex<Vec<crate::input::InputEvent>>, message: ToDaemon) {
+    if let ToDaemon::Input(event) = message {
+        let mut kept = kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.len() < UNSENT_LIMIT {
+            kept.push(event);
         }
     }
 }
@@ -296,6 +350,45 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_a_lost_daemon_never_read_is_kept_to_send_again() {
+        use crate::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
+        let (client, daemon) = UnixStream::pair().unwrap();
+        // The daemon is gone before the client writes.
+        drop(daemon);
+        let connection = Connection {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            hello: ServerHello {
+                major: MAJOR,
+                minor: MINOR,
+                build: String::new(),
+                pid: 0,
+                client: 1,
+                panes: Vec::new(),
+                clients: 0,
+                legacy: Vec::new(),
+            },
+        };
+        let parts = connection.split();
+        let keys: Vec<InputEvent> = "echo"
+            .chars()
+            .map(|ch| InputEvent::Key(KeyEvent::press(KeyCode::Char(ch), Modifiers::empty())))
+            .collect();
+        for key in &keys {
+            parts.outgoing.send(ToDaemon::Input(key.clone())).unwrap();
+        }
+        // Not input: nothing to send again.
+        parts.outgoing.send(ToDaemon::WatchOverview).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while parts.unsent.lock().unwrap().len() < keys.len() {
+            assert!(Instant::now() < deadline, "the keys were not kept");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(*parts.unsent.lock().unwrap(), keys);
+    }
 
     #[test]
     fn a_client_without_the_twyx_binary_beside_it_never_starts_itself_as_the_daemon() {

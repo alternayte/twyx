@@ -107,6 +107,7 @@ impl Widget for KeySheet<'_> {
             frames: &[Frame {
                 outer,
                 title: "keys",
+                badge: "",
             }],
             focused: Some(0),
         }
