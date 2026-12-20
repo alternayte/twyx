@@ -696,8 +696,13 @@ fn run(
                 .unwrap_or_default();
             workspaces.message = Some(format!("reconnecting to the daemon…{detach}"));
             let mut redraw = true;
-            // Keys go nowhere while no daemon answers, but the detach key
+            // Keys and pastes wait while no daemon answers, and go on once
+            // one does, as typing does in a slow terminal; the detach key
             // still leaves, and a signal still ends the client.
+            let mut typed: Vec<Wake> = Vec::new();
+            // Input sent to the lost daemon that never reached it.
+            let unsent = std::sync::Arc::clone(&daemon.unsent);
+            let lost_at = Instant::now();
             daemon = loop {
                 if redraw {
                     redraw = false;
@@ -705,7 +710,14 @@ fn run(
                 }
                 let event = match wake.recv() {
                     Ok(Wake::Reconnected(answer)) => break answer?,
-                    Ok(Wake::Terminal(event, _)) => event,
+                    Ok(Wake::Terminal(event, at)) => {
+                        if matches!(event, Event::Key(_) | Event::Paste(_))
+                            && typed.len() < TYPED_LIMIT
+                        {
+                            typed.push(Wake::Terminal(event.clone(), at));
+                        }
+                        event
+                    }
                     Ok(Wake::TerminalEnded(error)) => return screen.ended(error),
                     Ok(Wake::Signal(signal)) => match screen.signal(signal)? {
                         Some(event) => event,
@@ -734,6 +746,19 @@ fn run(
             };
             workspaces.message = None;
             keymap.reset();
+            // Typing from long ago is not replayed: what the user meant by
+            // it has gone by.
+            let fresh = typed.first().is_none_or(
+                |first| matches!(first, Wake::Terminal(_, at) if at.elapsed() < TYPED_KEPT),
+            );
+            if fresh {
+                from_terminal.extend(typed);
+            }
+            let unsent = std::mem::take(
+                &mut *unsent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             forward(&mut daemon, &wake_tx);
             // The size may have changed while no daemon answered.
             let (cols, rows) = tab_area(size.0, size.1, workspaces.docked);
@@ -754,6 +779,11 @@ fn run(
             // client's own focus goes back to it.
             if let Some(leaf) = follow.leaf {
                 let _ = daemon.outgoing.send(ToDaemon::FocusLeaf { leaf });
+            }
+            if lost_at.elapsed() < TYPED_KEPT {
+                for event in unsent {
+                    let _ = daemon.outgoing.send(ToDaemon::Input(event));
+                }
             }
             follow = Follow {
                 had_panes: follow.had_panes,
@@ -1334,6 +1364,12 @@ fn run(
         }
     }
 }
+
+/// The most keys and pastes kept while no daemon answers.
+const TYPED_LIMIT: usize = 1024;
+
+/// How long typing waits for a daemon to answer before it is dropped.
+const TYPED_KEPT: Duration = Duration::from_secs(3);
 
 /// Where the offer of the agent integrations is once typing closed it.
 fn offer_left(keymap: &twyx_core::keys::Keymap) -> String {
