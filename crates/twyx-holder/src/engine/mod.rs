@@ -173,6 +173,20 @@ mod tests {
     }
 
     #[test]
+    fn the_next_full_screen_program_gets_plain_keys_after_running_again() {
+        // Neovim pushed kitty flags on the alternate screen, which keeps its
+        // own flag stack after the main screen comes back.
+        for before in [
+            &b"\x1b[?1049h\x1b[>1u"[..],
+            b"\x1b[?1049h\x1b[>1u\x1b[?1049l",
+        ] {
+            let mut engine = ran_again(before);
+            engine.advance(b"\x1b[?1049h");
+            assert_eq!(engine.modes().kitty_keyboard, 0, "{before:?}");
+        }
+    }
+
+    #[test]
     fn a_shell_that_ran_again_keeps_its_old_lines_above_the_divider() {
         let mut engine = ran_again(b"old-run-line\r\n$ ");
         let text: Vec<String> = engine

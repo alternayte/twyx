@@ -267,6 +267,12 @@ impl Ghostty {
         }
         let x = self.term.cursor_x().unwrap_or(0);
         let y = self.term.cursor_y().unwrap_or(0);
+        // The alternate screen keeps its own kitty key flags after the main
+        // screen comes back, so the next full-screen program would get the
+        // old one's key encoding. Mode 47 visits it without saving the
+        // cursor; the cursor is put back below anyway.
+        self.term
+            .vt_write(b"\x1b[?47h\x1b[2J\x1b[<99u\x1b[=0;1u\x1b[?47l");
         self.term.vt_write(FRESH_START);
         self.term
             .vt_write(format!("\x1b[{};{}H", u32::from(y) + 1, u32::from(x) + 1).as_bytes());
