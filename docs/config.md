@@ -29,6 +29,8 @@ accent = "#c8401c"
 
 Each pane keeps its screen and scrollback on disk, so they survive a crash, a power loss and a host restart. A pane that ended shows its history, and "Run again" puts it above the new run. Closing a pane deletes its history, and `twyx history purge` deletes all of it. The files are in `~/.local/state/twyx/history`, readable only by you.
 
+A pane appends its output as it comes and rewrites its whole scrollback now and then: every ten seconds when the scrollback is small, and up to every five minutes when it is several megabytes, so a busy agent pane does not keep rewriting megabytes to disk.
+
 | Key | Values | Default |
 |---|---|---|
 | `enabled` | `true`, `false` | `true` |

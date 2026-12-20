@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use twyx_core::pane::PaneId;
+use twyx_core::tuning;
 use twyx_holder::engine::{self, Geometry};
 use twyx_holder::pty::Spawn;
 use twyx_holder::runtime::{self, Config};
@@ -37,6 +38,15 @@ struct Holder {
 
 impl Holder {
     fn start(script: &str) -> Self {
+        Self::launch(script, false)
+    }
+
+    /// A holder that writes the pane's history under its directory.
+    fn start_with_history(script: &str) -> Self {
+        Self::launch(script, true)
+    }
+
+    fn launch(script: &str, history: bool) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("twyx-load-{}-{id}", std::process::id()));
         let socket = dir.join("pane.sock");
@@ -53,7 +63,7 @@ impl Holder {
             },
             scrollback_lines: 1000,
             exit_grace: Duration::from_secs(5),
-            history: None,
+            history: history.then(|| dir.join("history")),
         };
         let geometry = Geometry {
             cols: COLS,
@@ -112,6 +122,24 @@ impl Holder {
             other => panic!("expected a welcome, got {other:?}"),
         }
         holder
+    }
+
+    /// The generation of the newest checkpoint in the pane's history.
+    fn checkpoints(&self) -> u64 {
+        std::fs::read_dir(self.dir.join("history"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                entry
+                    .file_name()
+                    .to_str()?
+                    .strip_prefix("checkpoint-")?
+                    .parse()
+                    .ok()
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     fn send(&mut self, command: &ToHolder) {
@@ -205,13 +233,35 @@ fn resident_kib() -> u64 {
         .expect("a resident size")
 }
 
+/// Fifty megabytes as fast as the pane can write them, then a marker.
+const FLOOD: &str = "yes 'twyx flood 0123456789 abcdefghijklmnopqrstuvwxyz' | head -c 50000000; \
+                     printf '\\nflood done\\n'; exec sleep 60";
+
 #[test]
 fn a_pane_that_floods_still_gets_frames_and_commands_through_in_bounded_memory() {
-    // Fifty megabytes as fast as the pane can write them, then a marker.
-    let mut holder = Holder::start(
-        "yes 'twyx flood 0123456789 abcdefghijklmnopqrstuvwxyz' | head -c 50000000; \
-         printf '\\nflood done\\n'; exec sleep 60",
+    flood(Holder::start(FLOOD)).finish();
+}
+
+#[test]
+fn a_pane_that_floods_with_history_on_stays_in_bounded_memory() {
+    let holder = Holder::start_with_history(FLOOD);
+    let holder = flood(holder);
+    // Checkpoints follow the log, not every turn of the holder's loop: about
+    // one per `HISTORY_LOG_BYTES` of output, and the first. The pty turns
+    // each newline into two bytes, so the pane wrote about 51 MB.
+    let checkpoints = holder.checkpoints();
+    eprintln!("flood of 50 MB with history: {checkpoints} checkpoints");
+    let output = 51_000_000 / tuning::HISTORY_LOG_BYTES as u64;
+    assert!(
+        (1..=output + 2).contains(&checkpoints),
+        "{checkpoints} checkpoints"
     );
+    holder.finish();
+}
+
+/// Floods the pane, checks that frames and commands kept coming in bounded
+/// memory, and hands the holder back.
+fn flood(mut holder: Holder) -> Holder {
     let started = Instant::now();
     let baseline = resident_kib();
     let mut peak = baseline;
@@ -272,7 +322,7 @@ fn a_pane_that_floods_still_gets_frames_and_commands_through_in_bounded_memory()
         peak < baseline + 64 * 1024,
         "memory grew from {baseline} KiB to {peak} KiB"
     );
-    holder.finish();
+    holder
 }
 
 #[test]

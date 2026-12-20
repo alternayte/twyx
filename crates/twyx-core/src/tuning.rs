@@ -86,7 +86,18 @@ pub const FLOATING_STEP: f32 = 0.05;
 pub const CONFIG_POLL: Duration = Duration::from_secs(1);
 
 /// How often a holder writes a checkpoint of a pane whose output changed.
+/// A pane with a large checkpoint waits longer; see
+/// `HISTORY_CHECKPOINT_RATE`.
 pub const HISTORY_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The bytes a second that timed checkpoints of one pane may write on
+/// average. A checkpoint of several megabytes of scrollback waits that much
+/// longer for the next, so a pane that redraws all the time does not
+/// rewrite its whole scrollback every few seconds.
+pub const HISTORY_CHECKPOINT_RATE: usize = 16 << 10;
+
+/// The longest a pane whose output changed goes without a timed checkpoint.
+pub const HISTORY_CHECKPOINT_MAX_INTERVAL: Duration = Duration::from_secs(300);
 
 /// The most a pane's history may take on disk.
 pub const HISTORY_DISK_BYTES: usize = 32 << 20;
@@ -97,6 +108,10 @@ pub const HISTORY_LOG_BYTES: usize = 4 << 20;
 /// The records the history writer may have queued before output is dropped
 /// as a gap.
 pub const HISTORY_QUEUE: usize = 1024;
+
+/// The output bytes the history writer may have queued before output is
+/// dropped as a gap, so a pane that floods a slow disk costs bounded memory.
+pub const HISTORY_QUEUE_BYTES: usize = 8 << 20;
 
 /// How long a holder waits before it tries a checkpoint again after the
 /// writer had no room for it.
