@@ -111,9 +111,43 @@ pub const REVIEW_REFRESH: Duration = Duration::from_secs(5);
 /// How many lines of a check run's output its result keeps.
 pub const CHECK_TAIL_LINES: u16 = 20;
 
-/// How long the daemon waits on a client that does not read before it
+/// How long the daemon waits on an API client that does not read before it
 /// drops the client.
 pub const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The frame bytes the daemon queues for a client that reads slowly. Past
+/// this, the client's queued frames are dropped, and each pane is sent whole
+/// once the client catches up.
+pub const CLIENT_SCREEN_BYTES: usize = 4 << 20;
+
+/// The most messages other than frames the daemon queues for a client that
+/// does not read; past this the client is dropped and reconnects.
+pub const CLIENT_QUEUE_MESSAGES: usize = 20_000;
+
+/// How long a write to a client may block before the client counts as
+/// stalled, so that a new client takes the size lease from it.
+pub const CLIENT_STALL: Duration = Duration::from_secs(2);
+
+/// How long a client waits for the daemon's welcome.
+pub const DAEMON_WELCOME_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the daemon waits for a holder's welcome. A holder that does not
+/// answer in time is busy, not dead: its socket stays, and the daemon tries
+/// again later.
+pub const HOLDER_WELCOME_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often the daemon tries again to adopt a holder that did not answer.
+pub const HOLDER_ADOPT_RETRY: Duration = Duration::from_secs(5);
+
+/// How long a closed pane's holder has to exit after it is told to kill its
+/// command, before the daemon kills the holder and its process group.
+pub const HOLDER_KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// The size past which a log file is moved aside and started again.
+pub const LOG_BYTES: u64 = 2 << 20;
+
+/// How long the log of a pane that no longer exists is kept.
+pub const PANE_LOG_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// The longest clipboard write a pane can make, in characters.
 pub const CLIPBOARD_CHARS: usize = 1 << 20;

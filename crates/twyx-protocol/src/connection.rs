@@ -64,7 +64,23 @@ pub fn connect(
         interactive,
         workspace,
     }))?;
-    match connection.receive()? {
+    // A daemon that takes the connection but never answers is hung; the
+    // client says so rather than wait without end.
+    connection
+        .writer
+        .set_read_timeout(Some(twyx_core::tuning::DAEMON_WELCOME_TIMEOUT))
+        .context("set the welcome timeout")?;
+    let greeting = connection.receive().with_context(|| {
+        format!(
+            "the daemon on {} did not welcome this client",
+            socket.display()
+        )
+    })?;
+    connection
+        .writer
+        .set_read_timeout(None)
+        .context("clear the welcome timeout")?;
+    match greeting {
         FromDaemon::Welcome(hello) => {
             connection.hello = hello;
             Ok(connection)
@@ -270,7 +286,16 @@ impl Connection {
         let mut writer = self.writer;
         std::thread::spawn(move || {
             for message in outbound {
-                if wire::write(&mut writer, &message).is_err() {
+                // A message too large to send is left out, and the
+                // connection stays good.
+                let Ok(framed) = wire::encode(&message) else {
+                    continue;
+                };
+                if wire::write_encoded(&mut writer, &framed).is_err() {
+                    // The reader sees the end too, so the client notices the
+                    // lost daemon and reconnects instead of dropping every
+                    // key from here on.
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
                     break;
                 }
             }
