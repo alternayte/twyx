@@ -11,6 +11,7 @@
 //! floods, and frames keep coming while it does.
 
 use std::io::{BufReader, BufWriter, Read};
+use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -899,6 +900,9 @@ fn serve_daemon(stream: UnixStream, events: Sender<Event>) {
         );
         return;
     }
+    let Ok(closer) = stream.try_clone() else {
+        return;
+    };
 
     let (sender, queued) = mpsc::channel::<FromHolder>();
     let out = Outbox::new(sender);
@@ -916,6 +920,10 @@ fn serve_daemon(stream: UnixStream, events: Sender<Event>) {
             }
         }
         frames.store(LINK_CLOSED, Ordering::Release);
+        // A daemon that cannot be written to is gone. Closing the socket
+        // both ways ends the reader below too, instead of a link that reads
+        // and never writes.
+        let _ = closer.shutdown(Shutdown::Both);
     });
 
     if events.send(Event::Attach(hello, out.clone())).is_err() {

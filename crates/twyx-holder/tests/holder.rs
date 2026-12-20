@@ -222,3 +222,32 @@ fn invariant_7_a_holder_exits_at_the_end_of_the_grace_period_without_an_acknowle
     drop(reader);
     handle.join().expect("the holder exits on its own");
 }
+
+#[test]
+fn a_daemon_the_holder_cannot_write_to_is_disconnected() {
+    let (fixture, handle) = Fixture::new("exec sleep 30", Duration::from_secs(5));
+    let (reader, mut writer, _) = fixture.attach();
+    // The daemon's end stops reading, so the holder's next write fails. The
+    // holder must then close the link, not keep reading from it.
+    writer
+        .shutdown(std::net::Shutdown::Read)
+        .expect("shut the read side");
+    drop(reader);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while wire::write(&mut writer, &ToHolder::Ping).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the holder kept a link it cannot write to"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // A new daemon finds the pane as it was.
+    let (mut reader, mut writer, _) = fixture.attach();
+    wire::write(&mut writer, &ToHolder::Kill).expect("send the kill");
+    read_until_exit(&mut reader);
+    wire::write(&mut writer, &ToHolder::AckExit).expect("send the acknowledgement");
+    handle
+        .join()
+        .expect("the holder exits after the acknowledgement");
+}
