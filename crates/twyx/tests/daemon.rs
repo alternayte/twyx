@@ -1049,31 +1049,38 @@ fn a_closed_pane_whose_holder_does_not_exit_is_killed() {
     let mut sandbox = Sandbox::new("stuckclose");
     sandbox.start();
     let mut client = sandbox.connect(80, 10);
+    // A job that ignores the hangup, as nohup does, would outlive the
+    // terminal; it goes with the holder.
+    let job = sandbox.root.join("stuckclose-job");
+    std::fs::write(&job, "trap '' HUP\nsleep 300\n").expect("write the job");
+    let job = job.to_string_lossy().into_owned();
     let pane = new_pane_at(
         &mut client,
         &sandbox.cwd(),
-        sh("exec cat"),
+        sh(&format!("/bin/sh '{job}' & echo job-started; exec cat")),
         Place::Split(Axis::Row),
     );
+    client.wait_for_text(pane, "job-started");
+    let running = |pattern: &str| {
+        Command::new("pgrep")
+            .arg("-f")
+            .arg(pattern)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run pgrep")
+            .success()
+    };
+    assert!(running(&job), "the job did not start");
     sandbox.signal_holder(pane, "STOP");
     client.send(&ToDaemon::ClosePane).expect("close the pane");
     client.wait_until("the pane closed", |c| !c.panes.contains_key(&pane));
     let socket = sandbox.panes_dir().join(format!("{}.sock", stem(pane)));
+    let socket = socket.to_string_lossy().into_owned();
     let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let alive = Command::new("pgrep")
-            .arg("-f")
-            .arg(&socket)
-            .stdout(Stdio::null())
-            .status()
-            .expect("run pgrep")
-            .success();
-        if !alive {
-            break;
-        }
+    while running(&socket) || running(&job) {
         assert!(
             Instant::now() < deadline,
-            "the stuck holder outlived its pane"
+            "the stuck holder or its job outlived the pane"
         );
         std::thread::sleep(Duration::from_millis(100));
     }

@@ -140,7 +140,7 @@ pub const HOLDER_WELCOME_TIMEOUT: Duration = Duration::from_secs(2);
 pub const HOLDER_ADOPT_RETRY: Duration = Duration::from_secs(5);
 
 /// How long a closed pane's holder has to exit after it is told to kill its
-/// command, before the daemon kills the holder and its process group.
+/// command, before the daemon kills the holder and its command's session.
 pub const HOLDER_KILL_GRACE: Duration = Duration::from_secs(5);
 
 /// The shortest time between two starts of a lost shell in one leaf, so a

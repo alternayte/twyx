@@ -308,9 +308,8 @@ impl Daemon {
     }
 
     /// Kills the holder of each closed pane that has not exited within
-    /// [`tuning::HOLDER_KILL_GRACE`] of being told to, so neither it nor its
-    /// command is left running. The command's session loses its terminal
-    /// with the holder, and gets a hangup.
+    /// [`tuning::HOLDER_KILL_GRACE`] of being told to, with its command's
+    /// session, so neither is left running.
     pub(crate) fn kill_overdue(&mut self) {
         let overdue: Vec<PaneId> = self
             .closing
@@ -330,7 +329,7 @@ impl Daemon {
                     "twyx daemon: the holder of closed pane {pane} did not exit; killing pid {}",
                     pid.as_raw_nonzero()
                 );
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+                crate::reap::kill_holder(pid);
             }
             let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
             crate::logs::forget_empty(&self.paths, pane);
