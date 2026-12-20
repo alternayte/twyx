@@ -246,7 +246,7 @@ impl Core<'_> {
             let wait = if more {
                 Duration::ZERO
             } else {
-                tuning::FRAME_INTERVAL
+                self.until_next(Instant::now())
             };
             match inbound.recv_timeout(wait) {
                 Ok(event) => {
@@ -391,6 +391,35 @@ impl Core<'_> {
         if self.publish_frame() {
             self.dirty = false;
         }
+    }
+
+    /// How long this thread may sleep: until the next frame, hold limit,
+    /// foreground poll, screen read, checkpoint or exit step is due. Output
+    /// and commands wake it sooner.
+    fn until_next(&self, now: Instant) -> Duration {
+        let mut next = now + tuning::HOLDER_IDLE_WAKE;
+        let mut due = |when: Instant| next = next.min(when);
+        if self.dirty {
+            due(self.last_frame + tuning::FRAME_INTERVAL);
+        }
+        if self.exited.is_none() {
+            due(self.watch.polled + tuning::FOREGROUND_POLL);
+            if self.screen_readable()
+                && let Some(when) = self.watch.next_read()
+            {
+                due(when);
+            }
+            if let Some(when) = self.history.as_ref().and_then(History::next_due) {
+                due(when);
+            }
+        }
+        if let Some((_, drain)) = &self.ending {
+            due(*drain);
+        }
+        if let Some(deadline) = self.deadline {
+            due(deadline);
+        }
+        next.saturating_duration_since(now)
     }
 
     /// Writes a checkpoint when one is due. Encoding happens here, on the

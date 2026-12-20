@@ -7,6 +7,10 @@ use std::time::Duration;
 /// How long the holder collects output before it publishes one frame.
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(8);
 
+/// The longest a holder sleeps when nothing is due, so an idle pane wakes
+/// a few times a second instead of at the frame rate.
+pub const HOLDER_IDLE_WAKE: Duration = Duration::from_secs(1);
+
 /// The PTY output chunks a holder reads ahead of its engine. A pane that
 /// writes faster than the engine parses waits in `write`, as it would on a
 /// slow terminal, so a flood costs no memory.

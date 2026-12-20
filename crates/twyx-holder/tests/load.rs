@@ -1,5 +1,5 @@
-//! The holder under load: a pane that floods still gets its frames, keys
-//! and kills through.
+//! The holder under load and at rest: a pane that floods still gets its
+//! frames, keys and kills through, and an idle pane lets the holder sleep.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -27,6 +27,7 @@ const ROWS: u16 = 24;
 /// A holder on its own named thread, and a daemon's end of its socket.
 struct Holder {
     dir: PathBuf,
+    thread: String,
     writer: UnixStream,
     messages: Receiver<(Instant, FromHolder)>,
     handle: Option<thread::JoinHandle<()>>,
@@ -99,6 +100,7 @@ impl Holder {
         });
         let holder = Self {
             dir,
+            thread,
             writer,
             messages,
             handle: Some(handle),
@@ -120,6 +122,25 @@ impl Holder {
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => panic!("the holder closed the socket"),
         }
+    }
+
+    /// The holder thread's voluntary context switches so far: how often it
+    /// went to sleep.
+    fn sleeps(&self) -> u64 {
+        for task in std::fs::read_dir("/proc/self/task").expect("read the tasks") {
+            let task = task.expect("a task").path();
+            let name = std::fs::read_to_string(task.join("comm")).unwrap_or_default();
+            // The kernel keeps fifteen bytes of a thread's name.
+            if self.thread.starts_with(name.trim_end()) && !name.trim_end().is_empty() {
+                let status = std::fs::read_to_string(task.join("status")).expect("read status");
+                return status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+                    .and_then(|count| count.trim().parse().ok())
+                    .expect("a switch count");
+            }
+        }
+        panic!("no thread named {}", self.thread);
     }
 
     /// Kills the pane and waits for the holder to end.
@@ -279,4 +300,21 @@ fn a_kill_reaches_a_pane_that_floods_at_once() {
         .unwrap()
         .join()
         .expect("the holder ends");
+}
+
+#[test]
+fn an_idle_pane_lets_its_holder_sleep() {
+    let holder = Holder::start("printf ready; exec sleep 60");
+    // The pane draws once at the start and then waits.
+    thread::sleep(Duration::from_secs(1));
+    let before = holder.sleeps();
+    thread::sleep(Duration::from_secs(2));
+    let woke = holder.sleeps() - before;
+    // The foreground poll every half second, and little else; a holder that
+    // woke at the frame rate would show about 250.
+    assert!(
+        woke <= 20,
+        "the idle holder woke {woke} times in two seconds"
+    );
+    holder.finish();
 }
