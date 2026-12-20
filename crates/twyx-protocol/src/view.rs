@@ -102,9 +102,10 @@ impl View {
         self.modes = snapshot.screen.modes;
         self.title = snapshot.screen.title;
         self.scrollback = snapshot.scrollback;
-        for (id, uri) in snapshot.links {
-            self.links.insert(id, uri);
-        }
+        // A snapshot names every link its cells carry, and the frames after
+        // it name any link they bring again: the links of the old screen
+        // would only pile up.
+        self.links = snapshot.links.into_iter().collect();
         self.dirty = vec![true; self.rows as usize];
         self.fresh = true;
     }
@@ -239,6 +240,48 @@ mod tests {
         let (fresh, dirty) = view.take_dirty();
         assert!(fresh);
         assert_eq!(dirty, vec![0, 1]);
+    }
+
+    #[test]
+    fn a_snapshot_drops_the_links_of_the_screen_it_replaces() {
+        let mut view = View::new(4, 2);
+        let linked = |id: u32| Row {
+            cells: vec![
+                Cell {
+                    link: Some(id),
+                    ..Cell::blank()
+                };
+                4
+            ],
+        };
+        view.apply_snapshot(Snapshot {
+            seq: 1,
+            screen: screen(4, 2),
+            rows: vec![linked(1), row("efgh")],
+            links: vec![(1, "https://one.example".to_owned())],
+            scrollback: 0,
+        });
+        view.apply_frame(Frame {
+            seq: 2,
+            screen: screen(4, 2),
+            changed: vec![RowUpdate {
+                row: 1,
+                cells: linked(2).cells,
+            }],
+            links: vec![(2, "https://two.example".to_owned())],
+            scrollback: 0,
+        });
+        assert_eq!(view.link(&view.cells[0][0]), Some("https://one.example"));
+        assert_eq!(view.link(&view.cells[1][0]), Some("https://two.example"));
+        view.apply_snapshot(Snapshot {
+            seq: 3,
+            screen: screen(4, 2),
+            rows: vec![row("abcd"), linked(2)],
+            links: vec![(2, "https://two.example".to_owned())],
+            scrollback: 0,
+        });
+        assert_eq!(view.links.len(), 1);
+        assert_eq!(view.link(&view.cells[1][0]), Some("https://two.example"));
     }
 
     #[test]
