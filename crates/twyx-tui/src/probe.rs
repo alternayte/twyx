@@ -38,12 +38,15 @@ impl Answers {
     }
 }
 
-/// The queries, in one write. Terminals answer in order, so the colour
-/// answers arrive before the last two answers that end the read.
-pub const QUERIES: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c\x1b[>0q\x1b[?u\x1b[?2026$p";
+/// The queries, in one write. Terminals answer in order, and every
+/// terminal answers the primary device attributes (`CSI c`), so that query
+/// goes last: its answer means every other answer is in.
+pub const QUERIES: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[>0q\x1b[?u\x1b[?2026$p\x1b[c";
 
-/// How long to wait for the answers.
-const WINDOW: Duration = Duration::from_millis(200);
+/// How long to wait for the answers when the last one does not come. Over
+/// SSH, or just after a laptop wakes, answers can take a few hundred
+/// milliseconds; whatever arrives later is dropped by the reader.
+const WINDOW: Duration = Duration::from_secs(1);
 
 /// The answers, for `twyx doctor` and for the tests.
 pub fn parse(bytes: &[u8]) -> Answers {
@@ -125,6 +128,21 @@ fn synchronized_output(text: &str) -> bool {
     matches!(digits.parse::<u8>(), Ok(1 | 2))
 }
 
+/// Whether the answer to the primary device attributes, `CSI ? ... c`, is
+/// in: the last answer the queries ask for.
+fn attributes_answered(bytes: &[u8]) -> bool {
+    bytes
+        .windows(3)
+        .enumerate()
+        .filter(|(_, window)| *window == b"\x1b[?")
+        .any(|(start, _)| {
+            bytes[start + 3..]
+                .iter()
+                .find(|byte| !(byte.is_ascii_digit() || **byte == b';'))
+                == Some(&b'c')
+        })
+}
+
 fn truecolor_from_env() -> bool {
     matches!(
         std::env::var("COLORTERM").as_deref(),
@@ -138,18 +156,20 @@ fn truecolor_from_env() -> bool {
 /// non-blocking so a terminal that answers nothing cannot hold up the client.
 pub fn interrogate(tty: &mut (impl Read + Write + std::os::fd::AsFd)) -> Result<Answers> {
     rustix::io::ioctl_fionbio(&*tty, true).context("make the terminal non-blocking")?;
-    let result = collect(tty);
+    let result = collect(tty, WINDOW);
     let _ = rustix::io::ioctl_fionbio(&*tty, false);
     result
 }
 
-fn collect(tty: &mut (impl Read + Write)) -> Result<Answers> {
+/// Writes the queries and reads until the last answer is in or `window`
+/// runs out.
+fn collect(tty: &mut (impl Read + Write), window: Duration) -> Result<Answers> {
     tty.write_all(QUERIES).context("write the queries")?;
     tty.flush().context("flush the queries")?;
 
     let mut answers = Vec::new();
     let mut buffer = [0_u8; 1024];
-    let deadline = Instant::now() + WINDOW;
+    let deadline = Instant::now() + window;
     while Instant::now() < deadline {
         match tty.read(&mut buffer) {
             Ok(0) => break,
@@ -160,8 +180,7 @@ fn collect(tty: &mut (impl Read + Write)) -> Result<Answers> {
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error).context("read the answers"),
         }
-        // Nothing else is coming once both of the last two answers are in.
-        if answers.ends_with(b"$y") && answers.windows(2).any(|window| window == b"u\\") {
+        if attributes_answered(&answers) {
             break;
         }
     }
@@ -215,6 +234,97 @@ mod tests {
     fn a_mode_reset_still_means_synchronized_output_works() {
         assert!(parse(b"\x1b[?2026;2$y").synchronized_output);
         assert!(!parse(b"\x1b[?2026;0$y").synchronized_output);
+    }
+
+    /// A terminal that answers with `answers`, each piece arriving at its
+    /// time after the queries.
+    struct Scripted {
+        start: Instant,
+        answers: std::collections::VecDeque<(Duration, &'static [u8])>,
+        written: Vec<u8>,
+    }
+
+    impl Scripted {
+        fn new(answers: &[(u64, &'static [u8])]) -> Self {
+            Self {
+                start: Instant::now(),
+                answers: answers
+                    .iter()
+                    .map(|(at, bytes)| (Duration::from_millis(*at), *bytes))
+                    .collect(),
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for Scripted {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            match self.answers.front() {
+                Some((at, bytes)) if self.start.elapsed() >= *at => {
+                    let count = bytes.len().min(buffer.len());
+                    buffer[..count].copy_from_slice(&bytes[..count]);
+                    self.answers.pop_front();
+                    Ok(count)
+                }
+                _ => Err(std::io::ErrorKind::WouldBlock.into()),
+            }
+        }
+    }
+
+    impl Write for Scripted {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_device_attributes_query_goes_last() {
+        assert!(QUERIES.ends_with(b"\x1b[c"));
+        assert_eq!(QUERIES.windows(3).filter(|w| *w == b"\x1b[c").count(), 1);
+    }
+
+    #[test]
+    fn reading_stops_once_the_device_attributes_answer_is_in() {
+        let mut tty = Scripted::new(&[
+            (0, b"\x1b]11;rgb:1a/1b/1e\x1b\\\x1bP>|kit"),
+            (20, b"ty(0.40.0)\x1b\\\x1b[?1u\x1b[?20"),
+            // Late, as over SSH after a wake, and split inside the last answer.
+            (300, b"26;2$y\x1b[?62;"),
+            (320, b"22c"),
+            // Never read: nothing follows the last answer.
+            (5000, b"x"),
+        ]);
+        let started = Instant::now();
+        let answers = collect(&mut tty, Duration::from_secs(5)).expect("answers");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(tty.written, QUERIES);
+        assert_eq!(answers.name.as_deref(), Some("kitty"));
+        assert_eq!(answers.kitty_keyboard, Some(1));
+        assert!(answers.synchronized_output);
+        assert!(answers.paper.is_some());
+        assert_eq!(tty.answers.len(), 1);
+    }
+
+    #[test]
+    fn a_terminal_that_never_finishes_answering_is_waited_for_only_the_window() {
+        let mut tty = Scripted::new(&[(0, b"\x1b[?1u"), (60_000, b"\x1b[?62c")]);
+        let started = Instant::now();
+        let answers = collect(&mut tty, Duration::from_millis(100)).expect("answers");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(answers.kitty_keyboard, Some(1));
+    }
+
+    #[test]
+    fn other_private_answers_do_not_end_the_reading() {
+        assert!(!attributes_answered(b"\x1b[?1u\x1b[?2026;2$y"));
+        assert!(!attributes_answered(b"\x1b[?62;22"));
+        assert!(attributes_answered(b"\x1b[?1u\x1b[?62;22c"));
+        assert!(attributes_answered(b"\x1b[?6c"));
     }
 
     #[test]

@@ -1,19 +1,13 @@
 //! The terminal client: one pane, the outer terminal, and the daemon between
 //! them.
 
-use std::collections::HashMap;
-use std::io::Write;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufWriter, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use base64::Engine;
-use crossterm::event::{
-    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture, Event, KeyboardEnhancementFlags, MouseButton,
-    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-};
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
-use crossterm::{execute, terminal};
+use crossterm::event::{Event, MouseButton, MouseEventKind};
 
 use twyx_core::config::{Config, ThemeConfig};
 use twyx_core::keys::{Command, Mode, Outcome};
@@ -32,11 +26,13 @@ use crate::chrome::{Depth, Pen};
 use crate::compositor::{CHROME_ROWS, Scene, SidebarScene, tab_area};
 use crate::document::{self, DocKey, Documents, Tops};
 use crate::emitter::{Capabilities, Emitter};
-use crate::input;
+use crate::input::{self, Held, Next, Route};
 use crate::mouse::{Action, Mouse};
 use crate::overlay::{Choice, Outcome as OverlayOutcome, Overlay, Purpose};
 use crate::probe;
+use crate::reader::{self, PASTE_LIMIT, Timings};
 use crate::review::Action as ReviewAction;
+use crate::terminal::{self, Out, Signal};
 use twyx_protocol::connection as client;
 use twyx_protocol::view::View;
 use twyx_protocol::workspaces::{Effect, Workspaces};
@@ -51,15 +47,25 @@ pub fn attach(paths: &twyx_core::paths::Paths, workspace: Option<u64>) -> Result
         Ok(config) => (config, None),
         Err(error) => (Config::default(), Some(error.brief())),
     };
-    let (cols, rows) = clamp_size(terminal::size().context("read the terminal size")?);
+    let (cols, rows) = clamp_size(crossterm::terminal::size().context("read the terminal size")?);
     let (cols, rows) = (cols.max(2), rows.max(1 + CHROME_ROWS));
     let area = tab_area(cols, rows, false);
     let connection = client::attach(paths, area.0, area.1, true, workspace, ask_to_replace)?;
 
-    let mut screen = Screen::start(config.theme)?;
+    // A panic puts the terminal back before its message is printed.
+    terminal::restore_on_panic();
+    // One channel wakes the loop for a key, a signal or a daemon message,
+    // so none waits on a poll interval. Signals go on it from the moment
+    // the terminal is raw, before the probe.
+    let (wake_tx, wake) = std::sync::mpsc::channel::<Wake>();
+    let signals = wake_tx.clone();
+    let mut screen = Screen::start(config.theme, move |signal| {
+        signals.send(Wake::Signal(signal)).is_ok()
+    })?;
     let result = run(
         paths,
         connection,
+        (wake_tx, wake),
         (cols, rows),
         &mut screen,
         config,
@@ -103,14 +109,27 @@ pub fn doctor() -> Result<()> {
     Ok(())
 }
 
-/// Waits for a daemon after the last one went away, starting one if none
-/// answers. The new daemon adopts the holders, so the panes are still there.
 /// What wakes the client loop.
 enum Wake {
-    Terminal(std::io::Result<Event>),
+    /// An event from the outer terminal, and when it was read.
+    Terminal(Event, Instant),
+    /// The outer terminal's input ended.
+    TerminalEnded(std::io::Error),
+    Signal(Signal),
     /// `None` once the connection is gone.
     Daemon(Option<Box<FromDaemon>>),
+    /// A connection to a daemon after the last one went away, or why none
+    /// came.
+    Reconnected(Result<client::Parts>),
 }
+
+/// The most terminal events handled before the screen is drawn again: a
+/// burst of keys is handled at once instead of one draw per key.
+const BATCH: usize = 256;
+
+/// How long the client keeps trying to reach a daemon after the last one
+/// went away.
+const RECONNECT_FOR: Duration = Duration::from_secs(60);
 
 /// Moves a connection's messages onto the wake channel.
 fn forward(daemon: &mut client::Parts, wake: &std::sync::mpsc::Sender<Wake>) {
@@ -127,58 +146,157 @@ fn forward(daemon: &mut client::Parts, wake: &std::sync::mpsc::Sender<Wake>) {
     });
 }
 
-/// Reads terminal events on a thread of their own until the loop goes.
-fn read_terminal(wake: std::sync::mpsc::Sender<Wake>) {
-    std::thread::spawn(move || {
-        loop {
-            let event = event::read();
-            let failed = event.is_err();
-            if wake.send(Wake::Terminal(event)).is_err() || failed {
-                return;
-            }
-        }
-    });
+/// Reads the terminal on a thread of its own until the loop goes.
+fn watch_terminal(screen: &Screen, wake: &std::sync::mpsc::Sender<Wake>) -> Result<()> {
+    let input = wake.clone();
+    let tty = screen
+        .tty
+        .try_clone()
+        .context("open the terminal for reading")?;
+    let timings = Timings::for_terminal(screen.capabilities.kitty_keyboard);
+    reader::spawn(tty, timings, move |read| {
+        let woken = match read {
+            reader::Input::Event(event) => Wake::Terminal(event, Instant::now()),
+            reader::Input::Ended(error) => Wake::TerminalEnded(error),
+        };
+        input.send(woken).is_ok()
+    })
+    .context("read the terminal")?;
+    Ok(())
 }
 
+/// Waits for a daemon after the last one went away, starting one if none
+/// answers, on a thread of its own; the answer arrives as
+/// [`Wake::Reconnected`]. The new daemon adopts the holders, so the panes
+/// are still there.
 fn reconnect(
     paths: &twyx_core::paths::Paths,
     size: (u16, u16),
     workspace: Option<u64>,
-) -> Result<client::Parts> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        // A daemon from another build that others use is kept; this client
-        // cannot ask in the middle of a screen.
-        let attempt = client::attach(paths, size.0, size.1, true, workspace, |_| false);
-        match attempt {
-            Ok(connection) => return Ok(connection.split()),
-            Err(error) if Instant::now() >= deadline => {
-                return Err(error.context("lost the daemon and could not start a new one"));
+    wake: &std::sync::mpsc::Sender<Wake>,
+) {
+    let paths = paths.clone();
+    let wake = wake.clone();
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + RECONNECT_FOR;
+        let answer = loop {
+            // A daemon from another build that others use is kept; this
+            // client cannot ask in the middle of a screen.
+            let attempt = client::attach(&paths, size.0, size.1, true, workspace, |_| false);
+            match attempt {
+                Ok(connection) => break Ok(connection.split()),
+                Err(error) if Instant::now() >= deadline => {
+                    break Err(error.context(format!(
+                        "lost the daemon and could not reach a new one in {} seconds",
+                        RECONNECT_FOR.as_secs()
+                    )));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(250)),
             }
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        };
+        let _ = wake.send(Wake::Reconnected(answer));
+    });
+}
+
+/// Whether a read error means the terminal is gone, as when its window
+/// closes or its SSH connection drops.
+fn terminal_gone(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::UnexpectedEof
+        || matches!(
+            error.raw_os_error(),
+            Some(code) if code == rustix::io::Errno::IO.raw_os_error()
+                || code == rustix::io::Errno::NXIO.raw_os_error()
+        )
+}
+
+/// What to do about an update of a pane this client could not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unread {
+    /// Ask for the pane's full screen.
+    Ask,
+    /// Nothing: the full screen asked for is on its way.
+    Wait,
+    /// The full screen asked for could not be read either: tell the user.
+    GiveUp,
+}
+
+/// Panes whose last update this client could not read. Each asks once for
+/// its full screen and drops its updates until one can be read. When even
+/// the full screen cannot be read, as when this client and the daemon or
+/// the pane's holder are builds whose screens differ, the user is told.
+#[derive(Debug, Default)]
+struct Unreadable {
+    panes: HashSet<u64>,
+}
+
+impl Unreadable {
+    /// An update of `pane`, a full screen when `snapshot`, could not be read.
+    fn failed(&mut self, pane: u64, snapshot: bool) -> Unread {
+        if self.panes.insert(pane) {
+            Unread::Ask
+        } else if snapshot {
+            Unread::GiveUp
+        } else {
+            Unread::Wait
         }
     }
+
+    /// A full screen of `pane` was read.
+    fn read(&mut self, pane: u64) {
+        self.panes.remove(&pane);
+    }
+
+    /// Whether the updates of `pane` wait for a full screen.
+    fn waits(&self, pane: u64) -> bool {
+        self.panes.contains(&pane)
+    }
+}
+
+fn unreadable_notice(pane: Option<&PaneInfo>) -> String {
+    let name = pane
+        .map(|info| info.title.trim())
+        .filter(|title| !title.is_empty())
+        .map_or_else(|| "a pane".to_owned(), |title| format!("pane {title:?}"));
+    format!("cannot read the screen of {name}; restart this client and the daemon")
+}
+
+/// A paste cut to what one message to a pane carries, and whether it was
+/// cut.
+fn capped(mut text: String) -> (String, bool) {
+    if text.len() <= PASTE_LIMIT {
+        return (text, false);
+    }
+    let mut end = PASTE_LIMIT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    (text, true)
+}
+
+fn paste_cut_notice() -> String {
+    format!("the paste was cut to its first {} MiB", PASTE_LIMIT >> 20)
 }
 
 /// Asks the outer terminal what it can do, in raw mode for the moment of the
 /// question.
 pub fn probe() -> Result<probe::Answers> {
-    terminal::enable_raw_mode().context("enter raw mode")?;
-    let answers = probe::interrogate(&mut tty()?);
-    terminal::disable_raw_mode().context("leave raw mode")?;
+    let tty = terminal::open().context("open the terminal")?;
+    terminal::enter(&tty).context("enter raw mode")?;
+    // A signal while the answers come puts the terminal back and ends.
+    if let Ok(signals) = tty.try_clone() {
+        let _ = terminal::watch_signals(signals, |_| false);
+    }
+    let answers = tty
+        .try_clone()
+        .context("open the terminal")
+        .and_then(|mut tty| probe::interrogate(&mut tty));
+    terminal::restore(false);
     answers
 }
 
 fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
-}
-
-fn tty() -> Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .context("open the terminal")
 }
 
 /// What the client follows: the workspace, its own focus, and the pane on
@@ -288,6 +406,10 @@ fn ask_to_replace(others: u32) -> bool {
 fn run(
     paths: &twyx_core::paths::Paths,
     connection: client::Connection,
+    (wake_tx, wake): (
+        std::sync::mpsc::Sender<Wake>,
+        std::sync::mpsc::Receiver<Wake>,
+    ),
     size: (u16, u16),
     screen: &mut Screen,
     config: Config,
@@ -304,13 +426,17 @@ fn run(
     let mut notice: Option<String> = config_error;
     let mut size = size;
     let mut daemon = connection.split();
-    // One channel wakes the loop for a key or a daemon message, so neither
-    // waits on a poll interval.
-    let (wake_tx, wake) = std::sync::mpsc::channel::<Wake>();
     forward(&mut daemon, &wake_tx);
-    read_terminal(wake_tx.clone());
+    watch_terminal(screen, &wake_tx)?;
     let mut from_daemon: std::collections::VecDeque<FromDaemon> = std::collections::VecDeque::new();
-    let mut from_terminal: std::collections::VecDeque<Event> = std::collections::VecDeque::new();
+    // Terminal events and signals, in the order they came.
+    let mut from_terminal: std::collections::VecDeque<Wake> = std::collections::VecDeque::new();
+    // Where each held key's press went.
+    let mut held = Held::default();
+    // Panes whose last update could not be read.
+    let mut unreadable = Unreadable::default();
+    // Whether the first pane this client asked for has yet to show.
+    let mut first_pane_pending = false;
     // The connection ended while the loop waited.
     let mut gone = false;
     let mut follow = Follow::default();
@@ -323,6 +449,8 @@ fn run(
     };
     known(&mut panes, &daemon.hello.panes);
     let mut dirty = true;
+    // Terminal events handled since the screen was last drawn.
+    let mut batched = 0;
     let mut mouse = Mouse::default();
     // The first client to start offers the agent integrations.
     let mut overlay: Option<Overlay> = twyx_protocol::offers::first_run(paths).map(Overlay::Dialog);
@@ -411,9 +539,7 @@ fn run(
             match woken {
                 Wake::Daemon(Some(message)) => from_daemon.push_back(*message),
                 Wake::Daemon(None) => lost = true,
-                Wake::Terminal(event) => {
-                    from_terminal.push_back(event.context("read a terminal event")?);
-                }
+                woken => from_terminal.push_back(woken),
             }
         }
         while let Some(message) = from_daemon.pop_front() {
@@ -441,16 +567,43 @@ fn run(
                     follow.leaf = leaf;
                 }
                 FromDaemon::Snapshot { pane, body, .. } => {
-                    let snapshot = wire::decode_body::<Snapshot>(&body)?;
-                    views
-                        .entry(pane)
-                        .or_insert_with(|| View::new(snapshot.screen.cols, snapshot.screen.rows))
-                        .apply_snapshot(snapshot);
+                    match wire::decode_body::<Snapshot>(&body) {
+                        Ok(snapshot) => {
+                            unreadable.read(pane);
+                            views
+                                .entry(pane)
+                                .or_insert_with(|| {
+                                    View::new(snapshot.screen.cols, snapshot.screen.rows)
+                                })
+                                .apply_snapshot(snapshot);
+                        }
+                        // An update this client cannot read costs the pane
+                        // its picture for a moment, never the session.
+                        Err(_) => match unreadable.failed(pane, true) {
+                            Unread::Ask => {
+                                let _ = daemon.outgoing.send(ToDaemon::Snapshot { pane });
+                            }
+                            Unread::GiveUp => {
+                                workspaces.message = Some(unreadable_notice(panes.get(&pane)));
+                            }
+                            Unread::Wait => {}
+                        },
+                    }
                 }
                 FromDaemon::Frame { pane, body, .. } => {
-                    // A frame for a pane with no snapshot yet waits for one.
-                    if let Some(view) = views.get_mut(&pane) {
-                        view.apply_frame(wire::decode_body::<Frame>(&body)?);
+                    // A frame for a pane with no snapshot yet waits for one,
+                    // and so does one after an update that could not be read.
+                    if let Some(view) = views.get_mut(&pane)
+                        && !unreadable.waits(pane)
+                    {
+                        match wire::decode_body::<Frame>(&body) {
+                            Ok(frame) => view.apply_frame(frame),
+                            Err(_) => {
+                                if unreadable.failed(pane, false) == Unread::Ask {
+                                    let _ = daemon.outgoing.send(ToDaemon::Snapshot { pane });
+                                }
+                            }
+                        }
                     }
                 }
                 FromDaemon::Clipboard { text, .. } => {
@@ -475,8 +628,11 @@ fn run(
                 FromDaemon::Unsupported { major, minor, .. } => {
                     anyhow::bail!("the daemon speaks client protocol {major}.{minor}");
                 }
-                // Only a first pane that could not start leaves nothing to show.
-                FromDaemon::Refused { reason } if follow.is_empty() => anyhow::bail!("{reason}"),
+                // Only this client's own first pane, refused, leaves
+                // nothing to show.
+                FromDaemon::Refused { reason } if first_pane_pending && follow.is_empty() => {
+                    anyhow::bail!("{reason}")
+                }
                 FromDaemon::Pane(info) => {
                     panes.insert(info.pane, info);
                 }
@@ -522,8 +678,57 @@ fn run(
         if lost {
             let area = tab_area(size.0, size.1, workspaces.docked);
             let shown = follow.workspace.as_ref().map(|shown| shown.workspace);
-            daemon = reconnect(paths, area, shown)?;
+            reconnect(paths, area, shown, &wake_tx);
+            keymap.reset();
+            held.clear();
+            let detach = keymap
+                .keys_for(Command::Detach)
+                .map(|keys| format!("; {keys} detaches"))
+                .unwrap_or_default();
+            workspaces.message = Some(format!("reconnecting to the daemon…{detach}"));
+            let mut redraw = true;
+            // Keys go nowhere while no daemon answers, but the detach key
+            // still leaves, and a signal still ends the client.
+            daemon = loop {
+                if redraw {
+                    redraw = false;
+                    screen.emitter.draw(&scene!().compose())?;
+                }
+                let event = match wake.recv() {
+                    Ok(Wake::Reconnected(answer)) => break answer?,
+                    Ok(Wake::Terminal(event, _)) => event,
+                    Ok(Wake::TerminalEnded(error)) => return screen.ended(error),
+                    Ok(Wake::Signal(signal)) => match screen.signal(signal)? {
+                        Some(event) => event,
+                        None if screen.leaving => return Ok(()),
+                        None => continue,
+                    },
+                    Ok(Wake::Daemon(_)) => continue,
+                    Err(_) => anyhow::bail!("lost the terminal and the daemon"),
+                };
+                match event {
+                    Event::Resize(cols, rows) => {
+                        size = (cols.max(2), rows.max(1 + CHROME_ROWS));
+                        screen.emitter.invalidate();
+                        redraw = true;
+                    }
+                    Event::Key(key) => {
+                        if let Some(InputEvent::Key(key)) = input::to_input(Event::Key(key))
+                            && let Some(chord) = key.chord()
+                            && keymap.press(chord) == Outcome::Run(Command::Detach)
+                        {
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+            };
+            workspaces.message = None;
+            keymap.reset();
             forward(&mut daemon, &wake_tx);
+            // The size may have changed while no daemon answered.
+            let (cols, rows) = tab_area(size.0, size.1, workspaces.docked);
+            let _ = daemon.outgoing.send(ToDaemon::Resize { cols, rows });
             let _ = daemon.outgoing.send(ToDaemon::WatchOverview);
             if let Some(colours) = screen.pane_colours() {
                 let _ = daemon.outgoing.send(ToDaemon::Colours(colours));
@@ -533,6 +738,8 @@ fn run(
             keymap.reset();
             known(&mut panes, &daemon.hello.panes);
             views.clear();
+            // The new daemon's snapshots get a fresh chance to be read.
+            unreadable = Unreadable::default();
             // The new daemon adopts the panes and keeps the leaves; this
             // client's own focus goes back to it.
             if let Some(leaf) = follow.leaf {
@@ -554,6 +761,7 @@ fn run(
             }
             if !follow.asked {
                 follow.asked = true;
+                first_pane_pending = true;
                 let first = follow.workspace.as_ref().map(|shown| shown.workspace) == follow.first;
                 let _ = daemon.outgoing.send(ToDaemon::NewPane {
                     launch: Launch::Shell,
@@ -569,6 +777,7 @@ fn run(
             }
         } else if follow.workspace.is_some() {
             follow.had_panes = true;
+            first_pane_pending = false;
         }
         follow.shown = follow.focused_pane();
         workspaces.refresh(follow.workspace.as_ref(), follow.leaf, &panes);
@@ -601,7 +810,13 @@ fn run(
             let _ = daemon.outgoing.send(request);
         }
 
-        if dirty {
+        // A burst of terminal events is handled whole, up to BATCH of them,
+        // before the screen is drawn again.
+        let burst = !from_terminal.is_empty() && batched < BATCH;
+        if !burst {
+            batched = 0;
+        }
+        if dirty && !burst {
             dirty = false;
             let grid = scene!().compose();
             screen.emitter.draw(&grid)?;
@@ -616,10 +831,9 @@ fn run(
             }
         }
 
-        let event = match from_terminal.pop_front() {
-            Some(event) => event,
+        let woken = match from_terminal.pop_front() {
+            Some(woken) => woken,
             None => match wake.recv_timeout(twyx_core::tuning::CLIENT_TICK) {
-                Ok(Wake::Terminal(event)) => event.context("read a terminal event")?,
                 Ok(Wake::Daemon(Some(message))) => {
                     from_daemon.push_back(*message);
                     continue;
@@ -628,10 +842,26 @@ fn run(
                     gone = true;
                     continue;
                 }
+                Ok(woken) => woken,
                 Err(_) => continue,
             },
         };
-        dirty = true;
+        batched += 1;
+        let (event, at) = match woken {
+            Wake::Terminal(event, at) => (event, at),
+            Wake::TerminalEnded(error) => return screen.ended(error),
+            Wake::Signal(signal) => match screen.signal(signal)? {
+                Some(event) => (event, Instant::now()),
+                None if screen.leaving => return Ok(()),
+                None => continue,
+            },
+            // Only a lost connection waits for these.
+            Wake::Daemon(_) | Wake::Reconnected(_) => continue,
+        };
+        // A key marks the screen for drawing only once something takes it.
+        if !matches!(event, Event::Key(_)) {
+            dirty = true;
+        }
         match event {
             Event::Resize(new_cols, new_rows) => {
                 size = (new_cols.max(2), new_rows.max(1 + CHROME_ROWS));
@@ -640,14 +870,33 @@ fn run(
                 let _ = daemon.outgoing.send(ToDaemon::Resize { cols, rows });
             }
             Event::Key(key) => {
-                workspaces.message = None;
                 let Some(event) = input::to_input(Event::Key(key)) else {
                     continue;
                 };
-                let chord = match &event {
-                    InputEvent::Key(key) => key.chord(),
-                    _ => None,
+                let InputEvent::Key(pressed) = &event else {
+                    continue;
                 };
+                let (code, chord) = (pressed.code, pressed.chord());
+                match held.next(pressed, at) {
+                    // A repeat or release of a key twyx took is twyx's.
+                    Next::Drop => continue,
+                    // A release goes to the pane that took the press, while
+                    // that pane has the focus.
+                    Next::Pane(pane) => {
+                        if follow.shown == Some(pane) {
+                            let _ = daemon.outgoing.send(ToDaemon::Input(event));
+                        }
+                        continue;
+                    }
+                    Next::Press => {}
+                }
+                dirty = true;
+                workspaces.message = None;
+                let mode_before = keymap.mode();
+                let had_overlay = overlay.is_some();
+                // Where the press goes; what twyx takes, it takes once
+                // unless found otherwise below.
+                let mut route = Route::Once;
                 let command = if let Some(open) = &mut overlay {
                     let Some(chord) = chord else {
                         continue;
@@ -655,6 +904,11 @@ fn run(
                     let mut open = open.clone();
                     let outcome = open.key(&scene!(), chord);
                     overlay = Some(open);
+                    // Holding a key repeats it in an overlay that stays,
+                    // never into whatever a closing overlay opens.
+                    if matches!(outcome, OverlayOutcome::Stay) {
+                        route = Route::Again;
+                    }
                     match outcome {
                         OverlayOutcome::Stay => None,
                         OverlayOutcome::Close => {
@@ -755,6 +1009,7 @@ fn run(
                         Outcome::ToPane
                             if follow.focused_document().is_some() && chord.is_some() =>
                         {
+                            route = Route::Again;
                             let (Some(leaf), Some(chord)) = (follow.focused_document(), chord)
                             else {
                                 continue;
@@ -789,6 +1044,7 @@ fn run(
                         // A review leaf takes its keys itself.
                         Outcome::ToPane => match (follow.focused_review(), chord) {
                             (Some((leaf, worktree)), Some(chord)) => {
+                                route = Route::Again;
                                 match reviews.key(leaf, worktree, chord) {
                                     Some(ReviewAction::Send(request)) => {
                                         let _ = daemon.outgoing.send(request);
@@ -823,6 +1079,7 @@ fn run(
                             }
                             (Some(_), None) => None,
                             (None, _) => {
+                                route = follow.shown.map_or(Route::Once, Route::Pane);
                                 let _ = daemon.outgoing.send(ToDaemon::Input(event));
                                 None
                             }
@@ -959,6 +1216,17 @@ fn run(
                         }
                     }
                 }
+                // A key held in a mode that stays, such as resize or copy
+                // mode, does its work again on each repeat.
+                if route == Route::Once
+                    && !had_overlay
+                    && overlay.is_none()
+                    && mode_before != Mode::Normal
+                    && keymap.mode() == mode_before
+                {
+                    route = Route::Again;
+                }
+                held.pressed(code, route, at);
             }
             Event::Mouse(event) => {
                 if overlay.is_some() {
@@ -1003,9 +1271,19 @@ fn run(
                     }
                 }
             }
-            Event::Paste(text) if overlay.is_some() => {
-                if let Some(open) = &mut overlay {
-                    open.paste(&text);
+            Event::Paste(text) => {
+                // A paste past what one message carries is cut, and says so.
+                let (text, cut) = capped(text);
+                if cut {
+                    workspaces.message = Some(paste_cut_notice());
+                }
+                match &mut overlay {
+                    Some(open) => open.paste(&text),
+                    None => {
+                        let _ = daemon
+                            .outgoing
+                            .send(ToDaemon::Input(InputEvent::Paste(text)));
+                    }
                 }
             }
             other => {
@@ -1033,7 +1311,6 @@ fn working_directory() -> String {
         .unwrap_or_else(|_| "/".to_owned())
 }
 
-/// The outer terminal, from raw mode to the restored screen.
 /// Opens an address the reader agreed to in this machine's browser; over
 /// SSH, or without an opener, puts it on the outer terminal's clipboard.
 fn browse(screen: &mut Screen, address: &str) -> Result<String> {
@@ -1059,14 +1336,21 @@ fn browse(screen: &mut Screen, address: &str) -> Result<String> {
     Ok(format!("copied {address}"))
 }
 
+/// The outer terminal, from raw mode to the restored screen.
 pub struct Screen {
-    pub emitter: Emitter<std::io::Stdout>,
+    pub emitter: Emitter<BufWriter<Out>>,
     capabilities: Capabilities,
+    /// The terminal, for the reader.
+    tty: std::fs::File,
     /// The theme on this terminal's paper.
     pen: Pen,
     /// What the terminal said its paper and ink are, for a theme reload.
     paper: (Option<Rgb>, Option<Rgb>, Depth),
     active: bool,
+    /// Whether the terminal is gone, so nothing more is written to it.
+    hung_up: bool,
+    /// Whether a signal asked the client to end.
+    leaving: bool,
     /// How the terminal takes a notification, if it does.
     notice: Option<crate::notify::Form>,
 }
@@ -1076,6 +1360,7 @@ impl std::fmt::Debug for Screen {
         f.debug_struct("Screen")
             .field("capabilities", &self.capabilities)
             .field("active", &self.active)
+            .field("hung_up", &self.hung_up)
             .finish()
     }
 }
@@ -1093,9 +1378,33 @@ impl Screen {
         })
     }
 
-    fn start(theme: ThemeConfig) -> Result<Self> {
-        terminal::enable_raw_mode().context("enter raw mode")?;
-        let answers = probe::interrogate(&mut tty()?).unwrap_or_default();
+    /// Takes the terminal; from raw mode on, signals go to `on_signal`.
+    fn start(
+        theme: ThemeConfig,
+        on_signal: impl FnMut(Signal) -> bool + Send + 'static,
+    ) -> Result<Self> {
+        let tty = terminal::open().context("open the terminal")?;
+        terminal::enter(&tty).context("enter raw mode")?;
+        let screen = tty
+            .try_clone()
+            .map_err(anyhow::Error::from)
+            .and_then(|tty| terminal::watch_signals(tty, on_signal).map_err(anyhow::Error::from))
+            .context("watch for signals")
+            .and_then(|()| Self::take(theme, tty));
+        if screen.is_err() {
+            terminal::restore(true);
+        }
+        screen
+    }
+
+    /// Asks the terminal what it can do and takes its screen, once in raw
+    /// mode.
+    fn take(theme: ThemeConfig, tty: std::fs::File) -> Result<Self> {
+        let answers = tty
+            .try_clone()
+            .map_err(anyhow::Error::from)
+            .and_then(|mut tty| probe::interrogate(&mut tty))
+            .unwrap_or_default();
         let capabilities = answers.capabilities();
         let depth = if answers.truecolor {
             Depth::Truecolor
@@ -1103,34 +1412,18 @@ impl Screen {
             Depth::Palette256
         };
         let pen = Pen::on_paper(theme.resolve(answers.paper, answers.ink), depth);
-
-        let mut stdout = std::io::stdout();
-        execute!(
-            stdout,
-            EnterAlternateScreen,
-            EnableBracketedPaste,
-            EnableMouseCapture,
-            EnableFocusChange
-        )
-        .context("set up the screen")?;
-        if capabilities.kitty_keyboard {
-            // Disambiguation is what makes Ctrl-I and Tab different keys.
-            execute!(
-                stdout,
-                PushKeyboardEnhancementFlags(
-                    KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                )
-            )
-            .context("ask for the kitty keyboard protocol")?;
-        }
+        terminal::take_screen(capabilities.kitty_keyboard).context("set up the screen")?;
 
         Ok(Self {
-            emitter: Emitter::new(std::io::stdout(), capabilities),
+            // A frame goes out in few writes.
+            emitter: Emitter::new(BufWriter::with_capacity(64 << 10, Out), capabilities),
             capabilities,
+            tty,
             pen,
             paper: (answers.paper, answers.ink, depth),
             active: true,
+            hung_up: false,
+            leaving: false,
             notice: crate::notify::Form::of(
                 answers.name.as_deref(),
                 std::env::var("TERM_PROGRAM").ok().as_deref(),
@@ -1145,16 +1438,56 @@ impl Screen {
     }
 
     fn write(&mut self, bytes: &str) -> Result<()> {
-        let mut stdout = std::io::stdout();
-        stdout.write_all(bytes.as_bytes()).context("write")?;
-        stdout.flush().context("flush")
+        Out.write_all(bytes.as_bytes()).context("write")
     }
 
     fn set_title(&mut self, title: &str) -> Result<()> {
         let title: String = title.chars().filter(|c| !c.is_control()).collect();
-        let mut stdout = std::io::stdout();
-        write!(stdout, "\x1b]2;{title}\x07").context("set the title")?;
-        stdout.flush().context("flush the title")
+        write!(Out, "\x1b]2;{title}\x07").context("set the title")
+    }
+
+    /// What a signal means for the client: an event to handle, or none.
+    /// A signal that ends the client sets `leaving`.
+    fn signal(&mut self, signal: Signal) -> Result<Option<Event>> {
+        match signal {
+            Signal::Resize => Ok(Some(Self::size_event())),
+            Signal::Exit { hangup } => {
+                self.hung_up |= hangup;
+                self.leaving = true;
+                Ok(None)
+            }
+            Signal::Suspend => {
+                let _ = self.emitter.leave();
+                terminal::suspend();
+                terminal::stop_process();
+                // SIGCONT follows once the process continues.
+                Ok(None)
+            }
+            Signal::Continue => {
+                // Whatever stopped the client, its shell may have put the
+                // terminal back: take it again and draw everything.
+                terminal::resume(self.capabilities.kitty_keyboard)
+                    .context("take the terminal again")?;
+                self.emitter.invalidate();
+                Ok(Some(Self::size_event()))
+            }
+        }
+    }
+
+    /// The terminal's size now, as a resize.
+    fn size_event() -> Event {
+        let (cols, rows) = clamp_size(crossterm::terminal::size().unwrap_or((0, 0)));
+        Event::Resize(cols, rows)
+    }
+
+    /// Ends the client once the terminal's input ended: quietly when the
+    /// terminal is gone.
+    fn ended(&mut self, error: std::io::Error) -> Result<()> {
+        if terminal_gone(&error) {
+            self.hung_up = true;
+            return Ok(());
+        }
+        Err(error).context("read the terminal")
     }
 
     fn stop(&mut self) {
@@ -1162,19 +1495,10 @@ impl Screen {
             return;
         }
         self.active = false;
-        let _ = self.emitter.leave();
-        let mut stdout = std::io::stdout();
-        if self.capabilities.kitty_keyboard {
-            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
+        if !self.hung_up {
+            let _ = self.emitter.leave();
         }
-        let _ = execute!(
-            stdout,
-            DisableFocusChange,
-            DisableMouseCapture,
-            DisableBracketedPaste,
-            LeaveAlternateScreen
-        );
-        let _ = terminal::disable_raw_mode();
+        terminal::restore(!self.hung_up);
     }
 }
 
@@ -1195,6 +1519,43 @@ mod tests {
         assert_eq!(clamp_size((0, 0)), (80, 24));
         assert_eq!(clamp_size((0, 40)), (80, 24));
         assert_eq!(clamp_size((120, 0)), (80, 24));
+    }
+
+    #[test]
+    fn a_paste_past_the_limit_is_cut_on_a_character_boundary() {
+        let (short, cut) = capped("héllo".to_owned());
+        assert_eq!((short.as_str(), cut), ("héllo", false));
+        let mut long = "a".repeat(PASTE_LIMIT - 1);
+        long.push('é');
+        long.push_str("tail");
+        let (text, cut) = capped(long);
+        assert!(cut);
+        assert_eq!(text.len(), PASTE_LIMIT - 1);
+        assert!(text.ends_with('a'));
+    }
+
+    #[test]
+    fn only_an_end_of_file_or_a_dead_terminal_means_the_terminal_is_gone() {
+        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert!(terminal_gone(&eof));
+        assert!(terminal_gone(&rustix::io::Errno::IO.into()));
+        assert!(!terminal_gone(&rustix::io::Errno::BADF.into()));
+    }
+
+    #[test]
+    fn an_unreadable_pane_asks_once_for_its_screen_and_then_says_so() {
+        let mut unreadable = Unreadable::default();
+        assert_eq!(unreadable.failed(4, false), Unread::Ask);
+        assert!(unreadable.waits(4));
+        assert_eq!(unreadable.failed(4, false), Unread::Wait);
+        // The full screen asked for cannot be read either.
+        assert_eq!(unreadable.failed(4, true), Unread::GiveUp);
+        assert!(unreadable.waits(4), "its updates are still dropped");
+        // Once a full screen is read, updates count again.
+        unreadable.read(4);
+        assert!(!unreadable.waits(4));
+        assert_eq!(unreadable.failed(4, true), Unread::Ask);
+        assert!(!unreadable.waits(5));
     }
 
     #[test]
