@@ -501,12 +501,19 @@ impl Ghostty {
             return None;
         }
         if self.copy.is_none() {
-            let x = self.term.cursor_x().unwrap_or(0);
-            let y = self.term.cursor_y().unwrap_or(0);
-            let cursor = self
-                .term
-                .track_grid_ref(Point::Active(PointCoordinate { x, y: u32::from(y) }))
-                .ok()?;
+            // Copy mode starts at the pane's cursor, or, in a viewport the
+            // wheel scrolled back, on its last row, so the text stays put.
+            let start = if self.scrolled() {
+                Point::Viewport(PointCoordinate {
+                    x: 0,
+                    y: u32::from(self.size.1.saturating_sub(1)),
+                })
+            } else {
+                let x = self.term.cursor_x().unwrap_or(0);
+                let y = self.term.cursor_y().unwrap_or(0);
+                Point::Active(PointCoordinate { x, y: u32::from(y) })
+            };
+            let cursor = self.term.track_grid_ref(start).ok()?;
             self.copy = Some(Copy {
                 cursor,
                 anchor: None,
@@ -1265,6 +1272,24 @@ mod tests {
         assert_eq!(engine.viewport().up, up);
         engine.copy(CopyAction::Exit);
         assert_eq!(engine.viewport().up, 0);
+    }
+
+    #[test]
+    fn copy_mode_opened_in_a_scrolled_viewport_starts_where_the_user_reads() {
+        let mut engine = scrolled();
+        engine.scroll(-6);
+        let rows = engine.view().rows;
+        engine.copy(CopyAction::Enter);
+        let view = engine.view();
+        assert_eq!(view.rows, rows, "the viewport stays");
+        assert!(view.cursor.visible);
+        assert_eq!((view.cursor.col, view.cursor.row), (0, 4));
+        engine.copy(CopyAction::Select);
+        engine.copy(CopyAction::Move(CopyMotion::LineEnd));
+        assert_eq!(
+            engine.copy(CopyAction::Yank).as_deref(),
+            Some(text_of(&rows[4]).trim_end())
+        );
     }
 
     #[test]
