@@ -209,6 +209,57 @@ fn terminal_gone(error: &std::io::Error) -> bool {
         )
 }
 
+/// What to do about an update of a pane this client could not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unread {
+    /// Ask for the pane's full screen.
+    Ask,
+    /// Nothing: the full screen asked for is on its way.
+    Wait,
+    /// The full screen asked for could not be read either: tell the user.
+    GiveUp,
+}
+
+/// Panes whose last update this client could not read. Each asks once for
+/// its full screen and drops its updates until one can be read. When even
+/// the full screen cannot be read, as when this client and the daemon or
+/// the pane's holder are builds whose screens differ, the user is told.
+#[derive(Debug, Default)]
+struct Unreadable {
+    panes: HashSet<u64>,
+}
+
+impl Unreadable {
+    /// An update of `pane`, a full screen when `snapshot`, could not be read.
+    fn failed(&mut self, pane: u64, snapshot: bool) -> Unread {
+        if self.panes.insert(pane) {
+            Unread::Ask
+        } else if snapshot {
+            Unread::GiveUp
+        } else {
+            Unread::Wait
+        }
+    }
+
+    /// A full screen of `pane` was read.
+    fn read(&mut self, pane: u64) {
+        self.panes.remove(&pane);
+    }
+
+    /// Whether the updates of `pane` wait for a full screen.
+    fn waits(&self, pane: u64) -> bool {
+        self.panes.contains(&pane)
+    }
+}
+
+fn unreadable_notice(pane: Option<&PaneInfo>) -> String {
+    let name = pane
+        .map(|info| info.title.trim())
+        .filter(|title| !title.is_empty())
+        .map_or_else(|| "a pane".to_owned(), |title| format!("pane {title:?}"));
+    format!("cannot read the screen of {name}; restart this client and the daemon")
+}
+
 /// A paste cut to what one message to a pane carries, and whether it was
 /// cut.
 fn capped(mut text: String) -> (String, bool) {
@@ -382,9 +433,8 @@ fn run(
     let mut from_terminal: std::collections::VecDeque<Wake> = std::collections::VecDeque::new();
     // Where each held key's press went.
     let mut held = Held::default();
-    // Panes whose last update could not be read, and which wait for the
-    // full screen this client asked for.
-    let mut resnapshot: HashSet<u64> = HashSet::new();
+    // Panes whose last update could not be read.
+    let mut unreadable = Unreadable::default();
     // Whether the first pane this client asked for has yet to show.
     let mut first_pane_pending = false;
     // The connection ended while the loop waited.
@@ -519,7 +569,7 @@ fn run(
                 FromDaemon::Snapshot { pane, body, .. } => {
                     match wire::decode_body::<Snapshot>(&body) {
                         Ok(snapshot) => {
-                            resnapshot.remove(&pane);
+                            unreadable.read(pane);
                             views
                                 .entry(pane)
                                 .or_insert_with(|| {
@@ -529,24 +579,29 @@ fn run(
                         }
                         // An update this client cannot read costs the pane
                         // its picture for a moment, never the session.
-                        Err(_) => {
-                            if resnapshot.insert(pane) {
+                        Err(_) => match unreadable.failed(pane, true) {
+                            Unread::Ask => {
                                 let _ = daemon.outgoing.send(ToDaemon::Snapshot { pane });
                             }
-                        }
+                            Unread::GiveUp => {
+                                workspaces.message = Some(unreadable_notice(panes.get(&pane)));
+                            }
+                            Unread::Wait => {}
+                        },
                     }
                 }
                 FromDaemon::Frame { pane, body, .. } => {
                     // A frame for a pane with no snapshot yet waits for one,
-                    // and so does one after a frame that could not be read.
+                    // and so does one after an update that could not be read.
                     if let Some(view) = views.get_mut(&pane)
-                        && !resnapshot.contains(&pane)
+                        && !unreadable.waits(pane)
                     {
                         match wire::decode_body::<Frame>(&body) {
                             Ok(frame) => view.apply_frame(frame),
                             Err(_) => {
-                                resnapshot.insert(pane);
-                                let _ = daemon.outgoing.send(ToDaemon::Snapshot { pane });
+                                if unreadable.failed(pane, false) == Unread::Ask {
+                                    let _ = daemon.outgoing.send(ToDaemon::Snapshot { pane });
+                                }
                             }
                         }
                     }
@@ -683,6 +738,8 @@ fn run(
             keymap.reset();
             known(&mut panes, &daemon.hello.panes);
             views.clear();
+            // The new daemon's snapshots get a fresh chance to be read.
+            unreadable = Unreadable::default();
             // The new daemon adopts the panes and keeps the leaves; this
             // client's own focus goes back to it.
             if let Some(leaf) = follow.leaf {
@@ -1483,6 +1540,22 @@ mod tests {
         assert!(terminal_gone(&eof));
         assert!(terminal_gone(&rustix::io::Errno::IO.into()));
         assert!(!terminal_gone(&rustix::io::Errno::BADF.into()));
+    }
+
+    #[test]
+    fn an_unreadable_pane_asks_once_for_its_screen_and_then_says_so() {
+        let mut unreadable = Unreadable::default();
+        assert_eq!(unreadable.failed(4, false), Unread::Ask);
+        assert!(unreadable.waits(4));
+        assert_eq!(unreadable.failed(4, false), Unread::Wait);
+        // The full screen asked for cannot be read either.
+        assert_eq!(unreadable.failed(4, true), Unread::GiveUp);
+        assert!(unreadable.waits(4), "its updates are still dropped");
+        // Once a full screen is read, updates count again.
+        unreadable.read(4);
+        assert!(!unreadable.waits(4));
+        assert_eq!(unreadable.failed(4, true), Unread::Ask);
+        assert!(!unreadable.waits(5));
     }
 
     #[test]
