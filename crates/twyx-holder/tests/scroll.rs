@@ -141,15 +141,17 @@ fn output_while_scrolled_leaves_the_viewport_on_its_text() {
     scroll(&mut pane, -20, 20);
     let shown = pane.text();
     // `cat` and the terminal's echo each write the line: six new lines.
-    for _ in 0..3 {
+    // Each line is typed once the last is written, or the echo of the next
+    // line's first key can land before `cat` writes the last one.
+    for round in 1..=3 {
         for ch in "more".chars() {
             scripted(&mut pane, KeyCode::Char(ch));
         }
         scripted(&mut pane, KeyCode::Enter);
+        pane.wait_for("the line and its copy under the viewport", || {
+            pane.viewport().up >= 20 + 2 * round
+        });
     }
-    pane.wait_for("the history grown under the viewport", || {
-        pane.viewport().up >= 26
-    });
     assert!(stays(&pane, pane.viewport().up), "the output has settled");
     assert_eq!(pane.text(), shown, "the viewport stays on the same text");
     // At the bottom, the live screen has the new lines.
