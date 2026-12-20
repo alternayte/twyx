@@ -16,7 +16,7 @@ Workspace mode (`ctrl-g w`) shows the sidebar while it is open and moves a curso
 
 These are all the keys twyx can take from a pane: the prefix, the keys below once the prefix has opened a mode, and the desktop shortcuts.
 
-A key twyx takes is twyx's until you let it go. Holding the prefix, or a key that ran a command and left the mode, does nothing more, and its release never reaches the pane. A key held in a sticky mode, such as `h` in resize mode or `j` in copy mode, repeats.
+A key twyx takes is twyx's until you let it go. Its release never reaches the pane, and a key held in a sticky mode, such as `h` in resize mode or `j` in copy mode, repeats. Holding the prefix, or a key that ran a command and left the mode, does nothing more once the key repeats, with one exception: most terminals send the first repeat after a pause, as a second press, so that one still counts. Holding the prefix therefore sends it to the pane once, as pressing it twice does, and leaves command mode open.
 
 ## Keys in the TUI
 

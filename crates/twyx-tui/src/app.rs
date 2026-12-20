@@ -103,8 +103,8 @@ pub fn doctor() -> Result<()> {
 
 /// What wakes the client loop.
 enum Wake {
-    /// An event from the outer terminal.
-    Terminal(Event),
+    /// An event from the outer terminal, and when it was read.
+    Terminal(Event, Instant),
     /// The outer terminal's input ended.
     TerminalEnded(std::io::Error),
     Signal(Signal),
@@ -149,7 +149,7 @@ fn watch_terminal(screen: &Screen, wake: &std::sync::mpsc::Sender<Wake>) -> Resu
     let timings = Timings::for_terminal(screen.capabilities.kitty_keyboard);
     reader::spawn(tty, timings, move |read| {
         let woken = match read {
-            reader::Input::Event(event) => Wake::Terminal(event),
+            reader::Input::Event(event) => Wake::Terminal(event, Instant::now()),
             reader::Input::Ended(error) => Wake::TerminalEnded(error),
         };
         input.send(woken).is_ok()
@@ -637,7 +637,7 @@ fn run(
                 }
                 let event = match wake.recv() {
                     Ok(Wake::Reconnected(answer)) => break answer?,
-                    Ok(Wake::Terminal(event)) => event,
+                    Ok(Wake::Terminal(event, _)) => event,
                     Ok(Wake::TerminalEnded(error)) => return screen.ended(error),
                     Ok(Wake::Signal(signal)) => match screen.signal(signal)? {
                         Some(event) => event,
@@ -786,11 +786,11 @@ fn run(
             },
         };
         batched += 1;
-        let event = match woken {
-            Wake::Terminal(event) => event,
+        let (event, at) = match woken {
+            Wake::Terminal(event, at) => (event, at),
             Wake::TerminalEnded(error) => return screen.ended(error),
             Wake::Signal(signal) => match screen.signal(signal)? {
-                Some(event) => event,
+                Some(event) => (event, Instant::now()),
                 None if screen.leaving => return Ok(()),
                 None => continue,
             },
@@ -816,7 +816,7 @@ fn run(
                     continue;
                 };
                 let (code, chord) = (pressed.code, pressed.chord());
-                match held.next(pressed) {
+                match held.next(pressed, at) {
                     // A repeat or release of a key twyx took is twyx's.
                     Next::Drop => continue,
                     // A release goes to the pane that took the press, while
@@ -1165,7 +1165,7 @@ fn run(
                 {
                     route = Route::Again;
                 }
-                held.pressed(code, route);
+                held.pressed(code, route, at);
             }
             Event::Mouse(event) => {
                 if overlay.is_some() {

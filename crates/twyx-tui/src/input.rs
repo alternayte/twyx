@@ -1,6 +1,8 @@
 //! Turns outer terminal events into the input events a pane receives, and
 //! keeps each held key's repeats and release with whatever took its press.
 
+use std::time::{Duration, Instant};
+
 use crossterm::event::{
     Event, KeyCode as CrosstermCode, KeyEvent as CrosstermKey, KeyEventKind as CrosstermKind,
     KeyModifiers as CrosstermModifiers, MouseButton as CrosstermButton,
@@ -165,23 +167,53 @@ pub enum Next {
     Drop,
 }
 
+/// Presses of one key closer together than this are the terminal's
+/// auto-repeat, not a person pressing it again: repeat rates run from about
+/// 15 to 50 a second, and pressing a key twice takes longer.
+pub const REPEAT_GAP: Duration = Duration::from_millis(80);
+
+/// One key held, as far as twyx knows.
+#[derive(Debug, Clone, Copy)]
+struct Key {
+    code: KeyCode,
+    route: Route,
+    /// When its last press or repeat arrived.
+    at: Instant,
+}
+
 /// The keys held now and where each one's press went, so a key twyx takes
 /// is all twyx's: its repeats do not toggle a mode back, and its release
 /// does not reach a pane as a stray key.
+///
+/// A terminal that reports event types says which events are repeats and
+/// releases. One that does not, such as one with only the kitty protocol's
+/// disambiguation, sends a held key as more presses; presses of a key twyx
+/// took once that come faster than a person types are taken as repeats.
+/// The first repeat comes after the terminal's repeat delay and looks like
+/// a second press, so it is still handled as one.
 #[derive(Debug, Default)]
 pub struct Held {
-    keys: Vec<(KeyCode, Route)>,
+    keys: Vec<Key>,
 }
 
 impl Held {
     /// The most keys held at once that are remembered.
     const LIMIT: usize = 32;
 
-    /// What to do with `key`, before it is handled.
-    pub fn next(&mut self, key: &KeyEvent) -> Next {
+    /// What to do with `key`, which arrived `at`, before it is handled.
+    pub fn next(&mut self, key: &KeyEvent, at: Instant) -> Next {
         let code = same_key(key.code);
         match key.kind {
-            KeyKind::Press => Next::Press,
+            KeyKind::Press => match self.keys.iter_mut().find(|held| held.code == code) {
+                Some(held)
+                    if held.route == Route::Once
+                        && at.saturating_duration_since(held.at) < REPEAT_GAP =>
+                {
+                    held.at = at;
+                    Next::Drop
+                }
+                _ => Next::Press,
+            },
             // A repeat whose press is unknown, say from before a
             // reconnect, is a press.
             KeyKind::Repeat => match self.route(code) {
@@ -190,7 +222,7 @@ impl Held {
             },
             KeyKind::Release => {
                 let route = self.route(code);
-                self.keys.retain(|(held, _)| *held != code);
+                self.keys.retain(|held| held.code != code);
                 match route {
                     Some(Route::Pane(pane)) => Next::Pane(pane),
                     _ => Next::Drop,
@@ -199,14 +231,14 @@ impl Held {
         }
     }
 
-    /// Notes where a press or repeat of `code` went.
-    pub fn pressed(&mut self, code: KeyCode, route: Route) {
+    /// Notes where a press or repeat of `code`, which arrived `at`, went.
+    pub fn pressed(&mut self, code: KeyCode, route: Route, at: Instant) {
         let code = same_key(code);
-        self.keys.retain(|(held, _)| *held != code);
+        self.keys.retain(|held| held.code != code);
         if self.keys.len() == Self::LIMIT {
             self.keys.remove(0);
         }
-        self.keys.push((code, route));
+        self.keys.push(Key { code, route, at });
     }
 
     /// Forgets every held key, when the keys' targets are gone.
@@ -217,8 +249,8 @@ impl Held {
     fn route(&self, code: KeyCode) -> Option<Route> {
         self.keys
             .iter()
-            .find(|(held, _)| *held == code)
-            .map(|(_, route)| *route)
+            .find(|held| held.code == code)
+            .map(|held| held.route)
     }
 }
 
@@ -249,40 +281,44 @@ mod tests {
     #[test]
     fn a_key_the_keymap_took_once_sends_no_repeat_and_no_release() {
         let mut held = Held::default();
+        let now = Instant::now();
         let g = KeyCode::Char('g');
-        assert_eq!(held.next(&kitty(g, KeyKind::Press)), Next::Press);
-        held.pressed(g, Route::Once);
-        assert_eq!(held.next(&kitty(g, KeyKind::Repeat)), Next::Drop);
-        assert_eq!(held.next(&kitty(g, KeyKind::Release)), Next::Drop);
+        assert_eq!(held.next(&kitty(g, KeyKind::Press), now), Next::Press);
+        held.pressed(g, Route::Once, now);
+        assert_eq!(held.next(&kitty(g, KeyKind::Repeat), now), Next::Drop);
+        assert_eq!(held.next(&kitty(g, KeyKind::Release), now), Next::Drop);
         // Released, it is a fresh key again.
-        assert_eq!(held.next(&kitty(g, KeyKind::Repeat)), Next::Press);
+        assert_eq!(held.next(&kitty(g, KeyKind::Repeat), now), Next::Press);
     }
 
     #[test]
     fn a_key_a_pane_took_is_released_to_that_pane() {
         let mut held = Held::default();
+        let now = Instant::now();
         let j = KeyCode::Char('j');
-        held.pressed(j, Route::Pane(7));
-        assert_eq!(held.next(&kitty(j, KeyKind::Repeat)), Next::Press);
-        held.pressed(j, Route::Pane(7));
-        assert_eq!(held.next(&kitty(j, KeyKind::Release)), Next::Pane(7));
-        assert_eq!(held.next(&kitty(j, KeyKind::Release)), Next::Drop);
+        held.pressed(j, Route::Pane(7), now);
+        assert_eq!(held.next(&kitty(j, KeyKind::Repeat), now), Next::Press);
+        held.pressed(j, Route::Pane(7), now);
+        assert_eq!(held.next(&kitty(j, KeyKind::Release), now), Next::Pane(7));
+        assert_eq!(held.next(&kitty(j, KeyKind::Release), now), Next::Drop);
     }
 
     #[test]
     fn a_key_held_in_a_sticky_mode_repeats_but_is_not_released_to_a_pane() {
         let mut held = Held::default();
+        let now = Instant::now();
         let h = KeyCode::Char('h');
-        held.pressed(h, Route::Again);
-        assert_eq!(held.next(&kitty(h, KeyKind::Repeat)), Next::Press);
-        assert_eq!(held.next(&kitty(h, KeyKind::Release)), Next::Drop);
+        held.pressed(h, Route::Again, now);
+        assert_eq!(held.next(&kitty(h, KeyKind::Repeat), now), Next::Press);
+        assert_eq!(held.next(&kitty(h, KeyKind::Release), now), Next::Drop);
     }
 
     #[test]
     fn a_release_nobody_saw_pressed_is_dropped() {
         let mut held = Held::default();
+        let now = Instant::now();
         assert_eq!(
-            held.next(&kitty(KeyCode::Char('z'), KeyKind::Release)),
+            held.next(&kitty(KeyCode::Char('z'), KeyKind::Release), now),
             Next::Drop
         );
     }
@@ -290,9 +326,10 @@ mod tests {
     #[test]
     fn a_shifted_letter_is_released_by_its_small_letter() {
         let mut held = Held::default();
-        held.pressed(KeyCode::Char('A'), Route::Pane(1));
+        let now = Instant::now();
+        held.pressed(KeyCode::Char('A'), Route::Pane(1), now);
         assert_eq!(
-            held.next(&kitty(KeyCode::Char('a'), KeyKind::Release)),
+            held.next(&kitty(KeyCode::Char('a'), KeyKind::Release), now),
             Next::Pane(1)
         );
     }
@@ -300,15 +337,67 @@ mod tests {
     #[test]
     fn only_the_last_keys_are_remembered() {
         let mut held = Held::default();
+        let now = Instant::now();
         for ch in ('a'..='z').chain('0'..='9') {
-            held.pressed(KeyCode::Char(ch), Route::Once);
+            held.pressed(KeyCode::Char(ch), Route::Once, now);
         }
         assert_eq!(held.keys.len(), Held::LIMIT);
         held.clear();
         assert_eq!(
-            held.next(&kitty(KeyCode::Char('9'), KeyKind::Repeat)),
+            held.next(&kitty(KeyCode::Char('9'), KeyKind::Repeat), now),
             Next::Press
         );
+    }
+
+    #[test]
+    fn presses_of_a_key_twyx_took_that_come_as_fast_as_auto_repeat_are_repeats() {
+        // A terminal without event types sends a held prefix as presses:
+        // the first after the repeat delay, then one every 30 ms or so.
+        let mut held = Held::default();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let g = KeyCode::Char('g');
+        let press = kitty(g, KeyKind::Press);
+        assert_eq!(held.next(&press, at(0)), Next::Press);
+        held.pressed(g, Route::Once, at(0));
+        // The first repeat looks like a second press: the prefix twice,
+        // which sends it to the pane.
+        assert_eq!(held.next(&press, at(500)), Next::Press);
+        held.pressed(g, Route::Pane(1), at(500));
+        // The next opens command mode again, and the rest do nothing.
+        assert_eq!(held.next(&press, at(530)), Next::Press);
+        held.pressed(g, Route::Once, at(530));
+        for ms in (560..2000).step_by(30) {
+            assert_eq!(held.next(&press, at(ms)), Next::Drop, "at {ms} ms");
+        }
+        // Let go and pressed again, it is a press.
+        assert_eq!(held.next(&press, at(2200)), Next::Press);
+    }
+
+    #[test]
+    fn a_quick_second_press_of_a_key_twyx_took_is_a_press() {
+        let mut held = Held::default();
+        let start = Instant::now();
+        let g = KeyCode::Char('g');
+        held.pressed(g, Route::Once, start);
+        let again = start + Duration::from_millis(150);
+        assert_eq!(held.next(&kitty(g, KeyKind::Press), again), Next::Press);
+    }
+
+    #[test]
+    fn fast_presses_of_a_key_for_a_pane_or_a_sticky_mode_all_count() {
+        let mut held = Held::default();
+        let start = Instant::now();
+        for (code, route) in [
+            (KeyCode::Char('j'), Route::Pane(3)),
+            (KeyCode::Char('h'), Route::Again),
+        ] {
+            for ms in (0..300).step_by(30) {
+                let at = start + Duration::from_millis(ms);
+                assert_eq!(held.next(&kitty(code, KeyKind::Press), at), Next::Press);
+                held.pressed(code, route, at);
+            }
+        }
     }
 
     #[test]
