@@ -1466,7 +1466,8 @@ impl Screen {
             Depth::Palette256
         };
         let pen = Pen::on_paper(theme.resolve(answers.paper, answers.ink), depth);
-        terminal::take_screen(capabilities.kitty_keyboard).context("set up the screen")?;
+        let stale = answers.kitty_keyboard.is_some_and(|flags| flags != 0);
+        terminal::take_screen(capabilities.kitty_keyboard, stale).context("set up the screen")?;
 
         Ok(Self {
             // A frame goes out in few writes.

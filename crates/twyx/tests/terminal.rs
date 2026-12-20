@@ -29,6 +29,11 @@ impl Outer {
     }
 
     fn start_answering(sandbox: &Sandbox, answers: bool) -> Self {
+        Self::start_with_flags(sandbox, answers.then_some(0))
+    }
+
+    /// Answers the probe with these kitty keyboard flags, or not at all.
+    fn start_with_flags(sandbox: &Sandbox, flags: Option<u8>) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 30,
@@ -63,9 +68,12 @@ impl Outer {
                 }
                 let bytes = &buffer[..count];
                 sink.lock().unwrap().extend_from_slice(bytes);
-                if answers && contains(bytes, b"\x1b[c") {
-                    // Kitty keyboard flags 0, then the device attributes.
-                    let _ = writer.lock().unwrap().write_all(b"\x1b[?0u\x1b[?62;22c");
+                if let Some(flags) = flags
+                    && contains(bytes, b"\x1b[c")
+                {
+                    // The kitty keyboard flags, then the device attributes.
+                    let answer = format!("\x1b[?{flags}u\x1b[?62;22c");
+                    let _ = writer.lock().unwrap().write_all(answer.as_bytes());
                 }
             }
         });
@@ -225,6 +233,36 @@ fn started(name: &str) -> (Sandbox, Outer) {
     // Disambiguated keys only, after the alternate screen.
     outer.wait_for(b"\x1b[>5u");
     (sandbox, outer)
+}
+
+#[test]
+fn kitty_flags_a_killed_client_left_are_cleared_for_the_shell() {
+    // A terminal with one flag stack, where a client killed outright left
+    // its entry: the next client clears it before it takes the screen,
+    // and pops only its own on the way out.
+    let mut sandbox = Sandbox::new("terminal-stale-flags");
+    sandbox.start();
+    let mut outer = Outer::start_with_flags(&sandbox, Some(1));
+    outer.wait_for(b"\x1b[>5u");
+    let seen = outer.seen();
+    let cleared = seen
+        .windows(7)
+        .position(|window| window == b"\x1b[=0;1u")
+        .expect("the stale flags are cleared");
+    let screen = seen
+        .windows(8)
+        .position(|window| window == b"\x1b[?1049h")
+        .expect("the screen is taken");
+    assert!(cleared < screen, "cleared on the shell's screen");
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
+
+    // Flags of none are left as they are.
+    let mut outer = Outer::start(&sandbox);
+    outer.wait_for(b"\x1b[>5u");
+    assert!(!contains(&outer.seen(), b"\x1b[=0;1u"));
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
 }
 
 #[test]
