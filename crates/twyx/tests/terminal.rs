@@ -13,7 +13,7 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use support::Sandbox;
 
 /// The TUI in a pseudo-terminal that answers its probe as a kitty-protocol
-/// terminal would.
+/// terminal would, or not at all.
 struct Outer {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     master: Option<Box<dyn portable_pty::MasterPty + Send>>,
@@ -23,6 +23,10 @@ struct Outer {
 
 impl Outer {
     fn start(sandbox: &Sandbox) -> Self {
+        Self::start_answering(sandbox, true)
+    }
+
+    fn start_answering(sandbox: &Sandbox, answers: bool) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 30,
@@ -54,7 +58,7 @@ impl Outer {
                 }
                 let bytes = &buffer[..count];
                 sink.lock().unwrap().extend_from_slice(bytes);
-                if contains(bytes, b"\x1b[c") {
+                if answers && contains(bytes, b"\x1b[c") {
                     // Kitty keyboard flags 0, then the device attributes.
                     let _ = writer.write_all(b"\x1b[?0u\x1b[?62;22c");
                 }
@@ -73,8 +77,14 @@ impl Outer {
 
     /// Waits until the client has written `needle`.
     fn wait_for(&self, needle: &[u8]) {
+        self.wait_for_after(0, needle);
+    }
+
+    /// Waits until the client has written `needle` past the first `skip`
+    /// bytes.
+    fn wait_for_after(&self, skip: usize, needle: &[u8]) {
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !contains(&self.seen(), needle) {
+        while !contains(&self.seen()[skip..], needle) {
             assert!(
                 Instant::now() < deadline,
                 "the client never wrote {:?}",
@@ -88,6 +98,30 @@ impl Outer {
         let pid = self.child.process_id().expect("the client's pid");
         let pid = rustix::process::Pid::from_raw(pid as i32).expect("a pid");
         rustix::process::kill_process(pid, signal).expect("signal the client");
+    }
+
+    /// Whether the terminal is in cooked mode, with line editing on.
+    fn cooked(&self) -> bool {
+        let termios = self
+            .master
+            .as_ref()
+            .and_then(|master| master.get_termios())
+            .expect("the pty's modes");
+        // The flags' names, so the test needs no platform's numbers.
+        format!("{:?}", termios.local_flags).contains("ICANON")
+    }
+
+    /// Waits until the terminal is cooked, or is not.
+    fn wait_cooked(&self, cooked: bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.cooked() != cooked {
+            assert!(
+                Instant::now() < deadline,
+                "the terminal never became {}",
+                if cooked { "cooked" } else { "raw" }
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Waits for the client to end.
@@ -181,4 +215,47 @@ fn an_interrupted_client_gives_the_terminal_back() {
     outer.wait_exit();
     outer.wait_for(b"\x1b[?1049l");
     assert_given_back(&outer.seen());
+}
+
+#[test]
+fn a_client_ended_while_it_asks_the_terminal_gives_it_back() {
+    // The terminal never answers, so the client waits out its probe with
+    // the terminal in raw mode.
+    let mut sandbox = Sandbox::new("terminal-probe");
+    sandbox.start();
+    let mut outer = Outer::start_answering(&sandbox, false);
+    outer.wait_for(b"\x1b[c");
+    assert!(!outer.cooked(), "the terminal is raw while the client asks");
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
+    assert!(outer.cooked(), "the terminal is cooked again");
+    // Whatever of the screen it took, it gave back.
+    let seen = outer.seen();
+    if let Some(at) = seen.windows(8).position(|window| window == b"\x1b[?1049h") {
+        outer.wait_for_after(at, b"\x1b[?1049l");
+    }
+}
+
+#[test]
+fn a_stopped_client_gives_the_terminal_back_and_takes_it_again_when_it_continues() {
+    let (_sandbox, mut outer) = started("terminal-sigtstp");
+    let before = outer.seen().len();
+    outer.signal(rustix::process::Signal::TSTP);
+    outer.wait_for_after(before, b"\x1b[?1049l");
+    outer.wait_cooked(true);
+    assert!(
+        contains(&outer.seen()[before..], b"\x1b[<u"),
+        "the keyboard flags are popped for the shell"
+    );
+
+    let before = outer.seen().len();
+    outer.signal(rustix::process::Signal::CONT);
+    outer.wait_for_after(before, b"\x1b[?1049h");
+    outer.wait_for_after(before, b"\x1b[>1u");
+    outer.wait_cooked(false);
+
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
+    outer.wait_for_after(before, b"\x1b[?1049l");
+    assert!(outer.cooked());
 }

@@ -20,4 +20,5 @@ twyx-core = { workspace = true }
 twyx-protocol = { workspace = true }
 
 [dev-dependencies]
+rustix = { version = "1", features = ["pty"] }
 twyx-holder = { workspace = true }

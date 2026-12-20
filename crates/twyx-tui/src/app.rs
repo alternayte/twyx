@@ -54,10 +54,18 @@ pub fn attach(paths: &twyx_core::paths::Paths, workspace: Option<u64>) -> Result
 
     // A panic puts the terminal back before its message is printed.
     terminal::restore_on_panic();
-    let mut screen = Screen::start(config.theme)?;
+    // One channel wakes the loop for a key, a signal or a daemon message,
+    // so none waits on a poll interval. Signals go on it from the moment
+    // the terminal is raw, before the probe.
+    let (wake_tx, wake) = std::sync::mpsc::channel::<Wake>();
+    let signals = wake_tx.clone();
+    let mut screen = Screen::start(config.theme, move |signal| {
+        signals.send(Wake::Signal(signal)).is_ok()
+    })?;
     let result = run(
         paths,
         connection,
+        (wake_tx, wake),
         (cols, rows),
         &mut screen,
         config,
@@ -138,8 +146,7 @@ fn forward(daemon: &mut client::Parts, wake: &std::sync::mpsc::Sender<Wake>) {
     });
 }
 
-/// Reads the terminal and watches for signals, on threads of their own,
-/// until the loop goes.
+/// Reads the terminal on a thread of its own until the loop goes.
 fn watch_terminal(screen: &Screen, wake: &std::sync::mpsc::Sender<Wake>) -> Result<()> {
     let input = wake.clone();
     let tty = screen
@@ -155,15 +162,7 @@ fn watch_terminal(screen: &Screen, wake: &std::sync::mpsc::Sender<Wake>) -> Resu
         input.send(woken).is_ok()
     })
     .context("read the terminal")?;
-    let signals = wake.clone();
-    let tty = screen
-        .tty
-        .try_clone()
-        .context("open the terminal for signals")?;
-    terminal::watch_signals(tty, move |signal| {
-        signals.send(Wake::Signal(signal)).is_ok()
-    })
-    .context("watch for signals")
+    Ok(())
 }
 
 /// Waits for a daemon after the last one went away, starting one if none
@@ -233,6 +232,10 @@ fn paste_cut_notice() -> String {
 pub fn probe() -> Result<probe::Answers> {
     let tty = terminal::open().context("open the terminal")?;
     terminal::enter(&tty).context("enter raw mode")?;
+    // A signal while the answers come puts the terminal back and ends.
+    if let Ok(signals) = tty.try_clone() {
+        let _ = terminal::watch_signals(signals, |_| false);
+    }
     let answers = tty
         .try_clone()
         .context("open the terminal")
@@ -352,6 +355,10 @@ fn ask_to_replace(others: u32) -> bool {
 fn run(
     paths: &twyx_core::paths::Paths,
     connection: client::Connection,
+    (wake_tx, wake): (
+        std::sync::mpsc::Sender<Wake>,
+        std::sync::mpsc::Receiver<Wake>,
+    ),
     size: (u16, u16),
     screen: &mut Screen,
     config: Config,
@@ -368,9 +375,6 @@ fn run(
     let mut notice: Option<String> = config_error;
     let mut size = size;
     let mut daemon = connection.split();
-    // One channel wakes the loop for a key or a daemon message, so neither
-    // waits on a poll interval.
-    let (wake_tx, wake) = std::sync::mpsc::channel::<Wake>();
     forward(&mut daemon, &wake_tx);
     watch_terminal(screen, &wake_tx)?;
     let mut from_daemon: std::collections::VecDeque<FromDaemon> = std::collections::VecDeque::new();
@@ -1317,10 +1321,19 @@ impl Screen {
         })
     }
 
-    fn start(theme: ThemeConfig) -> Result<Self> {
+    /// Takes the terminal; from raw mode on, signals go to `on_signal`.
+    fn start(
+        theme: ThemeConfig,
+        on_signal: impl FnMut(Signal) -> bool + Send + 'static,
+    ) -> Result<Self> {
         let tty = terminal::open().context("open the terminal")?;
         terminal::enter(&tty).context("enter raw mode")?;
-        let screen = Self::take(theme, tty);
+        let screen = tty
+            .try_clone()
+            .map_err(anyhow::Error::from)
+            .and_then(|tty| terminal::watch_signals(tty, on_signal).map_err(anyhow::Error::from))
+            .context("watch for signals")
+            .and_then(|()| Self::take(theme, tty));
         if screen.is_err() {
             terminal::restore(true);
         }
