@@ -17,7 +17,7 @@ notes carry the measured results.
 | Truecolor | Neovim `:hi` with a 24-bit colour | the engine's screen model and the known RGB value |
 | Wide cells and grapheme clusters | CJK text, ZWJ emoji, combining marks | the cursor column from Neovim's RPC does not drift |
 | Osc 8 hyperlinks | a link printed by a program | the client's link state and the visible cells |
-| Synchronized output | a program that draws in one flush | no torn frame while it draws |
+| Synchronized output | a program that holds its screen (mode 2026) while it draws | no frame shows a redraw halfway; a hold that never ends shows after a second |
 | Scroll region and alternate screen | Neovim entering and leaving the alternate screen | screen content after leave |
 | OSC 52 write | Neovim `yy` with `clipboard=unnamed` | the clipboard contains the yanked text |
 

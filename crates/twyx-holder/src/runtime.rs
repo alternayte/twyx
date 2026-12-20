@@ -155,6 +155,7 @@ pub fn run(
         out: None,
         dirty: true,
         last_frame: Instant::now(),
+        held: None,
         exited: None,
         ending: None,
         closed: false,
@@ -185,6 +186,8 @@ struct Core<'a> {
     /// When a frame was last sent, or last held back for a daemon that is
     /// behind.
     last_frame: Instant,
+    /// When the pane's hold on its screen began, as this thread first saw it.
+    held: Option<Instant>,
     exited: Option<ExitState>,
     /// The child's exit, held until the pty has given its last output.
     ending: Option<(ExitState, Instant)>,
@@ -230,6 +233,9 @@ impl Watch {
             .then(|| (self.output + tuning::SCREEN_SETTLE).min(self.read + tuning::SCREEN_READ_MAX))
     }
 }
+
+/// The end of synchronized output.
+const SYNC_END: &[u8] = b"\x1b[?2026l";
 
 impl Core<'_> {
     fn run(mut self, inbound: &Receiver<Event>) -> Result<()> {
@@ -375,16 +381,38 @@ impl Core<'_> {
         true
     }
 
-    /// Feeds output to the engine, and publishes a frame when one is due.
+    /// Feeds output to the engine a piece at a time, each ending where the
+    /// pane ended a hold on its screen, so a finished frame can go out
+    /// between two held redraws in one read.
     fn parse(&mut self, bytes: &[u8]) {
-        self.output(bytes);
-        self.dirty = true;
-        self.publish_due(Instant::now());
+        for piece in sync_pieces(bytes) {
+            self.output(piece);
+            self.dirty = true;
+            self.publish_due(Instant::now());
+        }
     }
 
-    /// Publishes a frame when one is due, a frame interval after the last.
+    /// Publishes a frame when one is due: a frame interval after the last,
+    /// or at once when the pane ends a hold. No frame goes out while the pane
+    /// holds its screen (synchronized output), for at most `SYNC_HOLD_MAX`;
+    /// copy mode shows the live screen.
     fn publish_due(&mut self, now: Instant) {
-        if !self.dirty || now.saturating_duration_since(self.last_frame) < tuning::FRAME_INTERVAL {
+        let mut at_once = false;
+        if self.engine.holding() && !self.engine.in_copy_mode() {
+            let since = *self.held.get_or_insert(now);
+            if now.saturating_duration_since(since) < tuning::SYNC_HOLD_MAX {
+                return;
+            }
+            // A pane that never ends its hold is shown anyway.
+            self.engine.end_hold();
+            self.held = None;
+            at_once = true;
+        } else if self.held.take().is_some() {
+            at_once = true;
+        }
+        if !self.dirty
+            || (!at_once && now.saturating_duration_since(self.last_frame) < tuning::FRAME_INTERVAL)
+        {
             return;
         }
         self.last_frame = now;
@@ -400,7 +428,10 @@ impl Core<'_> {
         let mut next = now + tuning::HOLDER_IDLE_WAKE;
         let mut due = |when: Instant| next = next.min(when);
         if self.dirty {
-            due(self.last_frame + tuning::FRAME_INTERVAL);
+            match self.held {
+                Some(since) => due(since + tuning::SYNC_HOLD_MAX),
+                None => due(self.last_frame + tuning::FRAME_INTERVAL),
+            }
         }
         if self.exited.is_none() {
             due(self.watch.polled + tuning::FOREGROUND_POLL);
@@ -479,9 +510,9 @@ impl Core<'_> {
     }
 
     /// Whether the screen is worth reading for the agent's rules: not in
-    /// copy mode.
+    /// copy mode, and not halfway through a redraw the pane holds.
     fn screen_readable(&self) -> bool {
-        !self.engine.in_copy_mode()
+        !self.engine.in_copy_mode() && !self.engine.holding()
     }
 
     /// Reads the screen once output pauses, or at least every so often while
@@ -715,6 +746,33 @@ pub fn build_id() -> String {
     twyx_protocol::BUILD_ID.to_owned()
 }
 
+/// Splits output just after each end of synchronized output.
+fn sync_pieces(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = bytes;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = find(rest, SYNC_END).map_or(rest.len(), |at| at + SYNC_END.len());
+        let (piece, after) = rest.split_at(end);
+        rest = after;
+        Some(piece)
+    })
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let first = *needle.first()?;
+    let mut from = 0;
+    while let Some(at) = haystack.get(from..)?.iter().position(|byte| *byte == first) {
+        let at = from + at;
+        if haystack[at..].starts_with(needle) {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
 fn trim(text: &str) -> String {
     trim_to(text, tuning::TITLE_CHARS)
 }
@@ -869,5 +927,26 @@ fn serve_daemon(stream: UnixStream, events: Sender<Event>) {
         if events.send(Event::Command(command, out.clone())).is_err() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_splits_just_after_each_end_of_synchronized_output() {
+        let bytes = b"a\x1b[?2026hb\x1b[?2026lc\x1b[?2026hd\x1b[?2026l";
+        let pieces: Vec<&[u8]> = sync_pieces(bytes).collect();
+        assert_eq!(
+            pieces,
+            [
+                &b"a\x1b[?2026hb\x1b[?2026l"[..],
+                &b"c\x1b[?2026hd\x1b[?2026l"[..],
+            ]
+        );
+        let plain: Vec<&[u8]> = sync_pieces(b"\x1b[1mno hold").collect();
+        assert_eq!(plain, [&b"\x1b[1mno hold"[..]]);
+        assert_eq!(sync_pieces(b"").count(), 0);
     }
 }

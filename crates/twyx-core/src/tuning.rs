@@ -31,6 +31,10 @@ pub const OUTPUT_BUDGET_TIME: Duration = Duration::from_millis(8);
 /// this the holder waits and sends one frame with every change since.
 pub const FRAMES_IN_FLIGHT: usize = 4;
 
+/// The longest a pane may hold its screen with synchronized output (mode
+/// 2026) before the holder shows it anyway.
+pub const SYNC_HOLD_MAX: Duration = Duration::from_secs(1);
+
 /// The largest message either side accepts on a socket.
 pub const MAX_MESSAGE_BYTES: usize = 16 << 20;
 

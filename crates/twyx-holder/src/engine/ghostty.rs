@@ -229,6 +229,17 @@ impl Ghostty {
         std::mem::take(&mut *self.signals.borrow_mut())
     }
 
+    /// Whether the pane holds its screen with synchronized output (mode
+    /// 2026) while it draws a frame.
+    pub fn holding(&self) -> bool {
+        self.term.mode(Mode::SYNC_OUTPUT).unwrap_or(false)
+    }
+
+    /// Ends a hold the pane did not end in time.
+    pub fn end_hold(&mut self) {
+        let _ = self.term.set_mode(Mode::SYNC_OUTPUT, false);
+    }
+
     /// Lines kept above the screen.
     pub fn scrollback(&self) -> usize {
         self.term.scrollback_rows().unwrap_or(0)
@@ -945,6 +956,19 @@ mod tests {
             restored.advance(format!("more {n}\r\n").as_bytes());
         }
         assert!(restored.scrollback() >= 5500, "{}", restored.scrollback());
+    }
+
+    #[test]
+    fn synchronized_output_holds_until_the_pane_ends_it_or_the_holder_does() {
+        let mut engine = engine();
+        assert!(!engine.holding());
+        engine.advance(b"\x1b[?2026hhalf");
+        assert!(engine.holding());
+        engine.advance(b" drawn\x1b[?2026l");
+        assert!(!engine.holding());
+        engine.advance(b"\x1b[?2026h");
+        engine.end_hold();
+        assert!(!engine.holding());
     }
 
     fn text_of(row: &Row) -> String {

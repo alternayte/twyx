@@ -1,5 +1,7 @@
 //! The holder under load and at rest: a pane that floods still gets its
-//! frames, keys and kills through, and an idle pane lets the holder sleep.
+//! frames, keys and kills through, a pane that holds its screen for a
+//! redraw shows only finished frames, and an idle pane lets the holder
+//! sleep.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -315,6 +317,45 @@ fn an_idle_pane_lets_its_holder_sleep() {
     assert!(
         woke <= 20,
         "the idle holder woke {woke} times in two seconds"
+    );
+    holder.finish();
+}
+
+#[test]
+fn a_pane_that_holds_its_screen_shows_only_finished_frames() {
+    let holder = Holder::start(
+        "sleep 0.3; printf '\\033[?2026hhalf'; sleep 0.4; printf ' drawn\\033[?2026l'; \
+         sleep 0.3; printf '\\r\\n\\033[?2026hstuck'; exec sleep 60",
+    );
+    let started = Instant::now();
+    let mut seen = String::new();
+    let mut stuck_at = None;
+    while stuck_at.is_none() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "never saw the held frame"
+        );
+        let Some((at, FromHolder::Frame { body, .. })) = holder.next(Duration::from_secs(5)) else {
+            continue;
+        };
+        let shown = frame_text(&body);
+        if shown.contains("half") {
+            assert!(
+                shown.contains("half drawn"),
+                "a frame showed a redraw halfway: {shown:?}"
+            );
+            seen.push_str("drawn;");
+        }
+        if shown.contains("stuck") {
+            stuck_at = Some(at - started);
+        }
+    }
+    assert_eq!(seen, "drawn;", "the finished redraw went out once");
+    // A pane that never ends its hold is shown after the holder's limit.
+    let stuck_at = stuck_at.unwrap();
+    assert!(
+        stuck_at >= Duration::from_millis(1800),
+        "the held screen went out after {stuck_at:?}"
     );
     holder.finish();
 }
