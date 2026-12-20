@@ -62,6 +62,21 @@ struct Session {
 /// Serves one API connection whose first line is waiting in `reader`.
 pub(crate) fn serve(
     stream: UnixStream,
+    reader: BufReader<UnixStream>,
+    events: Sender<Event>,
+    client: u64,
+) {
+    let ender = stream.try_clone();
+    session(stream, reader, events, client);
+    // However the session ended, a write that failed included, the client
+    // sees the end and the reader thread stops.
+    if let Ok(ender) = ender {
+        let _ = ender.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn session(
+    stream: UnixStream,
     mut reader: BufReader<UnixStream>,
     events: Sender<Event>,
     client: u64,
@@ -114,6 +129,7 @@ pub(crate) fn serve(
                 workspace: None,
             },
             out,
+            watch: None,
         })
         .is_err()
     {

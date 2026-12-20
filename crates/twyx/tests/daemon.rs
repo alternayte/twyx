@@ -896,3 +896,38 @@ fn a_pane_reports_the_leaseholders_paper_and_hears_when_it_changes() {
     .unwrap();
     light.wait_for_text(pane, "ESC[?997;1|");
 }
+
+#[test]
+fn a_client_that_stops_reading_loses_the_lease_and_catches_up_with_the_screen() {
+    let mut sandbox = Sandbox::new("stall");
+    sandbox.start();
+    let mut stuck = sandbox.connect(80, 20);
+    let stuck_id = stuck.hello.client;
+    let cwd = sandbox.cwd();
+    let stop = sandbox.root.join("stop");
+    let pane = new_pane_at(
+        &mut stuck,
+        &cwd,
+        sh(&format!(
+            "n=0; while [ ! -e '{}' ]; do n=$((n+1)); echo \"flood line $n\"; done; \
+             echo caught-up-mark; exec cat",
+            stop.display()
+        )),
+        Place::Split(Axis::Row),
+    );
+    stuck.wait_for_text(pane, "flood line");
+
+    // The client stops reading while the pane floods; its writes block.
+    std::thread::sleep(Duration::from_secs(5));
+    let mut fresh = sandbox.connect(70, 12);
+    let fresh_id = fresh.hello.client;
+    fresh.wait_for_lease(Some(fresh_id));
+    assert_ne!(fresh_id, stuck_id);
+
+    // Once the stuck client reads again it gets the pane whole, with no
+    // frame missing in between.
+    std::fs::write(&stop, "").expect("stop the flood");
+    fresh.wait_for_text(pane, "caught-up-mark");
+    stuck.wait_for_text(pane, "caught-up-mark");
+    stuck.wait_for_lease(Some(fresh_id));
+}

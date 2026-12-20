@@ -44,6 +44,14 @@ pub(crate) enum Event {
         client: u64,
         hello: ClientHello,
         out: Sender<FromDaemon>,
+        /// The client's writer, for a client that has its own.
+        watch: Option<crate::outgoing::Watch>,
+    },
+    /// A client fell behind and dropped these panes' frames; it needs each
+    /// whole again.
+    Resync {
+        client: u64,
+        panes: Vec<PaneId>,
     },
     ClientMessage {
         client: u64,
@@ -99,6 +107,8 @@ pub(crate) struct Tab {
 #[derive(Debug)]
 pub(crate) struct Client {
     pub out: Sender<FromDaemon>,
+    /// The client's writer, which tells whether the client stopped reading.
+    pub watch: Option<crate::outgoing::Watch>,
     pub cols: u16,
     pub rows: u16,
     pub interactive: bool,
@@ -611,7 +621,13 @@ impl Daemon {
                 } | Event::Tick
             );
             match event {
-                Event::ClientHello { client, hello, out } => self.client_hello(client, hello, out),
+                Event::ClientHello {
+                    client,
+                    hello,
+                    out,
+                    watch,
+                } => self.client_hello(client, hello, out, watch),
+                Event::Resync { client, panes } => self.resync(client, &panes),
                 Event::ClientMessage { client, message } => {
                     if message == ToDaemon::Shutdown {
                         return Ok(());
@@ -639,7 +655,13 @@ impl Daemon {
         Ok(())
     }
 
-    fn client_hello(&mut self, id: u64, hello: ClientHello, out: Sender<FromDaemon>) {
+    fn client_hello(
+        &mut self,
+        id: u64,
+        hello: ClientHello,
+        out: Sender<FromDaemon>,
+        watch: Option<crate::outgoing::Watch>,
+    ) {
         self.post(
             &out,
             FromDaemon::Welcome(ServerHello {
@@ -672,6 +694,7 @@ impl Daemon {
             id,
             Client {
                 out: out.clone(),
+                watch,
                 cols: hello.cols,
                 rows: hello.rows,
                 interactive: hello.interactive,
@@ -690,8 +713,12 @@ impl Daemon {
             self.post(&out, FromDaemon::Workspace(self.workspace_info(workspace)));
             return;
         }
+        // A tab whose leaseholder stopped reading follows the new client.
         if let Some(tab) = tab
-            && self.tab(tab).is_some_and(|tab| tab.lease.is_none())
+            && self.tab(tab).is_some_and(|tab| match tab.lease {
+                None => true,
+                Some(lease) => self.stalled(lease),
+            })
         {
             self.take_lease(tab, id);
         }
@@ -1082,6 +1109,21 @@ impl Daemon {
             ToDaemon::ContinueLoop { id: looped, answer } => {
                 self.continue_loop(id, looped, answer);
             }
+        }
+    }
+
+    /// Whether a client stopped reading what the daemon writes it.
+    fn stalled(&self, id: u64) -> bool {
+        self.clients
+            .get(&id)
+            .and_then(|client| client.watch.as_ref())
+            .is_some_and(crate::outgoing::Watch::stalled)
+    }
+
+    /// Sends a client that fell behind each pane whose frames it dropped.
+    fn resync(&self, id: u64, panes: &[PaneId]) {
+        for pane in panes {
+            self.snapshot(id, *pane);
         }
     }
 
@@ -1594,23 +1636,17 @@ fn serve_client(stream: UnixStream, events: Sender<Event>) {
     }
 
     let client = CLIENTS.fetch_add(1, Ordering::Relaxed);
-    let (out, queued) = mpsc::channel::<FromDaemon>();
-    // A client that stops reading is dropped, not buffered without end.
-    let _ = stream.set_write_timeout(Some(twyx_core::tuning::CLIENT_WRITE_TIMEOUT));
-    let mut writer = BufWriter::new(stream);
-    thread::spawn(move || {
-        for message in queued {
-            if wire::write(&mut writer, &message).is_err() {
-                break;
-            }
-        }
-    });
-
+    // A client that stops reading is never waited on: its screens are
+    // coalesced, and one that falls too far behind is shut down.
+    let Ok((out, watch)) = crate::outgoing::spawn(stream, client, events.clone()) else {
+        return;
+    };
     if events
         .send(Event::ClientHello {
             client,
             hello,
-            out: out.clone(),
+            out,
+            watch: Some(watch),
         })
         .is_err()
     {

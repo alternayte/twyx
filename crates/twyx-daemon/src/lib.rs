@@ -16,6 +16,7 @@ mod inbox;
 mod inject;
 mod loops;
 mod notes;
+mod outgoing;
 pub mod peer;
 mod recipes;
 mod review;
