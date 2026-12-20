@@ -298,12 +298,43 @@ impl Daemon {
         {
             if entry.state == PaneState::Running {
                 link.send(ToHolder::Kill);
-                self.closing.insert(pane, link);
+                self.closing.insert(pane, (link, std::time::Instant::now()));
             } else {
                 link.send(ToHolder::AckExit);
             }
         }
         self.broadcast(FromDaemon::PaneClosed { pane: pane.raw() });
+    }
+
+    /// Kills the holder of each closed pane that has not exited within
+    /// [`tuning::HOLDER_KILL_GRACE`] of being told to, so neither it nor its
+    /// command is left running. The command's session loses its terminal
+    /// with the holder, and gets a hangup.
+    pub(crate) fn kill_overdue(&mut self) {
+        let overdue: Vec<PaneId> = self
+            .closing
+            .iter()
+            .filter(|(_, (_, since))| since.elapsed() >= tuning::HOLDER_KILL_GRACE)
+            .map(|(pane, _)| *pane)
+            .collect();
+        for pane in overdue {
+            let Some((link, _)) = self.closing.remove(&pane) else {
+                continue;
+            };
+            if let Some(pid) = link
+                .pid()
+                .and_then(|pid| rustix::process::Pid::from_raw(pid.cast_signed()))
+            {
+                eprintln!(
+                    "twyx daemon: the holder of closed pane {pane} did not exit; killing pid {}",
+                    pid.as_raw_nonzero()
+                );
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+            let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
+            crate::logs::forget_empty(&self.paths, pane);
+            self.advance_removals();
+        }
     }
 
     pub(crate) fn drop_empty_tab(&mut self, tab: u64) {

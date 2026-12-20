@@ -22,6 +22,8 @@ pub(crate) struct HolderLink {
     out: Sender<ToHolder>,
     /// The holder's protocol minor.
     minor: u16,
+    /// The holder's process, as its socket says.
+    pid: Option<u32>,
 }
 
 impl std::fmt::Debug for HolderLink {
@@ -101,9 +103,15 @@ impl HolderLink {
             Self {
                 out,
                 minor: welcome.minor,
+                pid: peer,
             },
             welcome,
         ))
+    }
+
+    /// The holder's process, when the operating system says.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.pid
     }
 
     /// Whether the holder takes agent rules and reports screen matches.

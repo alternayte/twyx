@@ -1043,3 +1043,38 @@ fn a_stopped_holder_holds_up_nothing_and_is_adopted_once_it_answers() {
     });
     client.wait_for_text(stopped, "stopped-pane");
 }
+
+#[test]
+fn a_closed_pane_whose_holder_does_not_exit_is_killed() {
+    let mut sandbox = Sandbox::new("stuckclose");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("exec cat"),
+        Place::Split(Axis::Row),
+    );
+    sandbox.signal_holder(pane, "STOP");
+    client.send(&ToDaemon::ClosePane).expect("close the pane");
+    client.wait_until("the pane closed", |c| !c.panes.contains_key(&pane));
+    let socket = sandbox.panes_dir().join(format!("{}.sock", stem(pane)));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let alive = Command::new("pgrep")
+            .arg("-f")
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .status()
+            .expect("run pgrep")
+            .success();
+        if !alive {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stuck holder outlived its pane"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

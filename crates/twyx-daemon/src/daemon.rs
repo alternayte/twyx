@@ -144,8 +144,9 @@ pub struct Daemon {
     pub(crate) holder_binary: PathBuf,
     pub(crate) events: Sender<Event>,
     pub(crate) panes: BTreeMap<PaneId, Pane>,
-    /// Panes whose leaf is closed, kept until their holder reports the exit.
-    pub(crate) closing: BTreeMap<PaneId, HolderLink>,
+    /// Panes whose leaf is closed, kept until their holder reports the exit,
+    /// with when they were closed.
+    pub(crate) closing: BTreeMap<PaneId, (HolderLink, std::time::Instant)>,
     pub(crate) clients: BTreeMap<u64, Client>,
     /// Every workspace's tabs, each workspace's in order.
     pub(crate) tabs: Vec<(u64, Tab)>,
@@ -611,6 +612,7 @@ impl Daemon {
                     self.tick();
                     self.check_deadlines();
                     self.retry_busy();
+                    self.kill_overdue();
                     self.ticks += 1;
                     if self.ticks.is_multiple_of(60) {
                         crate::logs::trim(&self.paths.daemon_log());
@@ -1216,7 +1218,7 @@ impl Daemon {
     fn holder_message(&mut self, pane: PaneId, message: FromHolder) {
         if self.closing.contains_key(&pane) {
             if let FromHolder::Exited(_) = message
-                && let Some(link) = self.closing.remove(&pane)
+                && let Some((link, _)) = self.closing.remove(&pane)
             {
                 link.send(ToHolder::AckExit);
                 // A checkpoint between the close and the exit may have
