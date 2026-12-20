@@ -101,7 +101,11 @@ impl Ghostty {
         geometry: Geometry,
         answerback: Box<dyn Write + Send>,
     ) -> Option<Self> {
+        // Both limits apply, whichever comes first. Without a byte limit the
+        // engine's small default keeps only a few hundred lines.
         term.set_scrollback_max_lines(Some(geometry.scrollback_lines as usize))
+            .ok()?;
+        term.set_scrollback_max_bytes(Some(tuning::PANE_SCROLLBACK_BYTES))
             .ok()?;
         // A checkpoint can fall in the middle of an escape sequence; the
         // engine keeps the unfinished input so the snapshot can carry it.
@@ -223,6 +227,11 @@ impl Ghostty {
     pub fn advance(&mut self, bytes: &[u8]) -> Vec<EngineSignal> {
         self.term.vt_write(bytes);
         std::mem::take(&mut *self.signals.borrow_mut())
+    }
+
+    /// Lines kept above the screen.
+    pub fn scrollback(&self) -> usize {
+        self.term.scrollback_rows().unwrap_or(0)
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
@@ -879,6 +888,63 @@ mod tests {
                 .iter()
                 .any(|row| text_of(row).contains("output missing"))
         );
+    }
+
+    #[test]
+    fn a_pane_of_usual_width_keeps_thousands_of_lines() {
+        let cols = 120;
+        let mut engine = Ghostty::new(
+            Geometry {
+                cols,
+                rows: 40,
+                scrollback_lines: crate::session::lines(tuning::PANE_SCROLLBACK_BYTES, cols),
+            },
+            Box::new(std::io::sink()),
+        )
+        .expect("the engine starts");
+        let line = "x".repeat(usize::from(cols) - 10);
+        for n in 0..5000 {
+            engine.advance(format!("{n:06} {line}\r\n").as_bytes());
+        }
+        assert!(engine.scrollback() >= 4500, "{}", engine.scrollback());
+        for n in 5000..15000 {
+            engine.advance(format!("\x1b[1m{n:06}\x1b[0m {line}\r\n").as_bytes());
+        }
+        // The line limit stops it near Zellij's ten thousand, and the
+        // snapshot a checkpoint writes stays well inside the disk cap.
+        let kept = engine.scrollback();
+        assert!((9000..=11000).contains(&kept), "{kept}");
+        let snapshot = engine.encode_snapshot().expect("a snapshot");
+        assert!(
+            snapshot.len() < tuning::HISTORY_DISK_BYTES / 2,
+            "{}",
+            snapshot.len()
+        );
+    }
+
+    #[test]
+    fn a_restored_pane_keeps_the_same_scrollback_limits() {
+        let geometry = Geometry {
+            cols: 120,
+            rows: 40,
+            scrollback_lines: 10_000,
+        };
+        let mut engine = Ghostty::new(geometry, Box::new(std::io::sink())).expect("starts");
+        for n in 0..3000 {
+            engine.advance(format!("line {n}\r\n").as_bytes());
+        }
+        let checkpoint = engine.encode_snapshot().expect("a snapshot");
+        let mut restored = Ghostty::restore(geometry, Box::new(std::io::sink()), &checkpoint, &[])
+            .expect("restore");
+        assert_eq!(restored.scrollback(), engine.scrollback());
+        assert_eq!(
+            restored.term.scrollback_max_bytes().ok().flatten(),
+            Some(tuning::PANE_SCROLLBACK_BYTES)
+        );
+        for n in 0..3000 {
+            restored.advance(format!("more {n}\r\n").as_bytes());
+        }
+        assert!(restored.scrollback() >= 5500, "{}", restored.scrollback());
     }
 
     fn text_of(row: &Row) -> String {
