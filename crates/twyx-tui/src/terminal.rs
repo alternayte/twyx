@@ -8,6 +8,7 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
@@ -70,9 +71,24 @@ static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
 /// screen over the panic's message.
 static GIVEN_BACK: AtomicBool = AtomicBool::new(false);
 
-/// The controlling terminal, or stdin when it is a terminal and there is no
-/// controlling one.
+/// The terminal on stdin, opened again by its name; else the controlling
+/// terminal; else stdin itself when it is a terminal.
+///
+/// The device itself is opened, not `/dev/tty`: on macOS poll(2) does not
+/// work on `/dev/tty`, and the reader's waits for the rest of a sequence
+/// would never run out. Stdin is not used as it is, as it may be open only
+/// for reading.
 pub fn open() -> std::io::Result<File> {
+    let stdin = rustix::stdio::stdin();
+    if rustix::termios::isatty(stdin)
+        && let Ok(name) = rustix::termios::ttyname(stdin, Vec::new())
+        && let Ok(tty) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(std::ffi::OsStr::from_bytes(name.as_bytes()))
+    {
+        return Ok(tty);
+    }
     match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
