@@ -212,10 +212,13 @@ fn encode_kitty(key: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) {
         .flatten()
         .map(codepoints);
 
-    // Kitty omits the modifier field when it carries nothing.
+    // Kitty omits the modifier field when it carries nothing, and leaves
+    // it empty when text follows, as Ghostty does.
     if modifiers != "1" || event.is_some() || text.is_some() {
         sequence.push(';');
-        sequence.push_str(&modifiers);
+        if modifiers != "1" || event.is_some() {
+            sequence.push_str(&modifiers);
+        }
         if let Some(event) = event {
             sequence.push(':');
             sequence.push_str(event);
@@ -853,10 +856,16 @@ mod tests {
             b"\x1b[97;1:3u"
         );
 
+        // Text with no modifier leaves the field empty, as kitty and
+        // Ghostty send it.
         modes.kitty_keyboard = KITTY_ALL_KEYS | KITTY_TEXT;
         assert_eq!(
             encode_one(&text(KeyCode::Char('a'), Modifiers::empty(), "a"), &modes),
-            b"\x1b[97;1;97u"
+            b"\x1b[97;;97u"
+        );
+        assert_eq!(
+            encode_one(&text(KeyCode::Char('A'), Modifiers::SHIFT, "A"), &modes),
+            b"\x1b[97;2;65u"
         );
     }
 
