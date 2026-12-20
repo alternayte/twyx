@@ -213,6 +213,9 @@ pub struct Daemon {
     pub(crate) revived: crate::revive::Revived,
     /// The panes last told they have focus.
     pub(crate) focused: std::collections::BTreeSet<PaneId>,
+    /// Whether the input just handled changed what is written or shown
+    /// beyond the pane: the lease, or an agent session.
+    pub(crate) input_changed: bool,
 }
 
 /// Starts the daemon and serves it until the socket closes. A daemon that
@@ -281,6 +284,7 @@ pub fn run(paths: Paths) -> Result<()> {
         ticks: 0,
         revived: BTreeMap::new(),
         focused: std::collections::BTreeSet::new(),
+        input_changed: false,
         legacy: Vec::new(),
         config: twyx_core::config::load(&config_file).unwrap_or_else(|error| {
             eprintln!("twyx daemon: {error}");
@@ -598,7 +602,16 @@ impl Daemon {
                     ..
                 } | Event::Tick
             );
-            let persist = !screens;
+            // Keys, pastes and the mouse reach a pane and change nothing
+            // written, unless they move the lease or an agent session; each
+            // keystroke is not worth a database write and an overview.
+            let input = matches!(
+                &event,
+                Event::ClientMessage {
+                    message: ToDaemon::Input(event),
+                    ..
+                } if !matches!(event, InputEvent::Focus(_))
+            );
             match event {
                 Event::ClientHello {
                     client,
@@ -635,12 +648,13 @@ impl Daemon {
                     }
                 }
             }
-            if persist {
+            let changed = std::mem::take(&mut self.input_changed);
+            if !screens && (!input || changed) {
                 self.save();
                 self.settle_inbox();
                 self.send_overview();
             }
-            if !screens {
+            if !screens && !input {
                 self.send_pane_focus();
             }
             for (out, message) in self.outbox.take() {
@@ -926,6 +940,7 @@ impl Daemon {
                 // input reaches the pane.
                 if self.tab(tab).is_some_and(|tab| tab.lease != Some(id)) {
                     self.take_lease(tab, id);
+                    self.input_changed = true;
                 }
                 let answers = match &event {
                     InputEvent::Key(key) => key.kind != KeyKind::Release,
@@ -939,7 +954,7 @@ impl Daemon {
                 {
                     link.send(ToHolder::Input(event));
                     if answers {
-                        self.user_input(pane);
+                        self.input_changed |= self.user_input(pane);
                     }
                 }
             }

@@ -262,7 +262,8 @@ impl Daemon {
     }
 
     /// The user sent the pane a key.
-    pub(crate) fn user_input(&mut self, pane: PaneId) {
+    /// Returns whether that changed the agent session.
+    pub(crate) fn user_input(&mut self, pane: PaneId) -> bool {
         let reported = self
             .panes
             .get(&pane)
@@ -271,6 +272,7 @@ impl Daemon {
         if reported {
             self.observe(pane, Source::Integration, None);
         }
+        reported
     }
 
     /// The kind an ended pane can resume, with the argv that resumes it.
