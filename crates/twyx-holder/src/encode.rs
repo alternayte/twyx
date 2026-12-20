@@ -44,8 +44,20 @@ fn encode_key(key: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) {
     let kitty = modes.kitty_keyboard;
     let event_types = kitty & KITTY_EVENT_TYPES != 0;
 
-    if key.kind == KeyKind::Release && !event_types {
+    let release = key.kind == KeyKind::Release;
+    if release && !event_types {
         // A legacy pane never sees key releases.
+        return;
+    }
+    if release
+        && kitty & KITTY_ALL_KEYS == 0
+        && matches!(
+            key.code,
+            KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Unidentified
+        )
+    {
+        // Kitty reports these releases only with all keys as escape codes,
+        // so a shell still works after an app left event types on.
         return;
     }
 
@@ -54,7 +66,9 @@ fn encode_key(key: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) {
         return;
     }
 
-    if kitty & KITTY_ALL_KEYS != 0
+    // A release has no legacy form: as text it would type the key again.
+    if release
+        || kitty & KITTY_ALL_KEYS != 0
         || (kitty & KITTY_DISAMBIGUATE != 0 && disambiguation_needed(key))
     {
         encode_kitty(key, modes, out);
@@ -151,6 +165,8 @@ fn encode_kitty(key: &KeyEvent, modes: &Modes, out: &mut Vec<u8>) {
         KeyCode::Tab => 9,
         KeyCode::Backspace => 127,
         KeyCode::Escape => 27,
+        // A key with no kitty code has no release to report.
+        _ if key.kind == KeyKind::Release => return,
         _ => return encode_legacy(key, out),
     };
 
@@ -522,6 +538,80 @@ mod tests {
             encode_one(&text(KeyCode::Char('a'), Modifiers::empty(), "a"), &modes),
             b"\x1b[97;1;97u"
         );
+    }
+
+    fn release(code: KeyCode, mods: Modifiers) -> InputEvent {
+        let mut event = KeyEvent::press(code, mods);
+        event.kind = KeyKind::Release;
+        event.text = match code {
+            KeyCode::Char(c) => Some(c.to_string()),
+            _ => None,
+        };
+        InputEvent::Key(event)
+    }
+
+    #[test]
+    fn a_text_key_release_is_never_typed_again() {
+        // Crossterm apps such as Codex push disambiguate and event types
+        // without all keys; a release of `j` must not arrive as a second `j`.
+        let mut modes = modes();
+        for flags in [
+            KITTY_EVENT_TYPES,
+            KITTY_DISAMBIGUATE | KITTY_EVENT_TYPES,
+            KITTY_DISAMBIGUATE | KITTY_EVENT_TYPES | KITTY_ALTERNATE_KEYS,
+        ] {
+            modes.kitty_keyboard = flags;
+            assert_eq!(
+                encode_one(&release(KeyCode::Char('j'), Modifiers::empty()), &modes),
+                b"\x1b[106;1:3u",
+                "flags {flags}"
+            );
+            assert_eq!(
+                encode_one(&release(KeyCode::Char('J'), Modifiers::SHIFT), &modes),
+                b"\x1b[74;2:3u",
+                "flags {flags}"
+            );
+            assert_eq!(
+                encode_one(&release(KeyCode::Escape, Modifiers::empty()), &modes),
+                b"\x1b[27;1:3u",
+                "flags {flags}"
+            );
+        }
+    }
+
+    #[test]
+    fn enter_tab_and_backspace_releases_need_all_keys() {
+        let mut modes = modes();
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE | KITTY_EVENT_TYPES;
+        for code in [KeyCode::Enter, KeyCode::Tab, KeyCode::Backspace] {
+            assert!(encode_one(&release(code, Modifiers::empty()), &modes).is_empty());
+        }
+        modes.kitty_keyboard = KITTY_ALL_KEYS | KITTY_EVENT_TYPES;
+        assert_eq!(
+            encode_one(&release(KeyCode::Enter, Modifiers::empty()), &modes),
+            b"\x1b[13;1:3u"
+        );
+    }
+
+    #[test]
+    fn a_release_reaches_a_legacy_pane_as_nothing() {
+        let mut modes = modes();
+        for flags in [0, KITTY_DISAMBIGUATE] {
+            modes.kitty_keyboard = flags;
+            for code in [KeyCode::Char('j'), KeyCode::Enter, KeyCode::Up] {
+                assert!(encode_one(&release(code, Modifiers::empty()), &modes).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_key_repeat_still_types_under_event_types() {
+        let mut modes = modes();
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE | KITTY_EVENT_TYPES;
+        let mut repeat = KeyEvent::press(KeyCode::Char('j'), Modifiers::empty());
+        repeat.kind = KeyKind::Repeat;
+        repeat.text = Some("j".to_owned());
+        assert_eq!(encode_one(&InputEvent::Key(repeat), &modes), b"j");
     }
 
     #[test]

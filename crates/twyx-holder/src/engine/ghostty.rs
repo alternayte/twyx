@@ -59,7 +59,10 @@ impl std::fmt::Debug for Ghostty {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Ghostty")
             .field("size", &self.size)
-            .field("title", &self.term.title().unwrap_or_default())
+            .field(
+                "title",
+                &String::from_utf8_lossy(self.term.title().unwrap_or_default()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -110,7 +113,7 @@ impl Ghostty {
             .ok()?;
         let sink = Rc::clone(&signals);
         term.on_title_changed(move |term| {
-            let title = term.title().unwrap_or_default().to_owned();
+            let title = String::from_utf8_lossy(term.title().unwrap_or_default()).into_owned();
             sink.borrow_mut().push(EngineSignal::Title(title));
         })
         .ok()?;
@@ -118,7 +121,7 @@ impl Ghostty {
         term.on_clipboard_write(move |_, write| {
             let text = write
                 .contents()
-                .find(|content| content.mime.starts_with("text/plain"))
+                .find(|content| content.mime.starts_with(b"text/plain"))
                 .map(|content| String::from_utf8_lossy(content.data).into_owned());
             // The daemon applies the clipboard policy; the engine only reports.
             if let Some(text) = text {
@@ -334,7 +337,7 @@ impl Ghostty {
             rows: grid,
             cursor,
             modes: self.modes(),
-            title: self.term.title().unwrap_or_default().to_owned(),
+            title: String::from_utf8_lossy(self.term.title().unwrap_or_default()).into_owned(),
             scrollback: self.term.scrollback_rows().unwrap_or(0) as u32,
             links: self.links.take_used(),
         }

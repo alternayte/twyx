@@ -28,7 +28,7 @@ To update, run the same command again. Then run `twyx daemon stop`. Your panes k
 You need these on PATH:
 
 - Rust through rustup. The repository pins the toolchain, and rustup installs it on the first build.
-- Zig 0.16. The terminal engine builds with it.
+- Zig 0.17. The terminal engine builds with it.
 
 ```sh
 git clone https://github.com/alternayte/twyx.git

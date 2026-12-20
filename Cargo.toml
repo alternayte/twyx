@@ -39,3 +39,11 @@ dbg_macro = "deny"
 codegen-units = 1
 lto = "thin"
 strip = true
+
+# The terminal engine is Zig code. Its build script picks Zig's Debug mode for
+# a debug profile, and Debug runs integrity checks on every line feed: a burst
+# of output can freeze a pane for seconds. Every profile builds it optimized;
+# set LIBGHOSTTY_VT_SYS_OPTIMIZE=Debug to debug the engine itself.
+[profile.dev.package.libghostty-vt-sys]
+opt-level = 3
+debug = false

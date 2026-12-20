@@ -26,10 +26,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      # The terminal engine, libghostty-vt, builds with Zig 0.16.
+      # The terminal engine, libghostty-vt, builds with Zig 0.17.
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: 0.17.1
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev
       - run: cargo build --release --locked --package twyx --bin twyx --package twyx-desktop --bin twyx-desktop
