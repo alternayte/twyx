@@ -112,14 +112,10 @@ impl Drop for Sandbox {
         self.kill();
         // A failing test shows what the daemon said, as CI keeps no sandbox.
         if std::thread::panicking() {
-            let log = self.root.join("state/twyx/logs/daemon.log");
-            match std::fs::read_to_string(&log) {
-                Ok(text) => eprintln!(
-                    "--- {} ---\n{text}--- end of the daemon log ---",
-                    log.display()
-                ),
-                Err(error) => eprintln!("no daemon log at {}: {error}", log.display()),
-            }
+            eprintln!(
+                "--- the daemon's log ---\n{}--- end of the daemon's log ---",
+                self.daemon_log()
+            );
         }
         // Holders outlive the daemon by design; the sandbox's own end here.
         let _ = Command::new("pkill")
@@ -348,9 +344,47 @@ impl Client {
     pub fn wait_until(&mut self, what: &str, mut done: impl FnMut(&Client) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !done(self) {
-            assert!(Instant::now() < deadline, "timed out waiting: {what}");
-            self.pump();
+            if !self.pump_before(deadline) {
+                panic!("timed out waiting: {what}");
+            }
         }
+    }
+
+    /// Pumps one message, or says false when none comes before `deadline`,
+    /// so a wait that fails says what it waited for.
+    fn pump_before(&mut self, deadline: Instant) -> bool {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let socket = self.reader.get_ref();
+        let _ = socket.set_read_timeout(Some(left));
+        let read = wire::read::<FromDaemon>(&mut self.reader);
+        let _ = self
+            .reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(10)));
+        let message = match read {
+            Ok(Some(message)) => message,
+            Ok(None) => panic!("the daemon went away"),
+            Err(error) => {
+                let timed_out = error.chain().any(|cause| {
+                    cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        )
+                    })
+                });
+                assert!(timed_out, "read a message: {error:?}");
+                return false;
+            }
+        };
+        if let FromDaemon::Refused { reason } = &message {
+            panic!("the daemon refused: {reason}");
+        }
+        self.track(&message);
+        true
     }
 
     pub fn wait_for_pane(&mut self) -> PaneInfo {
@@ -383,12 +417,12 @@ impl Client {
     pub fn wait_for_text(&mut self, pane: u64, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.text(pane).contains(needle) {
-            assert!(
-                Instant::now() < deadline,
-                "the screen never showed {needle:?}: {:?}",
-                self.text(pane)
-            );
-            self.pump();
+            if !self.pump_before(deadline) {
+                panic!(
+                    "pane {pane}'s screen never showed {needle:?}: {:?}",
+                    self.text(pane)
+                );
+            }
         }
     }
 
