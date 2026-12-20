@@ -26,8 +26,15 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new(name: &str) -> Self {
-        let root =
-            std::env::temp_dir().join(format!("twyx-daemon-test-{}-{name}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("twyx-t-{}-{name}", std::process::id()));
+        // A Unix socket path holds at most 103 bytes on macOS, where the
+        // temporary directory alone takes about 50.
+        let longest = root.join("run/twyx/panes/1.sock");
+        assert!(
+            longest.as_os_str().len() <= 103,
+            "the sandbox name {name:?} makes a socket path too long for macOS: {}",
+            longest.display()
+        );
         let _ = std::fs::remove_dir_all(&root);
         let runtime = root.join("run/twyx");
         std::fs::create_dir_all(&runtime).expect("create the runtime directory");

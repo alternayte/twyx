@@ -155,17 +155,13 @@ impl Daemon {
     /// Reads where the foreground process of each shell pane is, where the
     /// system says, for shells that do not report it.
     pub(crate) fn look_for_directories(&mut self) {
-        if !cfg!(target_os = "linux") {
-            return;
-        }
         let seen: Vec<(PaneId, String)> = self
             .panes
             .iter()
             .filter(|(_, entry)| entry.state == PaneState::Running && entry.launch == Launch::Shell)
             .filter_map(|(pane, entry)| {
                 let (pid, _) = entry.agent.foreground()?;
-                let directory = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-                Some((*pane, directory.to_str()?.to_owned()))
+                Some((*pane, directory_of(pid)?))
             })
             .collect();
         let mut changed = false;
@@ -187,6 +183,55 @@ impl Daemon {
             _ => false,
         }
     }
+}
+
+/// The working directory of process `pid`, as the system says.
+#[cfg(target_os = "linux")]
+fn directory_of(pid: u32) -> Option<String> {
+    let directory = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    Some(directory.to_str()?.to_owned())
+}
+
+/// The working directory of process `pid`, as the system says. macOS has no
+/// `/proc`; libproc reports it, and the daemon asks every second, so this is
+/// one call rather than a process like `lsof`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn directory_of(pid: u32) -> Option<String> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let size = libc::c_int::try_from(size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    // SAFETY: the buffer is `size` bytes, the most proc_pidinfo writes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: zeroed is a valid value of this plain C struct, and the call
+    // filled it.
+    let info = unsafe { info.assume_init() };
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .map(|byte| byte.to_ne_bytes()[0])
+        .take_while(|byte| *byte != 0)
+        .collect();
+    String::from_utf8(path).ok().filter(|path| !path.is_empty())
+}
+
+/// Elsewhere only a shell that reports its directory with OSC 7 is followed.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn directory_of(_pid: u32) -> Option<String> {
+    None
 }
 
 /// The path of a `file://host/path` URL, with its escapes decoded.
