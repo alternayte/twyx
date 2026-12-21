@@ -94,12 +94,39 @@ impl Timings {
     }
 }
 
+/// One event read off the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incoming {
+    pub event: Event,
+    /// For a key a kitty keyboard terminal reported, the key in the base
+    /// layout (US) on the same physical key, when the terminal said and it
+    /// is another: `ф` on a Russian layout is on the base layout's `a`.
+    /// twyx matches a Ctrl or Alt chord by it, and a pane that asked for
+    /// alternate keys gets it with the key.
+    pub base: Option<char>,
+}
+
+impl From<Event> for Incoming {
+    fn from(event: Event) -> Self {
+        Self { event, base: None }
+    }
+}
+
+/// An event read with no base layout key is that event, so tests compare
+/// what the framer gives with plain events.
+#[cfg(test)]
+impl PartialEq<Event> for Incoming {
+    fn eq(&self, other: &Event) -> bool {
+        self.base.is_none() && self.event == *other
+    }
+}
+
 /// What the reader thread reports.
 #[derive(Debug)]
 pub enum Input {
     /// An event, and when the read that completed it was made: every event
     /// of one read has the same instant.
-    Event(Event, Instant),
+    Event(Incoming, Instant),
     /// The terminal is gone: end of file, or a read error other than an
     /// interruption.
     Ended(std::io::Error),
@@ -246,7 +273,7 @@ impl Framer {
     }
 
     /// Frames newly read bytes; returns the events they complete.
-    pub fn push(&mut self, bytes: &[u8], now: Instant) -> Vec<Event> {
+    pub fn push(&mut self, bytes: &[u8], now: Instant) -> Vec<Incoming> {
         self.pending.extend_from_slice(bytes);
         self.last = Some(now);
         let mut events = Vec::new();
@@ -280,7 +307,7 @@ impl Framer {
     /// key, ESC with one key is Alt with that key, a paste that stopped is
     /// pasted, and the bytes of an unfinished sequence are dropped, with the
     /// rest of it if it was an answer.
-    pub fn expire(&mut self, now: Instant) -> Vec<Event> {
+    pub fn expire(&mut self, now: Instant) -> Vec<Incoming> {
         let mut events = Vec::new();
         if self.deadline().is_some_and(|deadline| now >= deadline) {
             self.frame(true, now, &mut events);
@@ -288,7 +315,7 @@ impl Framer {
         events
     }
 
-    fn frame(&mut self, settle: bool, now: Instant, events: &mut Vec<Event>) {
+    fn frame(&mut self, settle: bool, now: Instant, events: &mut Vec<Incoming>) {
         loop {
             if self.paste.is_some() {
                 if !self.read_paste(settle, events) {
@@ -306,7 +333,10 @@ impl Framer {
             }
             match parse(&self.pending) {
                 Step::Done(event, used) => {
-                    events.extend(event);
+                    events.extend(event.map(|event| Incoming {
+                        base: base_key(&self.pending[..used], &event),
+                        event,
+                    }));
                     self.pending.drain(..used);
                 }
                 Step::Paste(used) => {
@@ -315,7 +345,7 @@ impl Framer {
                 }
                 Step::Partial(wait) if settle => {
                     self.tail = Tail::of(&self.pending).map(|tail| (tail, now + TAIL));
-                    events.extend(settled(&self.pending, wait));
+                    events.extend(settled(&self.pending, wait).map(Incoming::from));
                     self.pending.clear();
                 }
                 Step::Partial(_) if self.pending.len() > MAX_SEQUENCE => self.pending.clear(),
@@ -351,7 +381,7 @@ impl Framer {
 
     /// Moves pasted bytes out of `pending`; returns whether the paste ended
     /// and framing goes on.
-    fn read_paste(&mut self, settle: bool, events: &mut Vec<Event>) -> bool {
+    fn read_paste(&mut self, settle: bool, events: &mut Vec<Incoming>) -> bool {
         let Some(paste) = self.paste.as_mut() else {
             return true;
         };
@@ -370,7 +400,7 @@ impl Framer {
         if ended {
             let text = String::from_utf8_lossy(paste).into_owned();
             self.paste = None;
-            events.push(Event::Paste(text));
+            events.push(Event::Paste(text).into());
         }
         ended
     }
@@ -823,6 +853,19 @@ fn kitty_key(params: &[Vec<Option<u32>>]) -> Option<Event> {
     }))
 }
 
+/// The base layout key of a kitty keyboard key, `CSI code:shifted:base ;
+/// mods u`, when it is another key than the one reported.
+fn base_key(bytes: &[u8], event: &Event) -> Option<char> {
+    let Event::Key(key) = event else {
+        return None;
+    };
+    let body = bytes.strip_prefix(b"\x1b[")?.strip_suffix(b"u")?;
+    let params = parameters(std::str::from_utf8(body).ok()?);
+    let base = char::from_u32(params.first()?.get(2).copied().flatten()?)?;
+    let reported = char::from_u32(params[0].first().copied().flatten()?)?;
+    (base != reported && key.code != KeyCode::Char(base)).then_some(base)
+}
+
 /// A letter's one capital, if it has one.
 fn capital(c: char) -> Option<char> {
     if !c.is_lowercase() {
@@ -984,6 +1027,14 @@ mod tests {
 
     /// Every event `bytes` makes, with any wait run out at the end.
     fn events(bytes: &[u8]) -> Vec<Event> {
+        incoming(bytes)
+            .into_iter()
+            .map(|incoming| incoming.event)
+            .collect()
+    }
+
+    /// Every event `bytes` makes, with its base layout key.
+    fn incoming(bytes: &[u8]) -> Vec<Incoming> {
         let mut framer = Framer::new(timings());
         let start = Instant::now();
         let mut events = framer.push(bytes, start);
@@ -1002,7 +1053,7 @@ mod tests {
                 events.extend(framer.expire(start + Duration::from_millis(1)));
                 events.extend(framer.push(&bytes[at..], start + Duration::from_millis(2)));
                 events.extend(framer.expire(start + Duration::from_secs(60)));
-                events
+                events.into_iter().map(|incoming| incoming.event).collect()
             })
             .collect()
     }
@@ -1215,10 +1266,44 @@ mod tests {
                 press(KeyCode::Char('.'), alt_shift),
             ]
         );
-        // The base layout key alone changes nothing.
+    }
+
+    #[test]
+    fn a_kitty_key_keeps_its_base_layout_key() {
+        // Ctrl with `ф`, on the base layout's `a` key: the key typed stays
+        // the layout's, and the base layout key comes with it.
         assert_eq!(
-            events(b"\x1b[1092::97;5u"),
-            vec![press(KeyCode::Char('ф'), KeyModifiers::CONTROL)]
+            incoming(b"\x1b[1092::97;5u\x1b[1092::97;3u"),
+            vec![
+                Incoming {
+                    event: press(KeyCode::Char('ф'), KeyModifiers::CONTROL),
+                    base: Some('a'),
+                },
+                Incoming {
+                    event: press(KeyCode::Char('ф'), KeyModifiers::ALT),
+                    base: Some('a'),
+                },
+            ]
+        );
+        // With shift, the shifted key and the base key both.
+        assert_eq!(
+            incoming(b"\x1b[1092:1060:97;6u"),
+            vec![Incoming {
+                event: press(
+                    KeyCode::Char('Ф'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                base: Some('a'),
+            }]
+        );
+        // A base key that is the key itself says nothing new, and plain
+        // typing on the layout is its own character.
+        assert_eq!(
+            incoming("\x1b[97::97;5uф".as_bytes()),
+            vec![
+                Incoming::from(press(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+                Incoming::from(char('ф')),
+            ]
         );
     }
 
@@ -1458,7 +1543,13 @@ mod tests {
             events.extend(framer.push(&chunk, start));
         }
         events.extend(framer.push(PASTE_END, start));
-        let [Event::Paste(text)] = events.as_slice() else {
+        let [
+            Incoming {
+                event: Event::Paste(text),
+                ..
+            },
+        ] = events.as_slice()
+        else {
             panic!("expected one paste, got {} events", events.len());
         };
         assert_eq!(text.len(), PASTE_KEEP);
@@ -1507,7 +1598,7 @@ mod tests {
             events.extend(framer.push(piece, at));
         }
         events.extend(framer.expire(start + Duration::from_secs(60)));
-        events
+        events.into_iter().map(|incoming| incoming.event).collect()
     }
 
     fn alt_char(ch: char) -> Event {

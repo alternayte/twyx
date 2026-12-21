@@ -32,7 +32,9 @@ const SCREEN_OFF: &[u8] = b"\x1b[?2026l\x1b[0m\x1b[0 q\x1b[?25h\x1b[?1004l\x1b[?
 /// Pushes kitty keyboard flags for disambiguation and alternate keys:
 /// Escape, Alt and Ctrl chords arrive as `CSI u`, Ctrl-I is not Tab, and a
 /// chord with shift says the character it types, so alt with shift and `.`
-/// is `alt->` for a shell. Event types are not asked for; that halves the
+/// is `alt->` for a shell, and a chord on a layout that is not Latin says
+/// the base layout key it is on, so ctrl with `п` on a Russian layout is
+/// the prefix, `ctrl-g`. Event types are not asked for; that halves the
 /// bytes per key and avoids terminals' mistakes with releases.
 const PUSH_KEYS: &[u8] = b"\x1b[>5u";
 

@@ -9,6 +9,7 @@ Every key goes to the focused pane, except the prefix. The prefix is `ctrl-g`.
 - A key with no binding in a mode does nothing.
 - The TUI and the desktop client use the same keymap.
 - `ctrl-g ?` shows every bound key, by mode, with your own bindings. `j` and `k` scroll it. `esc` or `?` closes it.
+- `ctrl-[` is `esc` wherever twyx takes the key, as in a terminal without the kitty keyboard protocol: it leaves a mode, copy mode, a dialog or a list. A pane still gets `ctrl-[` as your terminal sent it.
 
 Copy mode (`ctrl-g c`) moves a cursor over the pane and its scrollback, up to 10,000 lines at usual widths. `v` starts a selection, and `y` or `enter` copies it to the clipboard and leaves copy mode. `/` searches the whole scrollback from the newest output toward the oldest, and `n` and `N` move between the matches. Output that arrives while copy mode is open does not move the view, so what you select stays where it is. Every client of the pane sees the same copy cursor. Copy mode opened in a pane the wheel scrolled back starts on the last row it shows. In copy mode the wheel moves the copy cursor's view. Copy mode stays in the pane it opened in when the focus moves, as with `twyx pane focus`, so `esc` still closes it there. Copy mode closes when the last client that opened it in the pane goes away, so a pane never waits in copy mode for a client that cannot leave it.
 
@@ -22,9 +23,13 @@ A key twyx takes is twyx's until you let it go. Its release never reaches the pa
 
 The TUI asks your terminal for the kitty keyboard protocol when it has one, with disambiguated keys and the shifted key of each chord: `ctrl-i` and `tab`, `esc` and `alt` chords arrive as different keys, `alt-shift-.` reaches a shell as `alt->`, and the terminal sends no key releases. A program in a pane that asks the kitty protocol for releases or repeats therefore gets presses only, and a held key as more presses.
 
+On a keyboard layout that is not Latin, such as Russian, Greek or Hebrew, a `ctrl` or `alt` chord is the key the US layout has in the same place, when your terminal says which one that is, as terminals with the kitty protocol do. `ctrl` with `п` on a Russian layout is `ctrl-g`, the prefix, and `ctrl` with `ф` reaches a shell as `ctrl-a`. A program that asks the kitty protocol for alternate keys gets both the key you typed and the US layout's key; one that asks only to disambiguate gets the key you typed, as your terminal would send it. Typing without `ctrl` or `alt` is the layout's own characters.
+
 Without the protocol, `esc` reaches a pane after 25 milliseconds, the time the TUI waits to tell it from the start of a longer key. `esc` and another key in that time are `alt` with that key, as in any terminal program, and so are `alt-]`, `alt-_` and the other chords whose bytes begin a terminal's answer. `esc` followed fast by `O` or `[` and a key that no terminal sends after them, as `esc O h` in vim, stays `esc` and the keys you typed. The answers your terminal gives to the TUI's questions never reach a pane, however late they come or however their bytes are split.
 
 A paste larger than 8 MiB is cut to its first 8 MiB, and the status bar says so.
+
+A paste reaches a pane as text, never as keys, in both clients: every control character in it except tab and the line ends becomes a space, as xterm and Ghostty paste. So a paste cannot end a program's bracketed paste early with the `ESC [201~` it carries and run what follows, and a `ctrl-c`, `ctrl-u` or `esc` in the clipboard does not reach the program as a key. A program that did not ask for bracketed paste gets each line end as a carriage return, as the `enter` key sends it.
 
 ### The mouse
 
@@ -49,7 +54,7 @@ s = "none"
 
 A key is a character (`h`, `H`, `|`), a name (`enter`, `tab`, `esc`, `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `f1` to `f35`), and any of `ctrl-`, `alt-` and `shift-` before it. A shifted character is its own key: write `H`, not `shift-h`.
 
-You cannot bind the prefix or `esc` in a mode. A wrong key, command or section stops twyx at start. The error gives the file, the line and the reason.
+You cannot bind the prefix or `esc` in a mode, nor `ctrl-[`, which is `esc`. A wrong key, command or section stops twyx at start. The error gives the file, the line and the reason.
 
 ## Default bindings
 

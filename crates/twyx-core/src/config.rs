@@ -424,8 +424,9 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
     if let Some(prefix) = keys.prefix {
         keymap.prefix = prefix
             .get_ref()
-            .parse()
-            .map_err(|reason| fail(Some(prefix.span()), reason))?;
+            .parse::<Chord>()
+            .map_err(|reason| fail(Some(prefix.span()), reason))?
+            .as_taken();
     }
     let modes = [
         (Mode::Command, keys.command),
@@ -440,10 +441,11 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         for (key, command) in bindings.unwrap_or_default() {
             // A table key carries no span of its own; its value is on its line.
             let line = Some(command.span());
-            let chord: Chord = key
+            let chord = key
                 .get_ref()
-                .parse()
-                .map_err(|reason| fail(line.clone(), reason))?;
+                .parse::<Chord>()
+                .map_err(|reason| fail(line.clone(), reason))?
+                .as_taken();
             if chord == keymap.prefix || chord == Chord::plain(crate::keys::Key::Escape) {
                 return Err(fail(
                     line,
@@ -555,6 +557,8 @@ mod tests {
         let error = read("[keys]\nprefix = \"hyper-x\"\n").expect_err("a bad key");
         assert_eq!(error.line, 2);
         let error = read("[keys.pane]\nesc = \"close-pane\"\n").expect_err("esc is taken");
+        assert_eq!(error.line, 2);
+        let error = read("[keys.pane]\n\"ctrl-[\" = \"close-pane\"\n").expect_err("ctrl-[ is esc");
         assert_eq!(error.line, 2);
         let error = read("[themes]\nname = \"x\"\n").expect_err("an unknown section");
         assert_eq!(error.line, 1);
