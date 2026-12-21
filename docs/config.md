@@ -29,7 +29,7 @@ accent = "#c8401c"
 
 ## `[history]`
 
-Each pane keeps its screen and scrollback on disk, so they survive a crash, a power loss and a host restart. A shell pane whose process is gone, after a restart or a crash, starts again by itself with its history above, in the directory the shell was last in. twyx learns that directory from OSC 7 when the shell sends it, and on Linux from the system. A command pane that ended shows its history, and "Run again" puts it above the new run; a shell that ran an agent keeps its offer to resume the agent. Closing a pane deletes its history, and `twyx history purge` deletes all of it. The files are in `~/.local/state/twyx/history`, readable only by you.
+Each pane keeps its screen and scrollback on disk, so they survive a crash, a power loss and a host restart. A shell pane whose process is gone, after a restart or a crash, starts again by itself with its history above, in the directory the shell was last in. twyx learns that directory from OSC 7 when the shell sends it, and on Linux from the system. A command pane that ended shows its history, and "Run again" puts it above the new run; an agent pane keeps its offer to resume the agent, and with [`[agents] resume-after-restart`](#agents) it resumes by itself. Closing a pane deletes its history, and `twyx history purge` deletes all of it. The files are in `~/.local/state/twyx/history`, readable only by you.
 
 A pane appends its output as it comes and rewrites its whole scrollback now and then: every ten seconds when the scrollback is small, and up to every five minutes when it is several megabytes, so a busy agent pane does not keep rewriting megabytes to disk.
 
@@ -60,13 +60,19 @@ location = "~/worktrees/{repo}/{branch}"
 | Key | Values | Default |
 |---|---|---|
 | `default` | `claude`, `pi`, `opencode`, `codex`, `cursor` | none: an agent pane runs your shell |
+| `resume-after-restart` | `true`, `false` | `false` |
 
 A recipe pane with `agent = true` starts the default agent.
 
 ```toml
 [agents]
 default = "claude"
+resume-after-restart = true
 ```
+
+An agent pane whose process is gone after a reboot offers to resume its agent session: `ctrl-g p e` resumes the focused pane's, or all of the workspace's. With `resume-after-restart = true`, they resume by themselves when the daemon starts: after the shells, two at a time, the workspace you were in first. The next starts when one of those reaches its prompt, or after ten seconds. Only an agent session whose kind can resume and whose integration reported its session ID can resume.
+
+An agent resumes in the directory it last ran in, as twyx saw it, not the one its pane started in. When a resumed agent exits, your shell takes its place in that directory, with the agent's output above; the pane does not stay a dead command.
 
 A rule file in `~/.config/twyx/agents/<kind>.toml` adds an agent kind or replaces a built-in one. Its `headless` key is an argv with `{prompt}` in one argument that runs one task and exits, such as `["codex", "exec", "{prompt}"]`. A loop step uses it when the kind has no integration installed: the step ends when the process exits.
 

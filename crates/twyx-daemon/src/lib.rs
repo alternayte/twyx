@@ -23,6 +23,7 @@ pub mod peer;
 mod reads;
 mod reap;
 mod recipes;
+mod resume;
 mod review;
 mod revive;
 mod setup;

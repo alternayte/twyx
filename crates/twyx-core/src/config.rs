@@ -37,6 +37,9 @@ pub struct Config {
     pub native_clipboard: bool,
     /// `[mouse] scroll-lines`: the lines one notch of the wheel scrolls.
     pub scroll_lines: u16,
+    /// `[agents] resume-after-restart`: whether agent panes whose process
+    /// is gone after a reboot resume their sessions by themselves.
+    pub resume_agents: bool,
     /// `[terminal] scrollback-lines`: the lines of history a new pane
     /// keeps above its screen.
     pub scrollback_lines: u32,
@@ -132,6 +135,7 @@ impl Default for Config {
             osc52: Osc52::default(),
             native_clipboard: true,
             scroll_lines: SCROLL_LINES,
+            resume_agents: false,
             scrollback_lines: crate::tuning::PANE_SCROLLBACK_LINES,
             shell: None,
             warnings: Vec::new(),
@@ -252,9 +256,10 @@ struct RawNotifications {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct RawAgents {
     default: Option<Spanned<String>>,
+    resume_after_restart: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -374,6 +379,11 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         None => None,
     };
     let known = crate::agent::names_in(&file.with_file_name("agents"));
+    let resume_agents = raw
+        .agents
+        .as_ref()
+        .and_then(|agents| agents.resume_after_restart)
+        .unwrap_or(false);
     let default_agent = match raw.agents.and_then(|agents| agents.default) {
         Some(kind) if !known.contains(kind.get_ref()) => {
             return Err(fail(
@@ -472,6 +482,7 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         osc52,
         native_clipboard,
         scroll_lines,
+        resume_agents,
         scrollback_lines,
         shell,
         warnings,
@@ -1079,6 +1090,22 @@ mod tests {
                 .expect_err("lines out of range");
             assert_eq!(error.line, 3);
         }
+    }
+
+    #[test]
+    fn agents_resume_after_a_restart_only_when_the_config_says_so() {
+        assert!(!read("").expect("a config").resume_agents);
+        assert!(
+            !read("[agents]\nresume-after-restart = false\n")
+                .expect("a config")
+                .resume_agents
+        );
+        assert!(
+            read("[agents]\nresume-after-restart = true\n")
+                .expect("a config")
+                .resume_agents
+        );
+        assert!(read("[agents]\nresume-after-restart = \"yes\"\n").is_err());
     }
 
     #[test]

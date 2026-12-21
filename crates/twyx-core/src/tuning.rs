@@ -213,6 +213,20 @@ pub const SHELL_REVIVE_GAP: Duration = Duration::from_secs(30);
 /// does not start new ones.
 pub const SHELL_CRASH_REVIVE_DELAY: Duration = Duration::from_secs(1);
 
+/// How many agent panes resume at once after a restart, when
+/// `[agents] resume-after-restart` is on. The next starts when one of them
+/// reaches its prompt, or after [`AGENT_RESUME_WAIT`].
+pub const AGENT_RESUMES_AT_ONCE: usize = 2;
+
+/// How long a resuming agent counts against [`AGENT_RESUMES_AT_ONCE`] when
+/// it does not reach its prompt.
+pub const AGENT_RESUME_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a resumed agent's pane waits for its holder to go before its
+/// shell takes its place, so that the holder has written the history the
+/// shell shows above.
+pub const SHELL_FALLBACK_WAIT: Duration = Duration::from_secs(2);
+
 /// The most text one pane read gives, in bytes; a longer read keeps its
 /// end.
 pub const PANE_READ_BYTES: usize = 4 << 20;

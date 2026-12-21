@@ -376,6 +376,7 @@ impl Daemon {
     pub(crate) fn end_pane(&mut self, pane: PaneId) {
         // Closing a setup pane skips the rest of the setup.
         self.setup_ended(pane, None);
+        self.resumes.forget(pane);
         self.reads_pane_gone(pane, true);
         self.loop_pane_gone(pane);
         let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
@@ -498,13 +499,15 @@ impl Daemon {
     }
 
     /// Runs an ended pane's agent kind's resume command, for the agent
-    /// session that ran when the pane ended, in the pane's leaf.
+    /// session that ran when the pane ended, in the pane's leaf and the
+    /// directory the agent last ran in, and focuses it for the client.
     pub(crate) fn resume(&mut self, id: u64, old: PaneId) {
-        let Some((kind, reference, argv)) = self.resume_argv(old) else {
+        let Some((_, tab, leaf)) = self.resume_in_leaf(old) else {
             return;
         };
-        let agent = crate::agents::PaneAgent::resuming(kind, reference);
-        self.restart(id, old, Launch::Command(argv), agent);
+        self.set_focus(id, tab, leaf);
+        self.apply_size(tab);
+        self.broadcast_workspace();
     }
 
     /// Starts `launch` in a new holder that takes an ended pane's place, its

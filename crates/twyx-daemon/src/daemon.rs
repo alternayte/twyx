@@ -217,6 +217,9 @@ pub struct Daemon {
     pub(crate) revived: crate::revive::Revived,
     /// Shells whose holder vanished, and when each starts again.
     pub(crate) revive_due: BTreeMap<PaneId, std::time::Instant>,
+    /// Agent panes that resume by themselves, and resumed agents whose
+    /// shell takes their place when they end.
+    pub(crate) resumes: crate::resume::Resumes,
     /// Pane reads and waits, and the last lines of ended panes.
     pub(crate) reads: crate::reads::Reads,
     /// The panes last told they have focus.
@@ -293,6 +296,7 @@ pub fn run(paths: Paths) -> Result<()> {
         pending_edits: BTreeMap::new(),
         revived: BTreeMap::new(),
         revive_due: BTreeMap::new(),
+        resumes: crate::resume::Resumes::default(),
         reads: crate::reads::Reads::default(),
         focused: std::collections::BTreeSet::new(),
         input_changed: false,
@@ -307,6 +311,10 @@ pub fn run(paths: Paths) -> Result<()> {
         }),
     };
     let agents = daemon.restore(saved);
+    match daemon.store.shells_after() {
+        Ok(panes) => daemon.resumes.shell_after = panes,
+        Err(error) => eprintln!("twyx daemon: {error:#}"),
+    }
     daemon.adopt();
     daemon.restore_agents(agents);
     daemon.restore_checks();
@@ -679,6 +687,8 @@ impl Daemon {
                     self.retry_busy();
                     self.kill_overdue();
                     self.revive_due_shells();
+                    self.resume_due_agents(false);
+                    self.shells_due();
                     self.reads_due();
                     self.look_for_directories();
                     self.retry_edits();
@@ -1562,11 +1572,17 @@ impl Daemon {
         // The daemon has the exit status, so the holder may go; a check's
         // holder first sends the output's tail.
         let link = self.check_exited(pane, exit, link);
+        // A resumed agent leaves a shell in its place.
+        let shell_after = self.resumed_agent_ended(pane);
         if let Some(link) = self.ship_exited(pane, exit, link) {
-            self.keep_last_lines(pane, link, !shell);
+            self.keep_last_lines(pane, link, !shell && !shell_after);
         }
         // Process exit always ends the agent session.
         self.pane_ended(pane);
+        if shell_after {
+            self.broadcast_pane(pane);
+            return;
+        }
         if failed && !shell && !check {
             self.raise(pane, twyx_core::inbox::Reason::Failed);
         }
@@ -1605,6 +1621,7 @@ impl Daemon {
             crate::logs::forget_empty(&self.paths, pane);
             self.advance_removals();
         }
+        self.shell_after_holder(pane);
         self.reads_pane_gone(pane, false);
         let Some(entry) = self.panes.get_mut(&pane) else {
             return;
