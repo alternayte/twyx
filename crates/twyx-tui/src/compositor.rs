@@ -346,15 +346,16 @@ impl<'a> Scene<'a> {
         if let Some(overlay) = self.overlay {
             let mut layer = sentinel(screen);
             // The cursor shows in the text field being typed in, where an
-            // input method puts its window.
-            cursor = overlay
-                .render(self, panes_area, &mut layer)
-                .map(|at| Cursor {
+            // input method puts its window; an overlay with none leaves it
+            // hidden at the pane's.
+            if let Some(at) = overlay.render(self, panes_area, &mut layer) {
+                cursor = Some(Cursor {
                     col: at.x,
                     row: at.y,
                     shape: CursorShape::Beam,
                     visible: true,
                 });
+            }
             overlay_cells(&mut grid, &layer);
         }
 
@@ -593,6 +594,10 @@ impl<'a> Scene<'a> {
         Some(view.copy.line()).filter(|line| !line.is_empty())
     }
 
+    /// The focused pane's cursor, where the pane put it. Where the pane
+    /// hid it, or twyx does, it is still there, hidden: an input method
+    /// puts its window at the terminal's cursor, and an agent CLI that
+    /// draws its own cursor keeps the real one hidden where it types.
     fn cursor(&self, placed: &[Placed], area: Rect) -> Option<Cursor> {
         let focused = placed
             .iter()
@@ -600,25 +605,38 @@ impl<'a> Scene<'a> {
         let pane = focused.leaf.terminal()?.raw();
         let view = self.views.get(&pane)?;
         let state = self.panes.get(&pane)?.state.clone();
+        let inside = rect(focused.inner).intersection(area);
+        if inside.is_empty() {
+            return None;
+        }
+        // Clamped into the pane, as a cursor past the last column waits
+        // to wrap.
+        let col = focused
+            .inner
+            .x
+            .saturating_add(view.cursor.col)
+            .clamp(inside.x, inside.right() - 1);
+        let row = focused
+            .inner
+            .y
+            .saturating_add(view.cursor.row)
+            .clamp(inside.y, inside.bottom() - 1);
         // The copy cursor shows in copy mode; any other mode hides the cursor.
         let shown = matches!(self.keymap.mode(), Mode::Normal | Mode::Copy);
-        if state != PaneState::Running || !view.cursor.visible || !shown || self.overlay.is_some() {
-            return None;
-        }
-        let col = focused.inner.x.checked_add(view.cursor.col)?;
-        let row = focused.inner.y.checked_add(view.cursor.row)?;
-        let inside = rect(focused.inner).intersection(area);
-        if !inside.contains(ratatui::layout::Position::new(col, row)) {
-            return None;
-        }
         // A floating pane above the cursor hides it.
         let covered = placed
             .iter()
             .filter(|p| p.floating && p.leaf.id != focused.leaf.id)
             .any(|p| rect(p.outer).contains(ratatui::layout::Position::new(col, row)));
-        (!covered || focused.floating).then_some(Cursor {
+        let visible = state == PaneState::Running
+            && view.cursor.visible
+            && shown
+            && self.overlay.is_none()
+            && (!covered || focused.floating);
+        Some(Cursor {
             col,
             row,
+            visible,
             ..view.cursor
         })
     }
@@ -984,6 +1002,44 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_cursor_stays_where_the_pane_has_it_inside_the_pane() {
+        let at = |col: u16, row: u16, visible: bool, mode: Mode| {
+            let mut right = view(&["right"], 8, 2);
+            right.cursor = Cursor {
+                col,
+                row,
+                visible,
+                ..right.cursor
+            };
+            let grid = Two {
+                views: [view(&["left"], 8, 2), right],
+                mode,
+                ..Two::default()
+            }
+            .compose(20, 6, 20, 1);
+            let cursor = grid.cursor.expect("the pane's cursor");
+            let border = grid.cells[usize::from(cursor.row)][usize::from(cursor.col) + 1]
+                .text
+                .clone();
+            (cursor.col, cursor.row, cursor.visible, border)
+        };
+        let (col, row, visible, _) = at(1, 0, true, Mode::Normal);
+        assert!(visible);
+        // Hidden by the program, or by a mode of twyx's: still there.
+        let place = |(col, row, visible, _): (u16, u16, bool, String)| (col, row, visible);
+        assert_eq!(
+            place(at(3, 1, false, Mode::Normal)),
+            (col + 2, row + 1, false)
+        );
+        assert_eq!(place(at(3, 1, true, Mode::Pane)), (col + 2, row + 1, false));
+        // Past the pane's last column, as a cursor that waits to wrap, it
+        // stays on the pane's last cell.
+        let (_, _, visible, border) = at(60, 1, false, Mode::Normal);
+        assert!(!visible);
+        assert_eq!(border, "│");
+    }
+
+    #[test]
     fn panes_sit_inside_their_frames_between_the_bars() {
         let rows = screen(20, 6, 20, 1, [PaneState::Running, PaneState::Running]);
         // 20 columns: two boxes a blank apart and 15 inner, the spare one
@@ -1150,8 +1206,10 @@ mod tests {
             .collect();
         assert!(row.contains("› body   more"), "{row:?}");
 
-        // A list with no text field shows no cursor, nor does the pane's.
-        assert_eq!(compose(&Overlay::Inbox { selected: 0 }).cursor, None);
+        // A list with no text field shows no cursor: the pane's stays
+        // hidden where the pane has it.
+        let cursor = compose(&Overlay::Inbox { selected: 0 }).cursor;
+        assert!(cursor.is_some_and(|cursor| !cursor.visible), "{cursor:?}");
     }
 
     #[test]

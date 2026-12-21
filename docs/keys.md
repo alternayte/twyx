@@ -89,6 +89,8 @@ A paste goes in at the cursor as one line: line breaks at its end are left off, 
 
 While a field is open, the TUI shows your terminal's cursor in it as a bar, so an input method for Chinese, Japanese or Korean opens its window there. A line longer than the field scrolls to keep the cursor in view.
 
+Otherwise your terminal's cursor stays where the focused pane has its cursor, even when the program hides it, as Claude Code and Codex do while they draw their own. So an input method's window, and the keyboard of a phone over SSH, open where the program types, not at a random spot.
+
 ## Change a key
 
 Put bindings in `~/.config/twyx/config.toml`. A binding replaces the default for the same key in the same mode, and `none` removes it.
