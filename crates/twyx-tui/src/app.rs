@@ -451,6 +451,8 @@ fn run(
     let mut unreadable = Unreadable::default();
     // Whether the first pane this client asked for has yet to show.
     let mut first_pane_pending = false;
+    // Keys and pastes that came before there was a pane to take them.
+    let mut early = Early::default();
     // The connection ended while the loop waited.
     let mut gone = false;
     let mut follow = Follow::default();
@@ -466,6 +468,7 @@ fn run(
     let mut batched = 0;
     let mut mouse = Mouse::new(config.scroll_lines, daemon.hello.minor >= 18);
     mouse.selects = daemon.hello.minor >= 20;
+    mouse.moves_tabs = daemon.hello.minor >= twyx_protocol::client::TABS_MINOR;
     // Whether a copy also goes to this machine's own clipboard tool.
     let mut native_clipboard = config.native_clipboard;
     // Whether the focused pane's holder was told to open copy mode and not
@@ -714,7 +717,8 @@ fn run(
                 | FromDaemon::CheckEnded(_)
                 | FromDaemon::Files(_)
                 | FromDaemon::LoopStarted { .. }
-                | FromDaemon::Shipped(_)) => apply!(workspaces.answer(&answer)),
+                | FromDaemon::Shipped(_)
+                | FromDaemon::ConfirmClose { .. }) => apply!(workspaces.answer(&answer)),
             }
         }
 
@@ -805,6 +809,7 @@ fn run(
             client_id = daemon.hello.client;
             mouse.targets = daemon.hello.minor >= 18;
             mouse.selects = daemon.hello.minor >= 20;
+            mouse.moves_tabs = daemon.hello.minor >= twyx_protocol::client::TABS_MINOR;
             keymap.reset();
             known(&mut panes, &daemon.hello.panes);
             views.clear();
@@ -853,6 +858,9 @@ fn run(
         } else if follow.workspace.is_some() {
             follow.had_panes = true;
             first_pane_pending = false;
+            for event in early.take(Instant::now()) {
+                let _ = daemon.outgoing.send(ToDaemon::Input(event));
+            }
         }
         follow.shown = follow.focused_pane();
         workspaces.refresh(follow.workspace.as_ref(), follow.leaf, &panes);
@@ -1189,7 +1197,11 @@ fn run(
                             (Some(_), None) => None,
                             (None, _) => {
                                 route = follow.shown.map_or(Route::Focused, Route::Pane);
-                                let _ = daemon.outgoing.send(ToDaemon::Input(event));
+                                if follow.had_panes {
+                                    let _ = daemon.outgoing.send(ToDaemon::Input(event));
+                                } else {
+                                    early.push(event, at);
+                                }
                                 None
                             }
                         },
@@ -1345,6 +1357,10 @@ fn run(
                         let focused = follow.shown.and_then(|pane| panes.get(&pane));
                         if let Some(request) = request(command, focused, daemon.hello.minor) {
                             let _ = daemon.outgoing.send(request);
+                        } else if let Some(note) =
+                            twyx_protocol::client::too_old(command, daemon.hello.minor)
+                        {
+                            workspaces.message = Some(note.to_owned());
                         }
                     }
                 }
@@ -1423,6 +1439,7 @@ fn run(
                                 workspaces.message = Some(note);
                             }
                         }
+                        Action::Note(note) => workspaces.message = Some(note),
                     }
                 }
             }
@@ -1439,11 +1456,12 @@ fn run(
                 }
                 match &mut overlay {
                     Some(open) => open.paste(&text),
-                    None => {
+                    None if follow.had_panes => {
                         let _ = daemon
                             .outgoing
                             .send(ToDaemon::Input(InputEvent::Paste(text)));
                     }
+                    None => early.push(InputEvent::Paste(text), at),
                 }
             }
             other => {
@@ -1451,6 +1469,36 @@ fn run(
                     let _ = daemon.outgoing.send(ToDaemon::Input(event));
                 }
             }
+        }
+    }
+}
+
+/// Keys and pastes typed before the client had a pane, as on a workspace
+/// whose first pane is still starting: the daemon has nothing to give them
+/// to, so they wait here for the pane.
+#[derive(Default)]
+struct Early {
+    events: Vec<InputEvent>,
+    /// When the first of them was read.
+    since: Option<Instant>,
+}
+
+impl Early {
+    fn push(&mut self, event: InputEvent, at: Instant) {
+        if self.events.len() < TYPED_LIMIT {
+            self.since.get_or_insert(at);
+            self.events.push(event);
+        }
+    }
+
+    /// What waited, in order; nothing when it waited too long to still be
+    /// meant.
+    fn take(&mut self, now: Instant) -> Vec<InputEvent> {
+        let since = self.since.take();
+        let events = std::mem::take(&mut self.events);
+        match since {
+            Some(since) if now.saturating_duration_since(since) >= TYPED_KEPT => Vec::new(),
+            _ => events,
         }
     }
 }
@@ -1750,6 +1798,21 @@ impl Drop for Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_typed_before_the_first_pane_waits_for_it_but_not_for_long() {
+        let typed = |text: &str| InputEvent::Paste(text.to_owned());
+        let start = Instant::now();
+        let mut early = Early::default();
+        early.push(typed("a"), start);
+        early.push(typed("b"), start + Duration::from_millis(10));
+        let now = start + Duration::from_millis(200);
+        assert_eq!(early.take(now), vec![typed("a"), typed("b")]);
+        assert_eq!(early.take(now), Vec::new());
+
+        early.push(typed("c"), start);
+        assert_eq!(early.take(start + TYPED_KEPT), Vec::new());
+    }
 
     #[test]
     fn a_terminal_that_reports_no_size_falls_back_to_eighty_by_twenty_four() {

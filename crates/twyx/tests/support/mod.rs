@@ -345,6 +345,7 @@ impl Client {
             | FromDaemon::Loop(_)
             | FromDaemon::Selected { .. }
             | FromDaemon::LineAt { .. }
+            | FromDaemon::ConfirmClose { .. }
             | FromDaemon::Synced { .. } => {}
         }
     }

@@ -80,6 +80,10 @@ pub enum Purpose {
     },
     /// A directory to open as a project; tab completes it.
     OpenProject,
+    /// Close a pane or a tab whose panes run programs.
+    Close {
+        what: crate::client::Closing,
+    },
 }
 
 impl Dialog {
@@ -260,6 +264,34 @@ impl Dialog {
                 }
             }
             Dialog::Confirm { .. } => {}
+        }
+    }
+}
+
+impl Dialog {
+    /// The question before a pane or a tab closes with programs running
+    /// in it: `y` closes, `n` and esc keep it.
+    pub fn confirm_close(what: crate::client::Closing, programs: &[String]) -> Self {
+        use crate::client::Closing;
+        let tab = matches!(what, Closing::Tab(_) | Closing::FocusedTab);
+        let names: Vec<String> = programs
+            .iter()
+            .map(|program| twyx_core::text::printable(program))
+            .collect();
+        let running = match names.as_slice() {
+            [] => "a program".to_owned(),
+            [one] => one.clone(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        };
+        Dialog::Confirm {
+            title: if tab { "close tab" } else { "close pane" }.to_owned(),
+            lines: vec![if tab {
+                format!("Close the tab running {running}?")
+            } else {
+                format!("Close the pane running {running}?")
+            }],
+            keys: vec![('y', "close".to_owned()), ('n', "keep".to_owned())],
+            purpose: Purpose::Close { what },
         }
     }
 }

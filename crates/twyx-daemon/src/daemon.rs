@@ -1142,6 +1142,9 @@ impl Daemon {
                 }
             }
             ToDaemon::CycleTab { forward } => self.cycle_tab(id, forward),
+            ToDaemon::MoveTab { tab, to } => self.move_tab(tab, to),
+            ToDaemon::ShiftTab { forward } => self.shift_tab(id, forward),
+            ToDaemon::Close { what, ask } => self.close(id, what, ask),
             ToDaemon::SelectTabAt { index } => {
                 if let Some(tab) = self.workspace_tabs(self.client_workspace(id)).get(index) {
                     self.select_tab(id, *tab);

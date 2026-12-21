@@ -8,7 +8,7 @@ use anyhow::Context;
 use twyx_core::layout::{Axis, Cells, Layout, LeafId, Side};
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
-use twyx_protocol::client::{FromDaemon, Launch, PaneState, Place};
+use twyx_protocol::client::{Closing, FromDaemon, Launch, PaneState, Place};
 use twyx_protocol::holder::ToHolder;
 
 use crate::daemon::{Daemon, Pane, area_cells};
@@ -740,9 +740,200 @@ pub(crate) fn login_shell(launch: &Launch) -> bool {
     cfg!(target_os = "macos") && *launch == Launch::Shell
 }
 
+/// Moving tabs, and closing with a question first.
+impl Daemon {
+    /// Moves a tab to a position among its workspace's tabs; past the end
+    /// is the end. The order is the store's, so it outlives the daemon.
+    pub(crate) fn move_tab(&mut self, tab: u64, to: usize) {
+        let Some(workspace) = self.tab(tab).map(|entry| entry.workspace) else {
+            return;
+        };
+        let siblings = self.workspace_tabs(workspace);
+        let to = to.min(siblings.len().saturating_sub(1));
+        if siblings.get(to) == Some(&tab) {
+            return;
+        }
+        let Some(from) = self.tabs.iter().position(|(id, _)| *id == tab) else {
+            return;
+        };
+        let entry = self.tabs.remove(from);
+        let others: Vec<u64> = siblings.into_iter().filter(|id| *id != tab).collect();
+        let at = |id: u64, tabs: &[(u64, crate::daemon::Tab)]| {
+            tabs.iter().position(|(entry, _)| *entry == id)
+        };
+        let index = match others.get(to) {
+            Some(before) => at(*before, &self.tabs),
+            None => others
+                .last()
+                .and_then(|last| at(*last, &self.tabs))
+                .map(|last| last + 1),
+        }
+        .unwrap_or(from.min(self.tabs.len()));
+        self.tabs.insert(index, entry);
+        self.broadcast_workspace();
+    }
+
+    /// Moves the tab a client shows one place, wrapping at the ends.
+    pub(crate) fn shift_tab(&mut self, id: u64, forward: bool) {
+        let Some(tab) = self.client(id).and_then(|client| client.tab) else {
+            return;
+        };
+        let Some(workspace) = self.tab(tab).map(|entry| entry.workspace) else {
+            return;
+        };
+        let tabs = self.workspace_tabs(workspace);
+        let count = tabs.len();
+        let Some(at) = tabs.iter().position(|entry| *entry == tab) else {
+            return;
+        };
+        let to = if forward {
+            (at + 1) % count
+        } else {
+            (at + count - 1) % count
+        };
+        self.move_tab(tab, to);
+    }
+
+    /// Closes a leaf or a tab. With `ask`, a pane in it that runs a program
+    /// keeps it open, and the client is asked to confirm instead.
+    pub(crate) fn close(&mut self, id: u64, what: Closing, ask: bool) {
+        let (tab, leaf) = match what {
+            Closing::FocusedPane => match self.client_focus(id) {
+                Some((tab, leaf)) => (tab, Some(leaf)),
+                None => return,
+            },
+            Closing::FocusedTab => match self.client(id).and_then(|client| client.tab) {
+                Some(tab) => (tab, None),
+                None => return,
+            },
+            Closing::Leaf(leaf) => match self
+                .tabs
+                .iter()
+                .find(|(_, entry)| entry.layout.contains(leaf))
+            {
+                Some((tab, _)) => (*tab, Some(leaf)),
+                None => return,
+            },
+            Closing::Tab(tab) => (tab, None),
+        };
+        let Some(entry) = self.tab(tab) else {
+            return;
+        };
+        if ask {
+            let leaves = match leaf {
+                Some(leaf) => entry.layout.leaf(leaf).into_iter().collect(),
+                None => entry.layout.leaves(),
+            };
+            let mut programs: Vec<String> = Vec::new();
+            for program in leaves
+                .iter()
+                .filter_map(|leaf| leaf.terminal())
+                .filter_map(|pane| self.running_program(pane))
+            {
+                if !programs.contains(&program) {
+                    programs.push(program);
+                }
+            }
+            if !programs.is_empty() {
+                let what = match leaf {
+                    Some(leaf) => Closing::Leaf(leaf),
+                    None => Closing::Tab(tab),
+                };
+                self.reply(id, FromDaemon::ConfirmClose { what, programs });
+                return;
+            }
+        }
+        match leaf {
+            Some(leaf) => self.close_leaf(tab, leaf),
+            None => self.close_tab(tab),
+        }
+    }
+
+    /// What closing a pane would end, to ask about first: its agent
+    /// session's kind, else its foreground program when that is not a
+    /// shell. A pane started with a command runs it until it ends. `None`
+    /// for an ended pane, a shell at its prompt, or a shell whose
+    /// foreground process the daemon has not heard of.
+    pub(crate) fn running_program(&self, pane: PaneId) -> Option<String> {
+        let entry = self.panes.get(&pane)?;
+        if entry.state != PaneState::Running {
+            return None;
+        }
+        running(
+            &entry.launch,
+            entry.agent.foreground().map(|(_, name)| name),
+            entry
+                .agent
+                .session
+                .as_ref()
+                .map(|session| session.kind.as_str()),
+        )
+    }
+}
+
+/// Programs that are a shell at its prompt when they are a pane's
+/// foreground process.
+const SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "yash", "tcsh", "csh", "nu",
+    "elvish", "xonsh", "pwsh", "osh", "oil",
+];
+
+/// What runs in a running pane started with `launch`, whose foreground
+/// process is `foreground` and whose agent session is of kind `agent`.
+fn running(launch: &Launch, foreground: Option<&str>, agent: Option<&str>) -> Option<String> {
+    if let Some(kind) = agent {
+        return Some(kind.to_owned());
+    }
+    let shell = |name: &str| {
+        SHELLS.contains(&name)
+            || argv(&Launch::Shell)
+                .is_some_and(|shell| twyx_core::agent::process_name(&shell) == name)
+    };
+    match launch {
+        // The command is the pane: a shell running a script is busy too.
+        Launch::Command(command) => foreground
+            .map(str::to_owned)
+            .or_else(|| Some(twyx_core::agent::process_name(command)))
+            .filter(|name| !name.is_empty()),
+        Launch::Shell | Launch::Unknown => {
+            foreground.filter(|name| !shell(name)).map(str::to_owned)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pane_runs_a_program_unless_its_shell_is_at_the_prompt() {
+        let command = Launch::Command(vec!["/bin/sh".to_owned(), "-c".to_owned(), "x".to_owned()]);
+        // A shell at its prompt, or not heard from yet, runs nothing.
+        assert_eq!(running(&Launch::Shell, Some("zsh"), None), None);
+        assert_eq!(running(&Launch::Shell, Some("bash"), None), None);
+        assert_eq!(running(&Launch::Shell, None, None), None);
+        assert_eq!(running(&Launch::Unknown, Some("fish"), None), None);
+        // A program in the foreground, or an agent session, does.
+        assert_eq!(
+            running(&Launch::Shell, Some("nvim"), None),
+            Some("nvim".to_owned())
+        );
+        assert_eq!(
+            running(&Launch::Shell, Some("node"), Some("claude")),
+            Some("claude".to_owned())
+        );
+        assert_eq!(
+            running(&Launch::Shell, Some("zsh"), Some("codex")),
+            Some("codex".to_owned())
+        );
+        // A command pane runs its command, even a shell's script.
+        assert_eq!(running(&command, Some("sh"), None), Some("sh".to_owned()));
+        assert_eq!(running(&command, None, None), Some("sh".to_owned()));
+        assert_eq!(
+            running(&command, Some("cargo"), None),
+            Some("cargo".to_owned())
+        );
+    }
 
     #[test]
     fn only_a_shell_on_macos_is_a_login_shell() {

@@ -371,6 +371,12 @@ pub enum Command {
     /// Run the keymap's program at this index in a new pane; see
     /// [`Keymap::run`].
     Run(u16),
+    /// Move the shown tab one place left in the tab bar, wrapping at the
+    /// ends.
+    MoveTabLeft,
+    /// Move the shown tab one place right in the tab bar, wrapping at the
+    /// ends.
+    MoveTabRight,
 }
 
 const SIDES: [(Side, &str); 4] = [
@@ -453,6 +459,8 @@ impl Command {
             Command::GoToWorkspace(n) => format!("go-to-workspace-{n}"),
             // A program has no name of its own; the key sheet shows it.
             Command::Run(_) => "run".to_owned(),
+            Command::MoveTabLeft => "move-tab-left".to_owned(),
+            Command::MoveTabRight => "move-tab-right".to_owned(),
         }
     }
 
@@ -524,6 +532,7 @@ impl Command {
             Command::LastPane | Command::LastTab | Command::LastWorkspace => "last".to_owned(),
             Command::GoToWorkspace(_) => "workspace".to_owned(),
             Command::Run(_) => "run".to_owned(),
+            Command::MoveTabLeft | Command::MoveTabRight => "move".to_owned(),
         }
     }
 
@@ -624,6 +633,7 @@ impl Command {
         all.extend((1..=9).map(Command::GoToTab));
         all.extend([Command::LastPane, Command::LastTab, Command::LastWorkspace]);
         all.extend((1..=9).map(Command::GoToWorkspace));
+        all.extend([Command::MoveTabLeft, Command::MoveTabRight]);
         all.extend(MOTIONS.iter().map(|(motion, _)| Command::CopyMove(*motion)));
         all.extend([
             Command::CopySelect,
@@ -753,6 +763,7 @@ impl Default for Keymap {
         ];
         tab.extend((1..=9).map(|n| key(char::from(b'0' + n), C::GoToTab(n))));
         tab.push((Chord::plain(Key::Tab), C::LastTab));
+        tab.extend([key('H', C::MoveTabLeft), key('L', C::MoveTabRight)]);
 
         let mut floating = vec![key('n', C::NewFloating), key('f', C::ToggleFloating)];
         floating.extend(arrows(C::MoveFloating));

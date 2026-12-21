@@ -274,6 +274,11 @@ pub struct Terminal {
     review_wheel: f32,
     /// Wheel travel over a pane not yet a whole line.
     pane_wheel: f32,
+    /// Wheel travel over the tab bar not yet a whole tab.
+    tab_wheel: f32,
+    /// The tab a drag along the tab bar holds, the pointer's last x, and
+    /// whether the user heard that the daemon cannot move tabs.
+    tab_drag: Option<(u64, f32, bool)>,
     highlighter: Highlighter,
     /// The unread count the Dock badge shows.
     badge: usize,
@@ -386,6 +391,8 @@ impl Terminal {
             pictures: HashMap::new(),
             review_wheel: 0.0,
             pane_wheel: 0.0,
+            tab_wheel: 0.0,
+            tab_drag: None,
             highlighter: Highlighter::default(),
             badge: 0,
             colours_sent: None,
@@ -1141,6 +1148,12 @@ impl Terminal {
                 };
                 if let Some(request) = request {
                     self.request(request);
+                } else {
+                    let mut shared = self.shared();
+                    if let Some(note) = twyx_protocol::client::too_old(command, shared.minor) {
+                        shared.workspaces.message = Some(note.to_owned());
+                        cx.notify();
+                    }
                 }
             }
         }
@@ -1988,7 +2001,8 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::CheckEnded(_)
         | FromDaemon::Files(_)
         | FromDaemon::LoopStarted { .. }
-        | FromDaemon::Shipped(_)) => return Some(state.workspaces.answer(&answer)),
+        | FromDaemon::Shipped(_)
+        | FromDaemon::ConfirmClose { .. }) => return Some(state.workspaces.answer(&answer)),
         FromDaemon::Found(found) => state.found.push(found),
         FromDaemon::Notify {
             title,

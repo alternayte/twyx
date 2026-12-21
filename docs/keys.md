@@ -25,6 +25,16 @@ These are all the keys twyx can take from a pane: the prefix, the keys below onc
 
 A key twyx takes is twyx's until you let it go. Its release never reaches the pane, and a key held in a sticky mode, such as `h` in resize mode or `j` in copy mode, repeats. Holding the prefix, or a key that ran a command and left the mode, does nothing more once the key repeats, with one exception: most terminals send the first repeat after a pause, as a second press, so that one still counts. Holding the prefix therefore sends it to the pane once, as pressing it twice does, and leaves command mode open.
 
+## Tabs, zoom, resize and closing
+
+`move-tab-left` and `move-tab-right` (`ctrl-g t H` and `L`) move the tab you are on one place along the tab bar, from one end to the other at the ends. The tab order is kept when the daemon restarts. With a daemon from before twyx 0.3.0 they do nothing, and the status bar says to restart it.
+
+A tab whose pane is zoomed (`toggle-zoom`) has `Z` after its name in the tab bar, and in the TUI the zoomed pane's frame says `zoomed`.
+
+Resize mode grows the focused pane toward the side of the key. A pane at that edge of the tab, with no pane beyond it, shrinks instead: its rule on the other side moves toward the edge, as in tmux and Zellij.
+
+`close-pane` and `close-tab` ask first, `Close the pane running nvim?`, when a pane they would close runs a program: its foreground process is not its shell, it runs an agent session, or it was started with a command that still runs. `y` closes it, and `n` or `esc` keeps it. A shell at its prompt, and a pane whose program ended, close at once. A daemon from before twyx 0.3.0 closes at once, as it did.
+
 ## Keys in the TUI
 
 The TUI asks your terminal for the kitty keyboard protocol when it has one, with disambiguated keys and the shifted key of each chord: `ctrl-i` and `tab`, `esc` and `alt` chords arrive as different keys, `alt-shift-.` reaches a shell as `alt->`, and the terminal sends no key releases. A program in a pane that asks the kitty protocol for releases or repeats therefore gets presses only, and a held key as more presses.
@@ -40,6 +50,8 @@ A paste reaches a pane as text, never as keys, in both clients: every control ch
 ### The mouse
 
 A click on a pane focuses it. A drag on a rule between panes resizes them.
+
+A click on a tab in the tab bar shows it. When the tabs do not all fit, the bar shows the tab you are on and as many of its neighbours as fit, and counts the rest at each end as `+3`; a click on a count shows the nearest tab it hides. The wheel over the tab bar shows the previous or the next tab, and stops at the first and the last. A tab dragged along the bar moves to the place of the tab the pointer goes over, so you can put the tabs in any order; the desktop app's tab bar takes the same click, wheel and drag. Moving a tab needs a daemon from twyx 0.3.0 or later: with an older one, the status bar says to restart it.
 
 The wheel goes to the pane under the pointer, whether it has the focus or not, and leaves the focus where it is. Over a shell or any program on the main screen, the wheel scrolls the pane back through its history, three lines a notch (`[mouse] scroll-lines` in the [config](config.md#mouse) changes that). No mode opens and the status bar does not change. The pane's frame shows how far it is scrolled, as `[lines up/lines of history]`. Output that arrives meanwhile does not pull the pane down. The wheel down brings it back, and does nothing at the bottom. A key typed or a paste into the pane brings it back to the bottom at once and reaches the program; a focus change does not, nor does what a script sends with `twyx pane send`. A pane whose program ended shows its live screen last, and the wheel does nothing over a pane whose holder is gone.
 
@@ -253,6 +265,8 @@ The new pane takes the focus, and the mode closes. When the program ends, its pa
 | `8` | `go-to-tab-8` |
 | `9` | `go-to-tab-9` |
 | `tab` | `last-tab` |
+| `H` | `move-tab-left` |
+| `L` | `move-tab-right` |
 
 ### resize
 
