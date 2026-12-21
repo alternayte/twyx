@@ -492,6 +492,7 @@ fn a_ctrl_click_on_a_printed_path_opens_neovim_at_its_line() {
     let sub = sandbox.root.join("sub/src");
     std::fs::create_dir_all(&sub).expect("create the directory");
     std::fs::write(sub.join("x.rs"), "one\ntwo\nthree\nfour\n").expect("write the file");
+    let sub = std::fs::canonicalize(&sub).expect("the directory's real path");
     outer.send(
         b"cd sub; printf '\\033[H\\033[2J'; printf 'error at (%s), see %s\\n' src/x.rs:3 src/nope.rs:9\r",
     );
@@ -536,8 +537,14 @@ fn a_ctrl_click_on_a_printed_path_opens_neovim_at_its_line() {
             .output()
             .expect("ask Neovim");
         let answer = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if let Some(name) = answer.strip_prefix(&format!("{}/", sub.display())) {
-            editing = name.to_owned();
+        // Compared as real paths: on macOS the temporary directory is
+        // behind a symbolic link, and Neovim names the file by its target.
+        if let Some((path, line)) = answer.rsplit_once(':')
+            && let Ok(path) = std::fs::canonicalize(path)
+            && path.parent() == Some(sub.as_path())
+            && let Some(name) = path.file_name()
+        {
+            editing = format!("{}:{line}", name.to_string_lossy());
         }
     }
     outer.signal(rustix::process::Signal::TERM);
