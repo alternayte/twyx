@@ -162,6 +162,31 @@ pub fn daemon(binary: &Path) -> Command {
     }
 }
 
+/// Whether the daemon's systemd unit is still loaded. A new daemon cannot
+/// start under the unit's name until systemd has let go of the last one;
+/// `--collect` makes that happen as soon as it exits. Without systemd
+/// there is no unit.
+pub fn daemon_unit_loaded() -> bool {
+    if systemd_run().is_none() {
+        return false;
+    }
+    let Some(systemctl) = find(OsStr::new("systemctl")) else {
+        return false;
+    };
+    Command::new(systemctl)
+        .args([
+            "--user",
+            "show",
+            "--property=LoadState",
+            "--value",
+            "twyx-daemon.service",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "loaded")
+}
+
 /// The command that starts a holder for `pane` from `binary`; the caller
 /// adds the holder's arguments.
 pub fn holder(binary: &Path, pane: &str) -> Command {

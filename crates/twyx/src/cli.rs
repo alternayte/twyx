@@ -515,6 +515,9 @@ fn in_pane_of(
         )
 }
 
+/// How long `twyx daemon stop` waits for the daemon to exit.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn daemon(command: DaemonCommand) -> Result<()> {
     let paths = Paths::discover()?;
     match command {
@@ -534,8 +537,11 @@ fn daemon(command: DaemonCommand) -> Result<()> {
         }
         DaemonCommand::Stop { json } => {
             if twyx_protocol::peer::dial(&paths.socket()).is_ok() {
-                match client::connect(&paths.socket(), 80, 24, false, None) {
-                    Ok(mut connection) => connection.send(&ToDaemon::Shutdown)?,
+                let pid = match client::connect(&paths.socket(), 80, 24, false, None) {
+                    Ok(mut connection) => {
+                        connection.send(&ToDaemon::Shutdown)?;
+                        connection.hello.pid
+                    }
                     // A daemon of another major still says who it is.
                     Err(error) => match error.downcast_ref::<client::Unsupported>() {
                         Some(unsupported) => {
@@ -545,9 +551,18 @@ fn daemon(command: DaemonCommand) -> Result<()> {
                                 rustix::process::kill_process(pid, rustix::process::Signal::TERM)
                                     .context("stop the daemon")?;
                             }
+                            unsupported.pid
                         }
                         None => return Err(error),
                     },
+                };
+                // The next `twyx` must start a new daemon, not reach this
+                // one as it ends. Panes keep running and are not waited for.
+                if let Err(left) = client::wait_gone(&paths, STOP_WAIT) {
+                    bail!(
+                        "the daemon, pid {pid}, has not gone {} seconds after it was asked to stop: {left}; `kill {pid}` ends it, and the panes keep running",
+                        STOP_WAIT.as_secs()
+                    );
                 }
             }
             done(json, "daemon stopped")

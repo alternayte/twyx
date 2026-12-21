@@ -1806,3 +1806,76 @@ fn the_wheel_and_keys_for_a_pane_in_another_tab_reach_nothing() {
     first.wait_for_text(hidden, "z");
     assert!(!first.text(hidden).contains('y'), "{}", first.text(hidden));
 }
+
+#[test]
+fn daemon_stop_returns_once_the_daemon_is_gone_so_the_next_start_is_a_new_one() {
+    let mut sandbox = Sandbox::new("stopstart");
+    sandbox.start();
+    let old = sandbox.daemon.as_ref().expect("a daemon").id();
+    // A pane, so the daemon has something to do as it stops; it keeps
+    // running past the daemon.
+    let mut client = sandbox.connect(80, 24);
+    new_pane(&mut client, &sandbox.cwd(), "sleep 30");
+    client.wait_for_pane();
+    drop(client);
+
+    let stopped = sandbox
+        .command(&["daemon", "stop"])
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run daemon stop");
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    // The old daemon is gone the moment the command returns: its socket does
+    // not answer and its lock is free.
+    assert!(
+        std::os::unix::net::UnixStream::connect(sandbox.socket()).is_err(),
+        "the old daemon still answers"
+    );
+    let lock = std::fs::File::open(sandbox.root.join("run/twyx/twyx.lock")).expect("the lock");
+    assert!(
+        lock.try_lock().is_ok(),
+        "the old daemon still holds its lock"
+    );
+    drop(lock);
+
+    let started = sandbox
+        .command(&["daemon", "start", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run daemon start");
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let shown: serde_json::Value =
+        serde_json::from_slice(&started.stdout).expect("daemon start --json");
+    let new = shown["pid"].as_u64().expect("a pid");
+    let mut daemon = sandbox.daemon.take().expect("the old daemon");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while daemon.try_wait().expect("wait for the daemon").is_none() {
+        assert!(Instant::now() < deadline, "the old daemon is still running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // The new daemon adopts the pane, and stops the same way.
+    let mut client = sandbox.connect(80, 24);
+    client.wait_for_pane();
+    drop(client);
+    let stopped = sandbox
+        .command(&["daemon", "stop"])
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run daemon stop");
+    assert_ne!(new, u64::from(old), "the next start reached the old daemon");
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+}

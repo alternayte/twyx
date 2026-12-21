@@ -228,19 +228,54 @@ pub fn attach_api(paths: &twyx_core::paths::Paths) -> Result<crate::api::Client>
 
 /// Waits for a daemon to go, and ends it if it does not go by itself.
 fn stop(paths: &twyx_core::paths::Paths, pid: u32) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while crate::peer::dial(&paths.socket()).is_ok() {
+    if wait_gone(paths, Duration::from_secs(2)).is_ok() {
+        return Ok(());
+    }
+    if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    }
+    // A daemon that was killed leaves its socket; the next one replaces it.
+    let _ = wait_gone(paths, Duration::from_secs(2));
+    Ok(())
+}
+
+/// Waits at most `limit` for the daemon to be gone: its socket does not
+/// answer, it no longer holds its lock, and under systemd its unit is gone,
+/// so a daemon started next finds nothing of it. Holders are not waited
+/// for; they outlive the daemon. The error says what is left.
+pub fn wait_gone(paths: &twyx_core::paths::Paths, limit: Duration) -> Result<()> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let left = if crate::peer::dial(&paths.socket()).is_ok() {
+            Some("it still answers on its socket")
+        } else if !lock_free(&paths.daemon_lock()) {
+            Some("it still holds its lock")
+        } else if twyx_core::launch::daemon_unit_loaded() {
+            Some("its systemd unit twyx-daemon is still loaded")
+        } else {
+            None
+        };
+        let Some(left) = left else {
+            return Ok(());
+        };
         if Instant::now() >= deadline {
-            if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-            }
-            std::thread::sleep(Duration::from_millis(200));
-            break;
+            bail!("{left}");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    // A daemon that was killed leaves its socket; the next one replaces it.
-    Ok(())
+}
+
+/// Whether no daemon holds the lock at `path`. The lock is taken shared
+/// and let go at once, so a daemon starting meanwhile is refused for only
+/// that moment.
+fn lock_free(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return true;
+    };
+    !matches!(
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockShared),
+        Err(rustix::io::Errno::WOULDBLOCK)
+    )
 }
 
 pub fn ensure_daemon(paths: &twyx_core::paths::Paths) -> Result<()> {
