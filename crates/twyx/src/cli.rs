@@ -566,12 +566,27 @@ fn daemon(command: DaemonCommand) -> Result<()> {
             Ok(())
         }
         DaemonCommand::Status { json } => {
-            // A bad config falls back to the defaults; say so here.
-            let config = twyx_core::config::load(&paths.config.join("config.toml"))
-                .err()
-                .map(|error| error.to_string());
-            if let (false, Some(error)) = (json, &config) {
-                say!("config: {error}; the defaults apply");
+            // A bad config falls back to the defaults, and a bad binding is
+            // skipped; say so here, every one in full.
+            let (config, warnings) =
+                match twyx_core::config::load(&paths.config.join("config.toml")) {
+                    Ok(config) => (
+                        None,
+                        config
+                            .warnings
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>(),
+                    ),
+                    Err(error) => (Some(error.to_string()), Vec::new()),
+                };
+            if !json {
+                if let Some(error) = &config {
+                    say!("config: {error}; the defaults apply");
+                }
+                for warning in &warnings {
+                    say!("config: {warning}");
+                }
             }
             match client::connect(&paths.socket(), 80, 24, false, None) {
                 Ok(connection) => {
@@ -584,6 +599,7 @@ fn daemon(command: DaemonCommand) -> Result<()> {
                             "panes": hello.panes.len(),
                             "legacy": hello.legacy,
                             "config_error": config,
+                            "config_warnings": warnings,
                             "log": paths.daemon_log(),
                         }));
                     }

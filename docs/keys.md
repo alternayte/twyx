@@ -54,7 +54,17 @@ s = "none"
 
 A key is a character (`h`, `H`, `|`), a name (`enter`, `tab`, `esc`, `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `f1` to `f35`), and any of `ctrl-`, `alt-` and `shift-` before it. A shifted character is its own key: write `H`, not `shift-h`.
 
-You cannot bind the prefix or `esc` in a mode, nor `ctrl-[`, which is `esc`. A wrong key, command or section stops twyx at start. The error gives the file, the line and the reason.
+The tables are `[keys.command]`, `[keys.pane]`, `[keys.tab]`, `[keys.resize]`, `[keys.move]`, `[keys.floating]`, `[keys.copy]` and `[keys.workspace]`, one per mode below. Copy mode has its own commands, the ones that start with `copy-`: `[keys.copy]` takes only those, and no other mode takes them.
+
+```toml
+[keys.copy]
+e = "copy-word-forward"
+N = "none"
+```
+
+You cannot bind the prefix or `esc` in a mode, nor `ctrl-[`, which is `esc`.
+
+A binding with a wrong key or command, or one twyx cannot make, is skipped: that key keeps its default, and every other setting in the file applies. The status bar names the first skipped binding with its line and the reason, and `twyx daemon status` lists them all. A wrong prefix is skipped the same way, and the prefix stays `ctrl-g`. Any other error, such as a table that is not a mode or a file that is not TOML, gives the defaults for the whole file; see [config](config.md).
 
 ## Default bindings
 

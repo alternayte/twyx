@@ -34,6 +34,9 @@ pub struct Config {
     pub osc52: Osc52,
     /// `[mouse] scroll-lines`: the lines one notch of the wheel scrolls.
     pub scroll_lines: u16,
+    /// The bindings in `[keys]` that were skipped, each with its line and
+    /// why. The rest of the file applies.
+    pub warnings: Vec<ConfigError>,
 }
 
 /// The lines one notch of the wheel scrolls by default, as in most
@@ -115,7 +118,20 @@ impl Default for Config {
             checks: Vec::new(),
             osc52: Osc52::default(),
             scroll_lines: SCROLL_LINES,
+            warnings: Vec::new(),
         }
+    }
+}
+
+impl Config {
+    /// The status bar's word on the skipped bindings: the first, and how
+    /// many more there are.
+    pub fn notice(&self) -> Option<String> {
+        let first = self.warnings.first()?.brief();
+        Some(match self.warnings.len() - 1 {
+            0 => first,
+            more => format!("{first} (and {more} more)"),
+        })
     }
 }
 
@@ -169,7 +185,7 @@ impl ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-type Bindings = BTreeMap<Spanned<String>, Spanned<String>>;
+type Bindings = BTreeMap<Spanned<String>, Spanned<toml::Value>>;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -239,7 +255,7 @@ struct RawTheme {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawKeys {
-    prefix: Option<Spanned<String>>,
+    prefix: Option<Spanned<toml::Value>>,
     command: Option<Bindings>,
     pane: Option<Bindings>,
     tab: Option<Bindings>,
@@ -248,6 +264,7 @@ struct RawKeys {
     move_: Option<Bindings>,
     floating: Option<Bindings>,
     workspace: Option<Bindings>,
+    copy: Option<Bindings>,
 }
 
 /// Reads the config file. A missing file is the defaults.
@@ -406,62 +423,10 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
             }
         },
     };
-    let mut keymap = Keymap::default();
-    let Some(keys) = raw.keys else {
-        return Ok(Config {
-            keymap,
-            theme,
-            history,
-            worktree_location,
-            branch_prefix,
-            default_agent,
-            notifications,
-            checks,
-            osc52,
-            scroll_lines,
-        });
+    let (keymap, warnings) = match raw.keys {
+        Some(keys) => read_keys(keys, &fail),
+        None => (Keymap::default(), Vec::new()),
     };
-    if let Some(prefix) = keys.prefix {
-        keymap.prefix = prefix
-            .get_ref()
-            .parse::<Chord>()
-            .map_err(|reason| fail(Some(prefix.span()), reason))?
-            .as_taken();
-    }
-    let modes = [
-        (Mode::Command, keys.command),
-        (Mode::Pane, keys.pane),
-        (Mode::Tab, keys.tab),
-        (Mode::Resize, keys.resize),
-        (Mode::Move, keys.move_),
-        (Mode::Floating, keys.floating),
-        (Mode::Workspace, keys.workspace),
-    ];
-    for (mode, bindings) in modes {
-        for (key, command) in bindings.unwrap_or_default() {
-            // A table key carries no span of its own; its value is on its line.
-            let line = Some(command.span());
-            let chord = key
-                .get_ref()
-                .parse::<Chord>()
-                .map_err(|reason| fail(line.clone(), reason))?
-                .as_taken();
-            if chord == keymap.prefix || chord == Chord::plain(crate::keys::Key::Escape) {
-                return Err(fail(
-                    line,
-                    format!("{chord} is taken: the prefix and esc leave every mode"),
-                ));
-            }
-            let command = match command.get_ref().as_str() {
-                "none" => None,
-                name => Some(
-                    name.parse::<Command>()
-                        .map_err(|reason| fail(Some(command.span()), reason))?,
-                ),
-            };
-            keymap.bind(mode, chord, command);
-        }
-    }
     Ok(Config {
         keymap,
         theme,
@@ -473,7 +438,106 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         checks,
         osc52,
         scroll_lines,
+        warnings,
     })
+}
+
+/// `[keys]` over the default keymap. A binding that cannot apply, for a
+/// wrong key or command or a key twyx keeps, is skipped with a warning, and
+/// the key keeps its default.
+fn read_keys(
+    keys: RawKeys,
+    fail: &impl Fn(Option<std::ops::Range<usize>>, String) -> ConfigError,
+) -> (Keymap, Vec<ConfigError>) {
+    let mut keymap = Keymap::default();
+    let mut warnings = Vec::new();
+    let text = |value: &toml::Value| match value {
+        toml::Value::String(text) => format!("{text:?}"),
+        other => other.to_string(),
+    };
+    if let Some(prefix) = keys.prefix {
+        let parsed = match prefix.get_ref() {
+            toml::Value::String(name) => name.parse::<Chord>(),
+            other => Err(format!("{other} is not a key")),
+        };
+        match parsed {
+            Ok(chord) => keymap.prefix = chord.as_taken(),
+            Err(reason) => warnings.push(fail(
+                Some(prefix.span()),
+                format!(
+                    "[keys] prefix = {} skipped: {reason}; the prefix stays {}",
+                    text(prefix.get_ref()),
+                    keymap.prefix
+                ),
+            )),
+        }
+    }
+    let modes = [
+        (Mode::Command, keys.command),
+        (Mode::Pane, keys.pane),
+        (Mode::Tab, keys.tab),
+        (Mode::Resize, keys.resize),
+        (Mode::Move, keys.move_),
+        (Mode::Floating, keys.floating),
+        (Mode::Copy, keys.copy),
+        (Mode::Workspace, keys.workspace),
+    ];
+    for (mode, bindings) in modes {
+        for (key, command) in bindings.unwrap_or_default() {
+            // A table key carries no span of its own; its value is on its line.
+            let line = Some(command.span());
+            let skip = |reason: String| {
+                fail(
+                    line.clone(),
+                    format!(
+                        "[keys.{}] {:?} = {} skipped: {reason}",
+                        mode.name(),
+                        key.get_ref(),
+                        text(command.get_ref())
+                    ),
+                )
+            };
+            match binding(&keymap, mode, key.get_ref(), command.get_ref()) {
+                Ok((chord, command)) => keymap.bind(mode, chord, command),
+                Err(reason) => warnings.push(skip(reason)),
+            }
+        }
+    }
+    // A table's keys come sorted by name; the warnings go in file order.
+    warnings.sort_by_key(|warning| warning.line);
+    (keymap, warnings)
+}
+
+/// One binding of `[keys.<mode>]`, checked: the chord and the command, or
+/// `None` for `none`.
+fn binding(
+    keymap: &Keymap,
+    mode: Mode,
+    key: &str,
+    command: &toml::Value,
+) -> Result<(Chord, Option<Command>), String> {
+    let chord = key.parse::<Chord>()?.as_taken();
+    if chord == keymap.prefix || chord == Chord::plain(crate::keys::Key::Escape) {
+        return Err(format!(
+            "{chord} is taken: the prefix and esc leave every mode"
+        ));
+    }
+    let toml::Value::String(name) = command else {
+        return Err(format!("{command} is not a command"));
+    };
+    if name == "none" {
+        return Ok((chord, None));
+    }
+    let command = name.parse::<Command>()?;
+    // Copy mode moves the copy cursor in the pane's holder: its commands
+    // work there alone, and only they do.
+    match (mode == Mode::Copy, command.is_copy()) {
+        (true, false) => Err(format!(
+            "{name:?} is not a copy mode command; they start with copy-"
+        )),
+        (false, true) => Err(format!("{name:?} works only in [keys.copy]")),
+        _ => Ok((chord, Some(command))),
+    }
 }
 
 /// Notices when `config.toml` changes, by its modification time, at most
@@ -524,6 +588,12 @@ mod tests {
         parse(Path::new("config.toml"), text)
     }
 
+    fn press_all(keymap: &mut Keymap, keys: &[&str]) -> Vec<Outcome> {
+        keys.iter()
+            .map(|key| keymap.press(key.parse().expect("a key")))
+            .collect()
+    }
+
     #[test]
     fn bindings_replace_and_unbind_defaults_in_their_mode() {
         let mut keymap =
@@ -548,18 +618,6 @@ mod tests {
 
     #[test]
     fn errors_name_the_line_and_the_reason() {
-        let error = read("[keys]\n\n[keys.tab]\nn = \"new-tab\"\nq = \"quit-everything\"\n")
-            .expect_err("an unknown command");
-        assert_eq!(
-            error.to_string(),
-            "config.toml:5: \"quit-everything\" is not a command"
-        );
-        let error = read("[keys]\nprefix = \"hyper-x\"\n").expect_err("a bad key");
-        assert_eq!(error.line, 2);
-        let error = read("[keys.pane]\nesc = \"close-pane\"\n").expect_err("esc is taken");
-        assert_eq!(error.line, 2);
-        let error = read("[keys.pane]\n\"ctrl-[\" = \"close-pane\"\n").expect_err("ctrl-[ is esc");
-        assert_eq!(error.line, 2);
         let error = read("[themes]\nname = \"x\"\n").expect_err("an unknown section");
         assert_eq!(error.line, 1);
         assert!(error.reason.contains("themes"), "{}", error.reason);
@@ -576,6 +634,170 @@ mod tests {
         assert_eq!(error.line, 2);
         let error = read("[notifications]\n\nfailed = \"loud\"\n").expect_err("an unknown notice");
         assert_eq!(error.line, 3);
+    }
+
+    #[test]
+    fn a_bad_binding_is_skipped_and_the_rest_of_the_file_applies() {
+        let config = read(concat!(
+            "[keys]\n",
+            "\n",
+            "[keys.tab]\n",
+            "n = \"new-tab\"\n",
+            "q = \"quit-everything\"\n",
+            "x = \"rename-tab\"\n",
+            "\n",
+            "[keys.pane]\n",
+            "\"hyper-x\" = \"close-pane\"\n",
+            "esc = \"close-pane\"\n",
+            "\"ctrl-[\" = \"close-pane\"\n",
+            "\"ctrl-g\" = \"close-pane\"\n",
+            "v = 3\n",
+            "r = \"none\"\n",
+            "\n",
+            "[theme]\n",
+            "variant = \"light\"\n",
+        ))
+        .expect("a config with warnings");
+        let lines: Vec<usize> = config.warnings.iter().map(|warning| warning.line).collect();
+        assert_eq!(lines, [5, 9, 10, 11, 12, 13]);
+        assert_eq!(
+            config.warnings[0].to_string(),
+            "config.toml:5: [keys.tab] \"q\" = \"quit-everything\" skipped: \
+             \"quit-everything\" is not a command"
+        );
+        assert!(
+            config.warnings[1]
+                .reason
+                .contains("\"hyper-x\" is not a key"),
+            "{}",
+            config.warnings[1]
+        );
+        assert!(config.warnings[2].reason.contains("is taken"));
+        assert!(config.warnings[4].reason.contains("is taken"));
+        assert!(config.warnings[5].reason.contains("3 is not a command"));
+        assert_eq!(
+            config.notice().as_deref(),
+            Some(
+                "config.toml:5: [keys.tab] \"q\" = \"quit-everything\" skipped: \
+                 \"quit-everything\" is not a command (and 5 more)"
+            )
+        );
+        // The good bindings and the other sections apply.
+        assert_eq!(config.theme.variant, Some(Variant::Light));
+        let mut keymap = config.keymap;
+        let tab = keymap.bindings(Mode::Tab);
+        assert!(tab.contains(&(Chord::plain(Key::Char('x')), Command::RenameTab)));
+        assert!(
+            !tab.iter()
+                .any(|(chord, _)| *chord == Chord::plain(Key::Char('q')))
+        );
+        let pane = keymap.bindings(Mode::Pane);
+        assert!(
+            !pane
+                .iter()
+                .any(|(chord, _)| *chord == Chord::plain(Key::Char('r')))
+        );
+        assert!(
+            !pane
+                .iter()
+                .any(|(chord, _)| *chord == Chord::plain(Key::Char('v')))
+        );
+        // The prefix and esc still work as they did.
+        assert_eq!(
+            press_all(&mut keymap, &["ctrl-g", "p", "esc"]),
+            [Outcome::Consumed, Outcome::Consumed, Outcome::Consumed]
+        );
+        assert_eq!(keymap.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn a_bad_prefix_keeps_the_default_prefix() {
+        let config = read("[keys]\nprefix = \"hyper-x\"\n\n[keys.pane]\nv = \"split-right\"\n")
+            .expect("a config with a warning");
+        assert_eq!(config.warnings.len(), 1);
+        assert_eq!(config.warnings[0].line, 2);
+        assert!(
+            config.warnings[0]
+                .reason
+                .contains("the prefix stays ctrl-g"),
+            "{}",
+            config.warnings[0]
+        );
+        assert_eq!(config.keymap.prefix, Chord::ctrl(Key::Char('g')));
+        assert!(
+            config
+                .keymap
+                .bindings(Mode::Pane)
+                .contains(&(Chord::plain(Key::Char('v')), Command::SplitRight))
+        );
+    }
+
+    #[test]
+    fn copy_mode_keys_bind_and_unbind_from_the_file() {
+        let config = read(concat!(
+            "[keys.copy]\n",
+            "Y = \"copy-yank\"\n",
+            "e = \"copy-word-forward\"\n",
+            "N = \"none\"\n",
+            "x = \"close-pane\"\n",
+            "\n",
+            "[keys.pane]\n",
+            "y = \"copy-yank\"\n",
+        ))
+        .expect("a config");
+        let copy = config.keymap.bindings(Mode::Copy);
+        assert!(copy.contains(&(Chord::plain(Key::Char('Y')), Command::CopyYank)));
+        assert!(copy.contains(&(
+            Chord::plain(Key::Char('e')),
+            Command::CopyMove(crate::keys::CopyMotion::WordForward)
+        )));
+        assert!(
+            !copy
+                .iter()
+                .any(|(chord, _)| *chord == Chord::plain(Key::Char('N')))
+        );
+        // The other copy keys keep their defaults.
+        assert!(copy.contains(&(Chord::plain(Key::Char('y')), Command::CopyYank)));
+        // Copy mode takes only its own commands, and they work nowhere else.
+        let lines: Vec<usize> = config.warnings.iter().map(|warning| warning.line).collect();
+        assert_eq!(lines, [5, 8]);
+        assert!(
+            config.warnings[0]
+                .reason
+                .contains("not a copy mode command")
+        );
+        assert!(config.warnings[1].reason.contains("only in [keys.copy]"));
+        assert!(
+            !copy
+                .iter()
+                .any(|(chord, _)| *chord == Chord::plain(Key::Char('x')))
+        );
+        assert!(
+            !config
+                .keymap
+                .bindings(Mode::Pane)
+                .iter()
+                .any(|(chord, _)| *chord == Chord::plain(Key::Char('y')))
+        );
+    }
+
+    #[test]
+    fn every_copy_command_the_key_sheet_names_reads_back() {
+        for (chord, command) in Keymap::default().bindings(Mode::Copy) {
+            let config = read(&format!(
+                "[keys.copy]\n\"{chord}\" = \"{}\"\n",
+                command.name()
+            ))
+            .expect("a config");
+            assert_eq!(config.warnings, [], "{chord} {}", command.name());
+            assert_eq!(config.keymap, Keymap::default());
+        }
+    }
+
+    #[test]
+    fn an_unknown_mode_table_is_still_an_error() {
+        let error = read("[keys.normal]\nh = \"focus-left\"\n").expect_err("no such mode");
+        assert!(error.reason.contains("normal"), "{}", error.reason);
     }
 
     #[test]

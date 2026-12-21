@@ -2,7 +2,9 @@
 
 twyx reads `~/.config/twyx/config.toml`, or `$XDG_CONFIG_HOME/twyx/config.toml` when that is set. A missing file means the defaults.
 
-The TUI and the desktop app check the file once a second. A change takes effect at once. A file with an error keeps the last good config, and the status bar shows the error. At start, a file with an error gives the defaults, and the status bar shows the error. Every error gives the file, the line and the reason.
+The TUI and the desktop app check the file once a second. A change takes effect at once. A file with an error keeps the last good config, and the status bar shows the error. At start, a file with an error gives the defaults, and the status bar shows the error. Every error gives the file, the line and the reason, and `twyx daemon status` shows it too.
+
+A wrong binding in `[keys]` is not such an error: twyx skips that one binding, the key keeps its default, and the rest of the file applies. The status bar names the skipped binding. See [keys](keys.md#change-a-key).
 
 ## `[keys]`
 

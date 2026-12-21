@@ -592,10 +592,10 @@ impl Terminal {
         };
         match reloaded {
             Ok(config) => {
+                self.config_error = config.notice();
                 self.keymap = config.keymap;
                 self.theme = config.theme;
                 self.default_agent = config.default_agent;
-                self.config_error = None;
             }
             Err(error) => self.config_error = Some(error.brief()),
         }

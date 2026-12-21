@@ -466,6 +466,21 @@ impl Command {
         )
     }
 
+    /// Whether the command acts in copy mode, on the copy cursor: the
+    /// commands of `[keys.copy]`.
+    pub fn is_copy(self) -> bool {
+        matches!(
+            self,
+            Command::CopyMove(_)
+                | Command::CopySelect
+                | Command::CopySelectLine
+                | Command::CopyYank
+                | Command::CopySearch
+                | Command::CopyNext
+                | Command::CopyPrevious
+        )
+    }
+
     /// Every command, in the order the palette lists them.
     pub fn every() -> Vec<Command> {
         let mut all = vec![

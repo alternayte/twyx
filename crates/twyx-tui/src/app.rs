@@ -44,8 +44,13 @@ pub fn attach(paths: &twyx_core::paths::Paths, workspace: Option<u64>) -> Result
     let config_file = paths.config.join("config.toml");
     // A bad config must not keep the user from their panes: the defaults
     // apply, and the status bar shows the error until a reload fixes it.
+    // A file whose only faults are bindings applies without them, and the
+    // status bar names the first skipped binding.
     let (config, config_error) = match twyx_core::config::load(&config_file) {
-        Ok(config) => (config, None),
+        Ok(config) => {
+            let notice = config.notice();
+            (config, notice)
+        }
         Err(error) => (Config::default(), Some(error.brief())),
     };
     let (cols, rows) = clamp_size(crossterm::terminal::size().context("read the terminal size")?);
@@ -845,11 +850,11 @@ fn run(
         if let Some(reloaded) = watch.poll() {
             match reloaded {
                 Ok(config) => {
+                    notice = config.notice();
                     keymap = config.keymap;
                     mouse.notch = config.scroll_lines;
                     screen.retheme(config.theme);
                     screen.emitter.invalidate();
-                    notice = None;
                 }
                 // A bad file keeps the last good config.
                 Err(error) => notice = Some(error.brief()),

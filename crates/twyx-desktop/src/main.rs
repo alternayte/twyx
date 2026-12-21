@@ -28,7 +28,8 @@ fn main() {
         return;
     }
     // A bad config starts the window on the defaults, with the error in
-    // the status bar until the file is fixed.
+    // the status bar until the file is fixed. Skipped bindings show there
+    // too, while the rest of the file applies.
     let paths = twyx_core::paths::Paths::discover();
     let file = paths
         .as_ref()
@@ -36,7 +37,10 @@ fn main() {
         .map(|paths| paths.config.join("config.toml"));
     let (config, error) = match &file {
         Some(file) => match twyx_core::config::load(file) {
-            Ok(config) => (config, None),
+            Ok(config) => {
+                let notice = config.notice();
+                (config, notice)
+            }
             Err(error) => (twyx_core::config::Config::default(), Some(error.brief())),
         },
         None => (twyx_core::config::Config::default(), None),
