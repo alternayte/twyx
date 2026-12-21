@@ -2,7 +2,7 @@
 //! the daemon keeps current, the workspace mode cursor, and the requests,
 //! dialogs and answers of the worktree actions.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use twyx_core::keys::Command;
 use twyx_core::layout::LeafId;
@@ -35,6 +35,8 @@ pub struct Workspaces {
     pub overview: Option<Overview>,
     /// The inbox, newest first, as the daemon last sent it.
     pub inbox: Vec<InboxItem>,
+    /// The panes that rang their bell unseen, as the daemon last sent them.
+    pub bells: BTreeSet<u64>,
     /// Whether the sidebar stays beside the panes.
     pub docked: bool,
     /// The workspace mode cursor, as a row index.
@@ -87,6 +89,7 @@ impl Workspaces {
             focus,
             |pane| panes.get(&pane).map(PaneInfo::label).unwrap_or_default(),
         );
+        sidebar::ring(&mut self.rows, overview, &self.bells);
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         if self
             .rows
@@ -417,6 +420,7 @@ impl Workspaces {
         match message {
             FromDaemon::Overview(overview) => self.overview = Some(overview.clone()),
             FromDaemon::Inbox(items) => self.inbox = items.clone(),
+            FromDaemon::Bells { panes } => self.bells = panes.iter().copied().collect(),
             FromDaemon::Delivered { result, .. } => {
                 self.message = Some(match result {
                     Ok(()) => "sent to the agent".to_owned(),

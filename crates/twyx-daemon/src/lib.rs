@@ -6,6 +6,7 @@
 mod adoption;
 mod agents;
 mod api;
+mod bells;
 mod checks;
 mod colours;
 pub mod daemon;

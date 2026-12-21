@@ -11,7 +11,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::Widget;
-use twyx_core::theme::{AgentState, RULES, SPACE, Tone, ZOOMED};
+use twyx_core::theme::{AgentState, BELL, RULES, SPACE, Tone, ZOOMED};
 
 use super::Pen;
 
@@ -75,6 +75,8 @@ pub struct Tab<'a> {
     pub agent: Option<AgentState>,
     /// A pane of the tab is zoomed.
     pub zoomed: bool,
+    /// A pane in the tab rang its bell unseen.
+    pub bell: bool,
 }
 
 /// A place on the tab bar that a click can land on.
@@ -102,21 +104,33 @@ impl Placed {
     }
 }
 
-/// A tab's text: its number and name, the agent glyph and the zoom mark,
-/// each with whether it is a mark, which non-active tabs colour.
-fn tab_text(number: usize, tab: &Tab<'_>) -> Vec<(String, bool)> {
-    let mut text = vec![(format!(" {} {}", number + 1, tab.name), false)];
+/// What a part of a tab's text is, which says its colour in a tab that is
+/// not active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Text,
+    Agent,
+    Bell,
+}
+
+/// A tab's text: its number and name, the agent glyph, the bell and the
+/// zoom mark.
+fn tab_text(number: usize, tab: &Tab<'_>) -> Vec<(String, Part)> {
+    let mut text = vec![(format!(" {} {}", number + 1, tab.name), Part::Text)];
     if let Some(state) = tab.agent {
-        text.push((format!(" {}", state.glyph()), true));
+        text.push((format!(" {}", state.glyph()), Part::Agent));
+    }
+    if tab.bell {
+        text.push((format!(" {BELL}"), Part::Bell));
     }
     if tab.zoomed {
-        text.push((format!(" {ZOOMED}"), false));
+        text.push((format!(" {ZOOMED}"), Part::Text));
     }
-    text.push((" ".to_owned(), false));
+    text.push((" ".to_owned(), Part::Text));
     text
 }
 
-fn text_width(text: &[(String, bool)]) -> u16 {
+fn text_width(text: &[(String, Part)]) -> u16 {
     text.iter()
         .map(|(text, _)| Span::raw(text.as_str()).width() as u16)
         .sum()
@@ -209,17 +223,18 @@ impl Widget for TabBar<'_> {
         }
         let field = |number: usize| -> Field {
             let tab = &self.tabs[number];
-            let (text, glyph) = if number == self.active {
-                (chip, chip)
-            } else {
-                let tone = tab
+            let active = number == self.active;
+            let style = |part: Part| match part {
+                _ if active => chip,
+                Part::Text => pen.face(kind.caption),
+                Part::Agent => tab
                     .agent
-                    .map_or(pen.paper(), |state| pen.fg(pen.theme.agent(state)));
-                (pen.face(kind.caption), tone)
+                    .map_or(pen.paper(), |state| pen.fg(pen.theme.agent(state))),
+                Part::Bell => pen.fg(Tone::Rgb(pen.theme.needs_approval)),
             };
             tab_text(number, tab)
                 .into_iter()
-                .map(|(part, mark)| (part, if mark { glyph } else { text }))
+                .map(|(text, part)| (text, style(part)))
                 .collect()
         };
         let mut x = area.x;

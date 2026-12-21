@@ -16,6 +16,7 @@ pub mod opener;
 pub mod overlay;
 pub mod probe;
 pub mod reader;
+pub mod recolour;
 pub mod review;
 pub mod specimen;
 pub mod terminal;

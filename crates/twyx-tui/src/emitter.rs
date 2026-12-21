@@ -26,7 +26,8 @@ pub struct Grid {
     pub cells: Vec<Vec<Cell>>,
     /// Link targets by the ids the cells carry.
     pub links: HashMap<u32, String>,
-    /// The cursor, where the focused pane has a visible one on screen.
+    /// The cursor of the focused pane or of a text field. One that is not
+    /// visible is still placed, hidden, for an input method's window.
     pub cursor: Option<Cursor>,
 }
 
@@ -279,15 +280,21 @@ impl<W: Write> Emitter<W> {
         self.frame.extend_from_slice(cell.text.as_bytes());
     }
 
-    /// Places the cursor and shows it, where the grid has a visible one;
-    /// the frame started with it hidden. The shape is set only when it
+    /// Places the cursor where the grid has one, and shows it when it is
+    /// visible; the frame started with it hidden. A hidden cursor still goes
+    /// to its place, so an input method's window and a phone's keyboard
+    /// follow the program that hid it. The shape is set only when it
     /// changes, so the terminal keeps the user's blink setting until a pane
     /// asks for another shape. Returns the shape set, which is the
     /// terminal's once the frame is written.
     fn draw_cursor(&mut self, grid: &Grid) -> Option<CursorShape> {
         let cursor = grid
             .cursor
-            .filter(|cursor| cursor.visible && cursor.row < grid.rows && cursor.col < grid.cols)?;
+            .filter(|cursor| cursor.row < grid.rows && cursor.col < grid.cols)?;
+        if !cursor.visible {
+            let _ = write!(self.frame, "\x1b[{};{}H", cursor.row + 1, cursor.col + 1);
+            return None;
+        }
         let set = (self.shape != Some(cursor.shape)).then_some(cursor.shape);
         if let Some(shape) = set {
             let _ = write!(self.frame, "\x1b[{} q", shape.decscusr());
@@ -529,6 +536,33 @@ mod tests {
         let bytes = emit(&mut emitter, &hidden);
         assert!(bytes.starts_with("\x1b[?25l"), "{bytes:?}");
         assert!(!bytes.contains("\x1b[?25h"), "{bytes:?}");
+    }
+
+    #[test]
+    fn a_hidden_cursor_is_parked_where_the_pane_has_it() {
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        emit(&mut emitter, &grid(&["ab", "cd"]));
+        let mut hidden = grid(&["ab", "cd"]);
+        hidden.cursor = hidden.cursor.map(|cursor| Cursor {
+            col: 1,
+            row: 1,
+            visible: false,
+            ..cursor
+        });
+        // Only the cursor moved: it goes there, and stays hidden.
+        let bytes = emit(&mut emitter, &hidden);
+        assert_eq!(bytes, "\x1b[?25l\x1b[2;2H");
+        // Shown again, it shows where it is.
+        let bytes = emit(&mut emitter, &grid(&["ab", "cd"]));
+        assert_eq!(bytes, "\x1b[?25l\x1b[1;1H\x1b[?25h");
+        // A hidden cursor sets no shape.
+        let mut emitter = Emitter::new(Vec::new(), Capabilities::default());
+        let bytes = emit(&mut emitter, &hidden);
+        assert!(bytes.ends_with("\x1b[2;2H"), "{bytes:?}");
+        assert!(
+            !bytes.contains(" q") && !bytes.contains("\x1b[?25h"),
+            "{bytes:?}"
+        );
     }
 
     #[test]

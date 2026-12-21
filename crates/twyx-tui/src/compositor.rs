@@ -4,7 +4,7 @@
 //! The layout is placed at the leaseholder's tab area. A client with another
 //! size shows it from the top left corner, cropped or padded.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -61,6 +61,8 @@ pub struct Scene<'a> {
     pub overview: Option<&'a Overview>,
     /// The inbox, newest first.
     pub inbox: &'a [InboxItem],
+    /// The panes that rang their bell unseen.
+    pub bells: &'a BTreeSet<u64>,
     /// The reviews that review leaves show.
     pub reviews: &'a Reviews,
     /// The files that document leaves show, and where each is scrolled.
@@ -90,15 +92,23 @@ pub fn pane_title(panes: &HashMap<u64, PaneInfo>, pane: u64) -> String {
     panes.get(&pane).map(PaneInfo::label).unwrap_or_default()
 }
 
+/// What the tab bar marks a tab with.
+struct TabMarks {
+    agent: Option<AgentState>,
+    zoomed: bool,
+    bell: bool,
+}
+
 /// The tab bar's tabs, from their names and marks.
-fn bar_tabs<'a>(names: &'a [String], marks: &[(Option<AgentState>, bool)]) -> Vec<Tab<'a>> {
+fn bar_tabs<'a>(names: &'a [String], marks: &[TabMarks]) -> Vec<Tab<'a>> {
     names
         .iter()
         .zip(marks)
-        .map(|(name, (agent, zoomed))| Tab {
+        .map(|(name, marks)| Tab {
             name,
-            agent: *agent,
-            zoomed: *zoomed,
+            agent: marks.agent,
+            zoomed: marks.zoomed,
+            bell: marks.bell,
         })
         .collect()
 }
@@ -359,15 +369,16 @@ impl<'a> Scene<'a> {
         if let Some(overlay) = self.overlay {
             let mut layer = sentinel(screen);
             // The cursor shows in the text field being typed in, where an
-            // input method puts its window.
-            cursor = overlay
-                .render(self, panes_area, &mut layer)
-                .map(|at| Cursor {
+            // input method puts its window; an overlay with none leaves it
+            // hidden at the pane's.
+            if let Some(at) = overlay.render(self, panes_area, &mut layer) {
+                cursor = Some(Cursor {
                     col: at.x,
                     row: at.y,
                     shape: CursorShape::Beam,
                     visible: true,
                 });
+            }
             overlay_cells(&mut grid, &layer);
         }
 
@@ -391,8 +402,8 @@ impl<'a> Scene<'a> {
         Rect::new(self.origin(), 0, self.cols - self.origin(), 1)
     }
 
-    /// The tab bar's tab names, and each tab's agent state and zoom.
-    fn bar_tabs(&self) -> (Vec<String>, Vec<(Option<AgentState>, bool)>) {
+    /// The tab bar's tab names, and each tab's marks.
+    fn bar_tabs(&self) -> (Vec<String>, Vec<TabMarks>) {
         let Some(workspace) = self.workspace else {
             return (Vec::new(), Vec::new());
         };
@@ -404,14 +415,19 @@ impl<'a> Scene<'a> {
         let marks = workspace
             .tabs
             .iter()
-            .map(|tab| {
-                let agent = most_urgent(
+            .map(|tab| TabMarks {
+                agent: most_urgent(
                     tab.layout
                         .leaves()
                         .iter()
                         .filter_map(|leaf| self.mark(leaf.terminal()?.raw())),
-                );
-                (agent, tab.layout.zoomed.is_some())
+                ),
+                zoomed: tab.layout.zoomed.is_some(),
+                bell: tab
+                    .layout
+                    .panes()
+                    .iter()
+                    .any(|pane| self.bells.contains(&pane.raw())),
             })
             .collect();
         (names, marks)
@@ -649,6 +665,10 @@ impl<'a> Scene<'a> {
         Some(view.copy.line()).filter(|line| !line.is_empty())
     }
 
+    /// The focused pane's cursor, where the pane put it. Where the pane
+    /// hid it, or twyx does, it is still there, hidden: an input method
+    /// puts its window at the terminal's cursor, and an agent CLI that
+    /// draws its own cursor keeps the real one hidden where it types.
     fn cursor(&self, placed: &[Placed], area: Rect) -> Option<Cursor> {
         let focused = placed
             .iter()
@@ -656,25 +676,38 @@ impl<'a> Scene<'a> {
         let pane = focused.leaf.terminal()?.raw();
         let view = self.views.get(&pane)?;
         let state = self.panes.get(&pane)?.state.clone();
+        let inside = rect(focused.inner).intersection(area);
+        if inside.is_empty() {
+            return None;
+        }
+        // Clamped into the pane, as a cursor past the last column waits
+        // to wrap.
+        let col = focused
+            .inner
+            .x
+            .saturating_add(view.cursor.col)
+            .clamp(inside.x, inside.right() - 1);
+        let row = focused
+            .inner
+            .y
+            .saturating_add(view.cursor.row)
+            .clamp(inside.y, inside.bottom() - 1);
         // The copy cursor shows in copy mode; any other mode hides the cursor.
         let shown = matches!(self.keymap.mode(), Mode::Normal | Mode::Copy);
-        if state != PaneState::Running || !view.cursor.visible || !shown || self.overlay.is_some() {
-            return None;
-        }
-        let col = focused.inner.x.checked_add(view.cursor.col)?;
-        let row = focused.inner.y.checked_add(view.cursor.row)?;
-        let inside = rect(focused.inner).intersection(area);
-        if !inside.contains(ratatui::layout::Position::new(col, row)) {
-            return None;
-        }
         // A floating pane above the cursor hides it.
         let covered = placed
             .iter()
             .filter(|p| p.floating && p.leaf.id != focused.leaf.id)
             .any(|p| rect(p.outer).contains(ratatui::layout::Position::new(col, row)));
-        (!covered || focused.floating).then_some(Cursor {
+        let visible = state == PaneState::Running
+            && view.cursor.visible
+            && shown
+            && self.overlay.is_none()
+            && (!covered || focused.floating);
+        Some(Cursor {
             col,
             row,
+            visible,
             ..view.cursor
         })
     }
@@ -893,6 +926,7 @@ mod tests {
         views: [View; 2],
         mode: Mode,
         overlay: Option<Overlay>,
+        bells: BTreeSet<u64>,
     }
 
     impl Default for Two {
@@ -904,6 +938,7 @@ mod tests {
                 views: [view(&["left", "wide"], 8, 2), view(&["right"], 8, 2)],
                 mode: Mode::Normal,
                 overlay: None,
+                bells: BTreeSet::new(),
             }
         }
     }
@@ -957,6 +992,7 @@ mod tests {
                 notice: None,
                 overview: None,
                 inbox: &[],
+                bells: &self.bells,
                 reviews: &Reviews::default(),
                 documents: &Documents::default(),
                 tops: &Tops::default(),
@@ -1037,6 +1073,68 @@ mod tests {
             note: Some("no match".to_owned()),
         };
         assert!(searching(none, Mode::Copy).contains("no match"));
+    }
+
+    #[test]
+    fn a_hidden_cursor_stays_where_the_pane_has_it_inside_the_pane() {
+        let at = |col: u16, row: u16, visible: bool, mode: Mode| {
+            let mut right = view(&["right"], 8, 2);
+            right.cursor = Cursor {
+                col,
+                row,
+                visible,
+                ..right.cursor
+            };
+            let grid = Two {
+                views: [view(&["left"], 8, 2), right],
+                mode,
+                ..Two::default()
+            }
+            .compose(20, 6, 20, 1);
+            let cursor = grid.cursor.expect("the pane's cursor");
+            let border = grid.cells[usize::from(cursor.row)][usize::from(cursor.col) + 1]
+                .text
+                .clone();
+            (cursor.col, cursor.row, cursor.visible, border)
+        };
+        let (col, row, visible, _) = at(1, 0, true, Mode::Normal);
+        assert!(visible);
+        // Hidden by the program, or by a mode of twyx's: still there.
+        let place = |(col, row, visible, _): (u16, u16, bool, String)| (col, row, visible);
+        assert_eq!(
+            place(at(3, 1, false, Mode::Normal)),
+            (col + 2, row + 1, false)
+        );
+        assert_eq!(place(at(3, 1, true, Mode::Pane)), (col + 2, row + 1, false));
+        // Past the pane's last column, as a cursor that waits to wrap, it
+        // stays on the pane's last cell.
+        let (_, _, visible, border) = at(60, 1, false, Mode::Normal);
+        assert!(!visible);
+        assert_eq!(border, "│");
+    }
+
+    #[test]
+    fn a_bell_unseen_marks_its_tab() {
+        let tab = |bells: &[u64]| {
+            texts(
+                &Two {
+                    bells: bells.iter().copied().collect(),
+                    ..Two::default()
+                }
+                .compose(40, 6, 40, 1),
+            )[0]
+            .clone()
+        };
+        assert!(!tab(&[]).contains(twyx_core::theme::BELL));
+        assert!(
+            tab(&[1]).contains(twyx_core::theme::BELL),
+            "{:?}",
+            tab(&[1])
+        );
+        assert!(
+            !tab(&[3]).contains(twyx_core::theme::BELL),
+            "another tab's pane"
+        );
     }
 
     #[test]
@@ -1206,8 +1304,10 @@ mod tests {
             .collect();
         assert!(row.contains("› body   more"), "{row:?}");
 
-        // A list with no text field shows no cursor, nor does the pane's.
-        assert_eq!(compose(&Overlay::Inbox { selected: 0 }).cursor, None);
+        // A list with no text field shows no cursor: the pane's stays
+        // hidden where the pane has it.
+        let cursor = compose(&Overlay::Inbox { selected: 0 }).cursor;
+        assert!(cursor.is_some_and(|cursor| !cursor.visible), "{cursor:?}");
     }
 
     #[test]

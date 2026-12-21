@@ -301,6 +301,10 @@ pub const DESKTOP: Desktop = Desktop {
 
 /// The state of an agent session, as the sidebar, inbox and status bar
 /// show it. `ALL` lists them from the most urgent.
+/// The mark of a pane that rang its bell or sent a notification unseen,
+/// on its tab and its sidebar rows.
+pub const BELL: char = '♪';
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AgentState {
     NeedsApproval,

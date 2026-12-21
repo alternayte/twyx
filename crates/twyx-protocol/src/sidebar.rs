@@ -3,6 +3,8 @@
 //! panes of each) and agents (one row per agent session). Every pane shows
 //! once.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use twyx_core::inbox::most_urgent;
 use twyx_core::layout::LeafId;
@@ -51,6 +53,9 @@ pub struct Row {
     /// A pane's status mark, or the most urgent mark of a project's,
     /// worktree's or workspace's panes.
     pub mark: Option<Mark>,
+    /// The pane, or a pane the row holds, rang its bell unseen. See
+    /// [`ring`].
+    pub bell: bool,
 }
 
 /// The rows, in order. `shown` is the client's workspace and `focused` its
@@ -86,6 +91,7 @@ pub fn rows(
                     worktree: summary.worktree,
                     project,
                     mark: pane.mark,
+                    bell: false,
                 });
             }
         };
@@ -120,6 +126,7 @@ pub fn rows(
                 worktree: None,
                 project: Some(project.project),
                 mark: summary.and_then(rollup),
+                bell: false,
             });
             if let Some(summary) = summary {
                 panes(&mut rows, summary, 1, Some(project.project));
@@ -147,6 +154,7 @@ pub fn rows(
                     .filter_map(|worktree| worktree.workspace.and_then(workspace))
                     .filter_map(rollup),
             ),
+            bell: false,
         });
         for worktree in &project.worktrees {
             rows.push(Row {
@@ -160,6 +168,7 @@ pub fn rows(
                 worktree: Some(worktree.worktree),
                 project: Some(project.project),
                 mark: worktree.workspace.and_then(workspace).and_then(rollup),
+                bell: false,
             });
             if let Some(summary) = worktree.workspace.and_then(workspace) {
                 panes(&mut rows, summary, 2, Some(project.project));
@@ -185,6 +194,7 @@ pub fn rows(
             worktree: None,
             project: summary.project,
             mark: rollup(summary),
+            bell: false,
         });
         panes(&mut rows, summary, 1, summary.project);
     }
@@ -209,6 +219,7 @@ fn heading(label: &str) -> Row {
         worktree: None,
         project: None,
         mark: None,
+        bell: false,
     }
 }
 
@@ -256,10 +267,62 @@ fn agents(
                 worktree: summary.worktree,
                 project: summary.project,
                 mark: pane.mark,
+                bell: false,
             });
         }
     }
     rows
+}
+
+/// Marks the rows of `bells`, the panes that rang their bell unseen: each
+/// pane's own row, and the rows of the workspace, worktree and project that
+/// hold it, so a bell in a workspace the client does not show still shows.
+pub fn ring(rows: &mut [Row], overview: &Overview, bells: &BTreeSet<u64>) {
+    if bells.is_empty() {
+        for row in rows {
+            row.bell = false;
+        }
+        return;
+    }
+    let rang =
+        |summary: &&WorkspaceSummary| summary.panes.iter().any(|pane| bells.contains(&pane.pane));
+    let workspace = |id: u64| {
+        overview
+            .workspaces
+            .iter()
+            .find(|summary| summary.workspace == id)
+            .is_some_and(|summary| rang(&summary))
+    };
+    for row in rows {
+        row.bell = match (row.kind, &row.target) {
+            (Kind::Heading, _) => false,
+            (Kind::Pane, Some(Target::Pane(leaf))) => overview
+                .workspaces
+                .iter()
+                .flat_map(|summary| &summary.panes)
+                .any(|pane| pane.leaf == *leaf && bells.contains(&pane.pane)),
+            (Kind::Project, _) => {
+                let worktrees = overview
+                    .projects
+                    .iter()
+                    .filter(|project| Some(project.project) == row.project)
+                    .flat_map(|project| &project.worktrees)
+                    .filter_map(|worktree| worktree.workspace);
+                let mut held = worktrees.chain(
+                    overview
+                        .workspaces
+                        .iter()
+                        .filter(|summary| {
+                            summary.project.is_some() && summary.project == row.project
+                        })
+                        .map(|summary| summary.workspace),
+                );
+                held.any(workspace)
+            }
+            (_, Some(Target::Workspace(id))) => workspace(*id),
+            _ => false,
+        };
+    }
 }
 
 /// The most urgent mark of a workspace's panes.
@@ -422,5 +485,36 @@ mod tests {
             ],
             "each row rolls up the most urgent mark of its panes"
         );
+    }
+
+    #[test]
+    fn a_bell_marks_its_pane_and_the_rows_that_hold_it() {
+        let overview = Overview {
+            projects: vec![ProjectInfo {
+                project: 1,
+                name: "twyx".to_owned(),
+                path: "/src/twyx/.git".to_owned(),
+                git: true,
+                worktrees: vec![
+                    worktree(10, "main", Some(2), 0),
+                    worktree(11, "fix", Some(4), 0),
+                ],
+            }],
+            workspaces: vec![
+                summary(1, "default", None, None, &[7]),
+                summary(2, "twyx/main", Some(1), Some(10), &[5, 8]),
+                summary(4, "twyx/fix", Some(1), Some(11), &[9]),
+            ],
+        };
+        let mut rows = rows(&overview, Some(1), None, |pane| format!("p{pane}"));
+        ring(&mut rows, &overview, &BTreeSet::from([8]));
+        let rang: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.bell)
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(rang, vec!["twyx", "main", "p8"]);
+        ring(&mut rows, &overview, &BTreeSet::new());
+        assert!(rows.iter().all(|row| !row.bell), "seen, the marks go");
     }
 }

@@ -70,6 +70,7 @@ fn draw(pen: &Pen, scene: usize, area: Rect, buf: &mut Buffer) {
             name,
             agent: (*name == "inbox").then_some(AgentState::NeedsApproval),
             zoomed: false,
+            bell: false,
         })
         .collect();
     TabBar {

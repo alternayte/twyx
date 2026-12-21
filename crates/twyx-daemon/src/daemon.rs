@@ -141,6 +141,10 @@ pub(crate) struct Client {
     pub colours: Option<twyx_protocol::holder::PaneColours>,
     /// The pane this client opened copy mode in, until it closes it.
     pub copying: Option<PaneId>,
+    /// The client protocol minor the client speaks.
+    pub minor: u16,
+    /// When the client last rang the outer terminal's bell for a pane.
+    pub rang: Option<std::time::Instant>,
 }
 
 #[derive(Debug)]
@@ -222,6 +226,11 @@ pub struct Daemon {
     /// Whether the input just handled changed what is written or shown
     /// beyond the pane: the lease, or an agent session.
     pub(crate) input_changed: bool,
+    /// Panes without an agent session that rang their bell or notified
+    /// while not in view in a focused client, until they come into view.
+    pub(crate) bells: std::collections::BTreeSet<PaneId>,
+    /// The marked panes clients last got.
+    pub(crate) bells_told: Vec<u64>,
 }
 
 /// Starts the daemon and serves it until the socket closes. A daemon that
@@ -293,6 +302,8 @@ pub fn run(paths: Paths) -> Result<()> {
         revive_due: BTreeMap::new(),
         focused: std::collections::BTreeSet::new(),
         input_changed: false,
+        bells: std::collections::BTreeSet::new(),
+        bells_told: Vec::new(),
         legacy: Vec::new(),
         config: twyx_core::config::load(&config_file).unwrap_or_else(|error| {
             eprintln!("twyx daemon: {error}");
@@ -685,6 +696,7 @@ impl Daemon {
             if !screens && (!input || changed) {
                 self.save();
                 self.settle_inbox();
+                self.settle_bells();
                 self.send_overview();
             }
             if !screens && !input {
@@ -750,8 +762,11 @@ impl Daemon {
                 seen: std::collections::BTreeSet::new(),
                 colours: None,
                 copying: None,
+                minor: hello.minor,
+                rang: None,
             },
         );
+        self.hello_bells(id);
         if !hello.interactive {
             self.post(&out, FromDaemon::Workspace(self.workspace_info(workspace)));
             return;
@@ -1631,8 +1646,9 @@ impl Daemon {
                 }
                 self.broadcast_pane(pane);
             }
-            Signal::Bell | Signal::Notification { .. } => {
-                self.terminal(pane, Terminal::Attention);
+            Signal::Bell => self.bell(pane),
+            Signal::Notification { title, body } => {
+                self.pane_notification(pane, &title, &body);
             }
             Signal::PromptMark(mark) => self.terminal(pane, Terminal::Mark(mark)),
             Signal::Foreground { pid, name } => {

@@ -152,6 +152,14 @@ pub const NOTIFY_GAP: Duration = Duration::from_secs(1);
 /// The most characters of a notification's text.
 pub const NOTIFY_TEXT_MAX: usize = 120;
 
+/// The shortest time between two bells one client rings; a pane that
+/// rings faster, as `yes $'\a'` would, rings once a gap.
+pub const BELL_GAP: Duration = Duration::from_secs(1);
+
+/// The shortest time between two times the TUI asks the outer terminal for
+/// its colours when it gets the focus back.
+pub const RECOLOUR_GAP: Duration = Duration::from_secs(2);
+
 /// The largest new file review shows; a larger one is listed but cannot be
 /// reviewed.
 pub const REVIEW_FILE_MAX: u64 = 1024 * 1024;

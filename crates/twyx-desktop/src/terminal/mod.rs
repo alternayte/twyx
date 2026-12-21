@@ -2002,7 +2002,8 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::Files(_)
         | FromDaemon::LoopStarted { .. }
         | FromDaemon::Shipped(_)
-        | FromDaemon::ConfirmClose { .. }) => return Some(state.workspaces.answer(&answer)),
+        | FromDaemon::ConfirmClose { .. }
+        | FromDaemon::Bells { .. }) => return Some(state.workspaces.answer(&answer)),
         FromDaemon::Found(found) => state.found.push(found),
         FromDaemon::Notify {
             title,
@@ -2033,6 +2034,8 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::Recipes(_)
         | FromDaemon::RecipeOpened { .. }
         | FromDaemon::RecipeTrusted { .. }
+        // The desktop app rings no bell of its own yet.
+        | FromDaemon::Bell { .. }
         | FromDaemon::Unsupported { .. } => {}
     }
     None

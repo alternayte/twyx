@@ -43,6 +43,11 @@ impl Answers {
 /// goes last: its answer means every other answer is in.
 pub const QUERIES: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[>0q\x1b[?u\x1b[?2026$p\x1b[c";
 
+/// The colour queries alone, which start [`QUERIES`]: asked again while the
+/// client runs, when the terminal's colours may have changed. Their answers
+/// come through the reader.
+pub const COLOUR_QUERIES: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
+
 /// How long to wait for the answers when the last one does not come. Over
 /// SSH, or just after a laptop wakes, answers can take a few hundred
 /// milliseconds; whatever arrives later is dropped by the reader.
@@ -82,7 +87,7 @@ pub fn parse(bytes: &[u8]) -> Answers {
 
 /// `OSC 10 ; rgb:RRRR/GGGG/BBBB ST` answers a colour query, with one to four
 /// hex digits per channel.
-fn colour_answer(text: &str, prefix: &str) -> Option<Rgb> {
+pub(crate) fn colour_answer(text: &str, prefix: &str) -> Option<Rgb> {
     let start = text.find(prefix)? + prefix.len();
     let spec = text[start..].strip_prefix("rgb:")?;
     let end = spec.find(['\x07', '\x1b'])?;
@@ -150,11 +155,15 @@ fn truecolor_from_env() -> bool {
     )
 }
 
-/// Writes the queries and reads the answers for a short while.
+/// Writes the queries and reads the answers for a short while. Also gives
+/// every byte it read: what the user typed meanwhile is among the answers,
+/// and the reader that takes over drops the answers and keeps the keys.
 ///
 /// The terminal must already be in raw mode, and the reader is switched to
 /// non-blocking so a terminal that answers nothing cannot hold up the client.
-pub fn interrogate(tty: &mut (impl Read + Write + std::os::fd::AsFd)) -> Result<Answers> {
+pub fn interrogate(
+    tty: &mut (impl Read + Write + std::os::fd::AsFd),
+) -> Result<(Answers, Vec<u8>)> {
     rustix::io::ioctl_fionbio(&*tty, true).context("make the terminal non-blocking")?;
     let result = collect(tty, WINDOW);
     let _ = rustix::io::ioctl_fionbio(&*tty, false);
@@ -163,7 +172,7 @@ pub fn interrogate(tty: &mut (impl Read + Write + std::os::fd::AsFd)) -> Result<
 
 /// Writes the queries and reads until the last answer is in or `window`
 /// runs out.
-fn collect(tty: &mut (impl Read + Write), window: Duration) -> Result<Answers> {
+fn collect(tty: &mut (impl Read + Write), window: Duration) -> Result<(Answers, Vec<u8>)> {
     tty.write_all(QUERIES).context("write the queries")?;
     tty.flush().context("flush the queries")?;
 
@@ -184,7 +193,7 @@ fn collect(tty: &mut (impl Read + Write), window: Duration) -> Result<Answers> {
             break;
         }
     }
-    Ok(parse(&answers))
+    Ok((parse(&answers), answers))
 }
 
 #[cfg(test)]
@@ -283,6 +292,11 @@ mod tests {
     }
 
     #[test]
+    fn the_colour_queries_are_the_start_of_the_probe() {
+        assert!(QUERIES.starts_with(COLOUR_QUERIES));
+    }
+
+    #[test]
     fn the_device_attributes_query_goes_last() {
         assert!(QUERIES.ends_with(b"\x1b[c"));
         assert_eq!(QUERIES.windows(3).filter(|w| *w == b"\x1b[c").count(), 1);
@@ -300,7 +314,7 @@ mod tests {
             (5000, b"x"),
         ]);
         let started = Instant::now();
-        let answers = collect(&mut tty, Duration::from_secs(5)).expect("answers");
+        let (answers, _) = collect(&mut tty, Duration::from_secs(5)).expect("answers");
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(tty.written, QUERIES);
         assert_eq!(answers.name.as_deref(), Some("kitty"));
@@ -314,7 +328,7 @@ mod tests {
     fn a_terminal_that_never_finishes_answering_is_waited_for_only_the_window() {
         let mut tty = Scripted::new(&[(0, b"\x1b[?1u"), (60_000, b"\x1b[?62c")]);
         let started = Instant::now();
-        let answers = collect(&mut tty, Duration::from_millis(100)).expect("answers");
+        let (answers, _) = collect(&mut tty, Duration::from_millis(100)).expect("answers");
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(answers.kitty_keyboard, Some(1));
     }

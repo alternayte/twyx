@@ -118,6 +118,8 @@ pub fn doctor() -> Result<()> {
 enum Wake {
     /// An event from the outer terminal, and when it was read.
     Terminal(reader::Incoming, Instant),
+    /// An answer or report from the outer terminal.
+    Report(reader::Report),
     /// The outer terminal's input ended.
     TerminalEnded(std::io::Error),
     Signal(Signal),
@@ -152,16 +154,18 @@ fn forward(daemon: &mut client::Parts, wake: &std::sync::mpsc::Sender<Wake>) {
 }
 
 /// Reads the terminal on a thread of its own until the loop goes.
-fn watch_terminal(screen: &Screen, wake: &std::sync::mpsc::Sender<Wake>) -> Result<()> {
+fn watch_terminal(screen: &mut Screen, wake: &std::sync::mpsc::Sender<Wake>) -> Result<()> {
     let input = wake.clone();
     let tty = screen
         .tty
         .try_clone()
         .context("open the terminal for reading")?;
     let timings = Timings::for_terminal(screen.capabilities.kitty_keyboard);
-    reader::spawn(tty, timings, move |read| {
+    let typed = std::mem::take(&mut screen.typed);
+    reader::spawn(tty, typed, timings, screen.expect.clone(), move |read| {
         let woken = match read {
             reader::Input::Event(event, read) => Wake::Terminal(event, read),
+            reader::Input::Report(report) => Wake::Report(report),
             reader::Input::Ended(error) => Wake::TerminalEnded(error),
         };
         input.send(woken).is_ok()
@@ -297,7 +301,7 @@ pub fn probe() -> Result<probe::Answers> {
         .context("open the terminal")
         .and_then(|mut tty| probe::interrogate(&mut tty));
     terminal::restore(false);
-    answers
+    answers.map(|(answers, _)| answers)
 }
 
 fn yes_no(value: bool) -> &'static str {
@@ -511,6 +515,7 @@ fn run(
                 notice: workspaces.message.as_deref().or(notice.as_deref()),
                 overview: workspaces.overview.as_ref(),
                 inbox: &workspaces.inbox,
+                bells: &workspaces.bells,
                 reviews: &reviews,
                 documents: &documents,
                 tops: &tops,
@@ -671,6 +676,8 @@ fn run(
                         screen.write("\x07")?;
                     }
                 }
+                // The daemon rings each client at most once a second.
+                FromDaemon::Bell { .. } => screen.write("\x07")?,
                 FromDaemon::Unsupported { major, minor, .. } => {
                     anyhow::bail!("the daemon speaks client protocol {major}.{minor}");
                 }
@@ -718,7 +725,8 @@ fn run(
                 | FromDaemon::Files(_)
                 | FromDaemon::LoopStarted { .. }
                 | FromDaemon::Shipped(_)
-                | FromDaemon::ConfirmClose { .. }) => apply!(workspaces.answer(&answer)),
+                | FromDaemon::ConfirmClose { .. }
+                | FromDaemon::Bells { .. }) => apply!(workspaces.answer(&answer)),
             }
         }
 
@@ -763,6 +771,13 @@ fn run(
                         None => continue,
                     },
                     Ok(Wake::Daemon(_)) => continue,
+                    // The colours go to the next daemon once it answers.
+                    Ok(Wake::Report(report)) => {
+                        if screen.report(report)?.is_some() {
+                            redraw = true;
+                        }
+                        continue;
+                    }
                     Err(_) => anyhow::bail!("lost the terminal and the daemon"),
                 };
                 match incoming.event {
@@ -956,9 +971,21 @@ fn run(
                 None if screen.leaving => return Ok(()),
                 None => continue,
             },
+            Wake::Report(report) => {
+                if let Some(colours) = screen.report(report)? {
+                    dirty = true;
+                    if let Some(colours) = colours {
+                        let _ = daemon.outgoing.send(ToDaemon::Colours(colours));
+                    }
+                }
+                continue;
+            }
             // Only a lost connection waits for these.
             Wake::Daemon(_) | Wake::Reconnected(_) => continue,
         };
+        if event == Event::FocusGained {
+            screen.focus_gained()?;
+        }
         // A key marks the screen for drawing only once something takes it,
         // and the mouse only once it changes what the client draws.
         if !matches!(event, Event::Key(_) | Event::Mouse(_)) {
@@ -1604,10 +1631,18 @@ pub struct Screen {
     capabilities: Capabilities,
     /// The terminal, for the reader.
     tty: std::fs::File,
+    /// What the probe read, for the reader to find the keys in.
+    typed: Vec<u8>,
     /// The theme on this terminal's paper.
     pen: Pen,
     /// What the terminal said its paper and ink are, for a theme reload.
     paper: (Option<Rgb>, Option<Rgb>, Depth),
+    /// The `[theme]` the pen follows.
+    theme: ThemeConfig,
+    /// When to ask the terminal for its colours again.
+    recolour: crate::recolour::Recolour,
+    /// Tells the reader that answers to the client's queries may come.
+    expect: reader::Expect,
     active: bool,
     /// Whether the terminal is gone, so nothing more is written to it.
     hung_up: bool,
@@ -1668,7 +1703,7 @@ impl Screen {
     /// Asks the terminal what it can do and takes its screen, once in raw
     /// mode.
     fn take(theme: ThemeConfig, tty: std::fs::File) -> Result<Self> {
-        let answers = tty
+        let (answers, typed) = tty
             .try_clone()
             .map_err(anyhow::Error::from)
             .and_then(|mut tty| probe::interrogate(&mut tty))
@@ -1688,8 +1723,12 @@ impl Screen {
             emitter: Emitter::new(BufWriter::with_capacity(64 << 10, Out), capabilities),
             capabilities,
             tty,
+            typed,
             pen,
             paper: (answers.paper, answers.ink, depth),
+            theme,
+            recolour: crate::recolour::Recolour::new(twyx_core::tuning::RECOLOUR_GAP),
+            expect: reader::Expect::default(),
             active: true,
             hung_up: false,
             leaving: false,
@@ -1705,7 +1744,52 @@ impl Screen {
 
     fn retheme(&mut self, theme: ThemeConfig) {
         let (paper, ink, depth) = self.paper;
+        self.theme = theme;
         self.pen = Pen::on_paper(theme.resolve(paper, ink), depth);
+    }
+
+    /// Acts on an answer or report from the terminal. When its colours
+    /// changed, the pen follows them and the result is `Some`, with the
+    /// colours for the panes when the terminal gave both.
+    fn report(
+        &mut self,
+        report: reader::Report,
+    ) -> Result<Option<Option<twyx_protocol::holder::PaneColours>>> {
+        match self.recolour.report(report, Instant::now()) {
+            crate::recolour::Next::Ask => self.ask_colours().map(|()| None),
+            crate::recolour::Next::Nothing => Ok(None),
+            crate::recolour::Next::Colours { paper, ink } => {
+                let (old_paper, old_ink, depth) = self.paper;
+                let ink = ink.or(old_ink);
+                if (Some(paper), ink) == (old_paper, old_ink) {
+                    return Ok(None);
+                }
+                self.paper = (Some(paper), ink, depth);
+                self.retheme(self.theme);
+                self.emitter.invalidate();
+                Ok(Some(self.pane_colours()))
+            }
+        }
+    }
+
+    /// Asks the terminal for its colours as it gets the focus back, when
+    /// it does not report its scheme changes itself.
+    fn focus_gained(&mut self) -> Result<()> {
+        if self.recolour.focus_gained(Instant::now()) {
+            self.ask_colours()?;
+        }
+        Ok(())
+    }
+
+    /// Writes the colour queries; the answers come through the reader.
+    fn ask_colours(&mut self) -> Result<()> {
+        if !self.active || self.hung_up {
+            return Ok(());
+        }
+        self.expect
+            .until(Instant::now() + twyx_core::tuning::RECOLOUR_GAP);
+        Out.write_all(probe::COLOUR_QUERIES)
+            .context("ask the terminal for its colours")
     }
 
     fn write(&mut self, bytes: &str) -> Result<()> {
@@ -1729,6 +1813,8 @@ impl Screen {
         terminal::resume(self.capabilities.kitty_keyboard).context("take the terminal again")?;
         self.emitter.forget_terminal();
         self.title.clear();
+        // Its colours may have changed while it was given back.
+        self.ask_colours()?;
         Ok(Some(Self::size_event()))
     }
 

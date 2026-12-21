@@ -21,6 +21,8 @@ The TUI draws its chrome on your terminal's own background and text colours. It 
 
 The variant sets the accent and the colours of agent states. `auto` asks the terminal for its background colour. A terminal that does not answer gets `dark`.
 
+The TUI follows your terminal when it switches between light and dark. A terminal that reports the switch (mode 2031, as Ghostty and kitty do) is asked for its colours again at once; any other terminal is asked again when its window gets the focus back, at most every two seconds. The chrome takes the new colours, and so do the programs in the panes: a program that asks for the background, such as Neovim choosing its `background`, gets the new one, and one that asked to hear of switches hears of this one.
+
 ```toml
 [theme]
 variant = "light"
@@ -88,6 +90,23 @@ No notification fires for a pane you can see in a focused client. When several c
 ```toml
 [notifications]
 turn-finished = "inbox"
+```
+
+## `[bell]`
+
+A bell from a pane with no agent session, as `printf '\a'` rings it, rings your terminal's bell through the TUI that shows the pane's workspace, else through the client you used last, at most once a second. A notification a program sends with OSC 9 or OSC 777 goes out as an agent's does, to one client and never for a pane you can see (see [`[notifications]`](#notifications)), without a sound.
+
+A bell or a notification from a pane you cannot see marks the pane with `♪` until you see it: its tab in the tab bar, and its row and the rows of its workspace, worktree and project in the sidebar. A pane counts as seen once it is in view in a focused client. An agent session's bell and notifications are the agent's: they move its state and its inbox item instead.
+
+| Key | Values | Default |
+|---|---|---|
+| `audible` | `true`, `false` | `true`: a pane's bell rings your terminal's |
+
+With `false`, a bell still marks the pane.
+
+```toml
+[bell]
+audible = false
 ```
 
 ## `[clipboard]`

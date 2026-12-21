@@ -1212,6 +1212,20 @@ pub enum FromDaemon {
         what: Closing,
         programs: Vec<String>,
     },
+    /// A pane rang its bell: the client rings the outer terminal's. The
+    /// daemon sends it to the clients that show the pane's workspace, else
+    /// to the one used last, at most once a second each, and not at all
+    /// with `[bell] audible = false`. Since minor 21.
+    Bell {
+        pane: u64,
+    },
+    /// The panes that rang their bell or sent a notification while they
+    /// were not in view in a focused client, until they come into view.
+    /// Sent to every interactive client whenever it changes. Since minor
+    /// 21.
+    Bells {
+        panes: Vec<u64>,
+    },
 }
 
 /// A document leaf's file as the daemon read it.
@@ -1343,6 +1357,9 @@ pub fn too_old(command: Command, minor: u16) -> Option<&'static str> {
 
 /// The note for a tab move the daemon cannot make.
 pub const TOO_OLD_TO_MOVE: &str = "this daemon is too old to move tabs; `twyx daemon stop` ends it and the next twyx starts the new one";
+
+/// The client protocol minor that brings `Bell` and `Bells`.
+pub const BELL_MINOR: u16 = 21;
 
 /// The request a keymap command makes of the daemon, for a client whose
 /// focused pane is `focused`, of a daemon that speaks client protocol
