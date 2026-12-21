@@ -136,9 +136,14 @@ fn text_width(text: &[(String, Part)]) -> u16 {
         .sum()
 }
 
-/// The count of hidden tabs, as `+3`.
-fn more(count: usize) -> String {
-    format!("+{count}")
+/// The count of these hidden tabs, as `+3`, and the bell when one of them
+/// rang.
+fn more(hidden: &[Tab<'_>]) -> Vec<(String, Part)> {
+    let mut text = vec![(format!("+{}", hidden.len()), Part::Text)];
+    if hidden.iter().any(|tab| tab.bell) {
+        text.push((format!(" {BELL}"), Part::Bell));
+    }
+    text
 }
 
 /// Where each slot of the tab bar goes in `area`, as [`TabBar`] draws it
@@ -160,11 +165,11 @@ pub fn slots(tabs: &[Tab<'_>], active: usize, area: Rect) -> Vec<Placed> {
             .map(|index| (Slot::Tab(index), widths[index]))
             .collect();
         if first > 0 {
-            line.insert(0, (Slot::Before(first), more(first).len() as u16));
+            line.insert(0, (Slot::Before(first), text_width(&more(&tabs[..first]))));
         }
         if last + 1 < widths.len() {
             let hidden = widths.len() - last - 1;
-            line.push((Slot::After(hidden), more(hidden).len() as u16));
+            line.push((Slot::After(hidden), text_width(&more(&tabs[last + 1..]))));
         }
         line
     };
@@ -237,13 +242,21 @@ impl Widget for TabBar<'_> {
                 .map(|(text, part)| (text, style(part)))
                 .collect()
         };
+        let hidden = |tabs: &[Tab<'_>]| -> Field {
+            more(tabs)
+                .into_iter()
+                .map(|(text, part)| match part {
+                    Part::Bell => (text, pen.fg(Tone::Rgb(pen.theme.needs_approval))),
+                    Part::Text | Part::Agent => (text, pen.face(kind.caption)),
+                })
+                .collect()
+        };
         let mut x = area.x;
         for placed in slots(self.tabs, self.active, area) {
             let field = match placed.slot {
                 Slot::Tab(number) => field(number),
-                Slot::Before(count) | Slot::After(count) => {
-                    vec![(more(count), pen.face(kind.caption))]
-                }
+                Slot::Before(count) => hidden(&self.tabs[..count]),
+                Slot::After(count) => hidden(&self.tabs[self.tabs.len() - count..]),
             };
             x = draw(buf, placed.x, area.y, placed.x + placed.width, &field);
         }
@@ -373,5 +386,51 @@ impl Widget for HintBar<'_> {
         x = put(buf, x, area.y, area.right(), &blank(SPACE.pad), pen.paper());
         x = draw(buf, x, area.y, area.right(), &line);
         put(buf, x, area.y, area.right(), &blank(SPACE.pad), pen.paper());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_count_of_hidden_tabs_carries_the_bell_of_one_of_them() {
+        let tab = |bell| Tab {
+            name: "a long tab name",
+            agent: None,
+            zoomed: false,
+            bell,
+        };
+        let pen = Pen::on_paper(
+            twyx_core::theme::Theme::sheet(twyx_core::theme::Variant::Dark),
+            crate::chrome::Depth::Truecolor,
+        );
+        let area = Rect::new(0, 0, 30, 1);
+        let bar = |bells: [bool; 3]| {
+            let tabs = bells.map(tab);
+            let mut buf = Buffer::empty(area);
+            TabBar {
+                pen: &pen,
+                tabs: &tabs,
+                active: 1,
+                workspace: "",
+            }
+            .render(area, &mut buf);
+            let text: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+            // What a click finds is what is drawn.
+            let placed = slots(&tabs, 1, area);
+            (text, placed.first().map(|slot| slot.width))
+        };
+        let (quiet, _) = bar([false; 3]);
+        assert!(quiet.contains("+1"), "{quiet:?}");
+        assert!(!quiet.contains(BELL), "{quiet:?}");
+        let (before, width) = bar([true, false, false]);
+        assert!(before.contains(&format!("+1 {BELL}")), "{before:?}");
+        assert_eq!(width, Some(4));
+        let (after, _) = bar([false, false, true]);
+        assert!(
+            after.trim_end().ends_with(&format!("+1 {BELL}")),
+            "{after:?}"
+        );
     }
 }
