@@ -64,6 +64,31 @@ A program that asked for the mouse, such as Neovim with `mouse` set, gets its ow
 
 The TUI cannot see `cmd`: mouse reports carry no `cmd`, and most terminals keep `cmd`-click and open URLs themselves, but they see only the part of a URL on one row of a pane. A link a program printed with OSC 8 goes to your terminal, which opens it in its own way; the desktop app shows its target first. Nothing is underlined while the modifier is held, except an OSC 8 link under the pointer in the desktop app.
 
+## Text fields
+
+Every line you type in, in both clients, edits the same way: a prompt such as rename tab or a commit message, each field of a form such as new task, and the query of the palette, the switcher, quick open and find in files. The keys are a shell's:
+
+| Key | Does |
+|---|---|
+| `left`, `right`, `ctrl-b`, `ctrl-f` | move one character |
+| `home`, `end`, `ctrl-a`, `ctrl-e` | move to the start or the end |
+| `alt-b`, `alt-f`, `ctrl-left`, `ctrl-right`, `alt-left`, `alt-right` | move one word back or on |
+| `backspace`, `ctrl-h` | delete the character before the cursor |
+| `delete`, `ctrl-d` | delete the character at the cursor |
+| `ctrl-w` | delete back to a blank: the word before the cursor and its punctuation |
+| `alt-backspace`, `ctrl-backspace` | delete back to the start of a word |
+| `alt-d`, `ctrl-delete`, `alt-delete` | delete on to the end of a word |
+| `ctrl-u` | delete from the start to the cursor |
+| `ctrl-k` | delete from the cursor to the end |
+
+A word is letters and digits, as in readline, so `alt-backspace` takes `rs` from `src/main.rs` where `ctrl-w` takes all of it. A wide character, an emoji or a letter with its accents moves and deletes as one. `enter`, `esc` and `tab` keep their meaning in each dialog, and `up` and `down` move through a list or between the fields of a form. In the TUI without the kitty keyboard protocol, most terminals send `ctrl-backspace` as `ctrl-h`, which deletes one character.
+
+A value twyx fills in for you, such as the tab's name in rename tab or the agent and the count in new task, starts selected. The first character you type replaces it, and so does a paste. `backspace` or `delete` clears it. Any other key keeps it and works as usual: `end` and then typing adds to it, and `ctrl-w` deletes its last word. The `~/` that open project starts with is not selected: what you type goes on from it.
+
+A paste goes in at the cursor as one line: line breaks at its end are left off, a line break inside it and a tab become a space, and other control characters are dropped.
+
+While a field is open, the TUI shows your terminal's cursor in it as a bar, so an input method for Chinese, Japanese or Korean opens its window there. A line longer than the field scrolls to keep the cursor in view.
+
 ## Change a key
 
 Put bindings in `~/.config/twyx/config.toml`. A binding replaces the default for the same key in the same mode, and `none` removes it.
