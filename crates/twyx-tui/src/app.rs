@@ -465,6 +465,7 @@ fn run(
     // Terminal events handled since the screen was last drawn.
     let mut batched = 0;
     let mut mouse = Mouse::new(config.scroll_lines, daemon.hello.minor >= 18);
+    mouse.selects = daemon.hello.minor >= 20;
     // Whether a copy also goes to this machine's own clipboard tool.
     let mut native_clipboard = config.native_clipboard;
     // Whether the focused pane's holder was told to open copy mode and not
@@ -794,6 +795,7 @@ fn run(
             sidebar_told = false;
             client_id = daemon.hello.client;
             mouse.targets = daemon.hello.minor >= 18;
+            mouse.selects = daemon.hello.minor >= 20;
             keymap.reset();
             known(&mut panes, &daemon.hello.panes);
             views.clear();
@@ -901,9 +903,21 @@ fn run(
             screen.set_title(&focused_title)?;
         }
 
+        // A drag held past a pane's edge scrolls it at a steady rate.
+        for action in mouse.tick(Instant::now()) {
+            if let Action::Send(request) = action {
+                let _ = daemon.outgoing.send(request);
+            }
+        }
+        let tick = mouse
+            .next_scroll()
+            .map_or(twyx_core::tuning::CLIENT_TICK, |due| {
+                due.saturating_duration_since(Instant::now())
+                    .min(twyx_core::tuning::CLIENT_TICK)
+            });
         let woken = match from_terminal.pop_front() {
             Some(woken) => woken,
-            None => match wake.recv_timeout(twyx_core::tuning::CLIENT_TICK) {
+            None => match wake.recv_timeout(tick) {
                 Ok(Wake::Daemon(Some(message))) => {
                     from_daemon.push_back(*message);
                     continue;
@@ -1359,6 +1373,7 @@ fn run(
                         }
                         Action::Copy(text) => {
                             copy(screen, &text, native_clipboard)?;
+                            workspaces.message = Some(crate::clipboard::copied_note(&text));
                         }
                     }
                 }

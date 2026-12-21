@@ -6,6 +6,17 @@
 //! for the mouse gets it; otherwise a drag selects text, and the release
 //! copies it. Shift always selects.
 //!
+//! The pane's holder keeps the selection, on the engine's own, when it can
+//! (holder protocol minor 8, through client protocol minor 20): the client
+//! sends where the pointer is, the holder selects and highlights, and on
+//! the release sends the text, so a soft-wrapped line copies as one line.
+//! A double click selects a word, a triple click the whole line, and a drag
+//! past the pane's top or bottom scrolls its history at a steady rate while
+//! the button is held. The selection stays shown after the release until
+//! the next press, or a key typed into the pane. With an older daemon or
+//! holder, or in copy mode, which has the holder's selection, the client
+//! selects the cells it shows instead, as it did before.
+//!
 //! The wheel goes to the pane under the pointer, focused or not, and moves
 //! no focus. A program that asked for the mouse gets the wheel; on the
 //! alternate screen a program gets arrow keys, unless it turned alternate
@@ -13,12 +24,15 @@
 //! its history, with no mode to leave: the next key typed into the pane
 //! brings it back.
 
+use std::time::{Duration, Instant};
+
 use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use twyx_core::keys::Mode;
 use twyx_core::layout::{Cells, Fractions, LeafId, Placed, Side, rule_at, under};
+use twyx_core::select::Clicks;
 use twyx_protocol::client::{PaneState, ToDaemon};
 use twyx_protocol::grid::MouseMode;
-use twyx_protocol::holder::CopyAction;
+use twyx_protocol::holder::{CopyAction, SelectAction, SelectUnit};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 pub use twyx_protocol::view::Selection;
 
@@ -39,9 +53,37 @@ enum Drag {
         resize: bool,
     },
     Select(Selection),
+    /// A selection the pane's holder keeps.
+    Held(Held),
     /// The pane took the press; its drags and release go to it too.
     Pane,
 }
+
+/// A drag that selects in the pane's holder.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    pane: u64,
+    /// Where the press was, in the pane's cells.
+    anchor: (u16, u16),
+    unit: SelectUnit,
+    /// Whether the holder was told to start: at once for a word or a line,
+    /// at the first move off the cell for a plain drag, so a click selects
+    /// nothing.
+    started: bool,
+    /// Where the pointer is, cut to the pane's cells.
+    head: (u16, u16),
+    /// Rows the pointer is past the pane's top, negative, or its bottom.
+    past: i32,
+    /// When the history scrolls next, while the pointer is past an edge.
+    next_scroll: Option<Instant>,
+}
+
+/// How often a drag past a pane's edge scrolls its history.
+const AUTOSCROLL: Duration = Duration::from_millis(50);
+
+/// The most lines one step of that scrolls, the further past the edge the
+/// faster.
+const AUTOSCROLL_LINES: i32 = 4;
 
 /// What the client does with one mouse event.
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +105,12 @@ pub struct Mouse {
     /// Whether the daemon scrolls and sends input to a pane that does not
     /// have the focus: client protocol minor 18 or later.
     pub targets: bool,
+    /// Whether the daemon passes on a holder's selection: client protocol
+    /// minor 20 or later.
+    pub selects: bool,
+    clicks: Clicks,
+    /// The pane that shows the selection this client made last.
+    shown: Option<u64>,
 }
 
 impl Default for Mouse {
@@ -77,7 +125,32 @@ impl Mouse {
             drag: None,
             notch,
             targets,
+            selects: true,
+            clicks: Clicks::default(),
+            shown: None,
         }
+    }
+
+    /// When a drag past a pane's edge next scrolls it, if one does.
+    pub fn next_scroll(&self) -> Option<Instant> {
+        match self.drag {
+            Some(Drag::Held(held)) => held.next_scroll,
+            _ => None,
+        }
+    }
+
+    /// Scrolls the history of a pane a drag holds the pointer past the
+    /// edge of, when it is time, and keeps the selection's end at the edge.
+    pub fn tick(&mut self, now: Instant) -> Vec<Action> {
+        let Some(Drag::Held(mut held)) = self.drag else {
+            return Vec::new();
+        };
+        if held.next_scroll.is_none_or(|due| due > now) {
+            return Vec::new();
+        }
+        held.next_scroll = Some(now + AUTOSCROLL);
+        self.drag = Some(Drag::Held(held));
+        vec![held.extend(scroll_lines(held.past))]
     }
 
     pub fn selection(&self) -> Option<Selection> {
@@ -119,6 +192,10 @@ impl Mouse {
         let (col, row) = (mouse.column, mouse.row);
         let placed = scene.placed();
         let mut actions = Vec::new();
+        // Any press ends the selection shown, wherever it is.
+        if let Some(pane) = self.shown.take() {
+            actions.push(select(pane, SelectAction::Clear));
+        }
 
         if let Some(floating) = placed
             .iter()
@@ -175,6 +252,27 @@ impl Mouse {
         if wants_mouse(scene, pane) && !mouse.modifiers.contains(KeyModifiers::SHIFT) {
             self.drag = Some(Drag::Pane);
             actions.extend(to_focused(scene, mouse));
+        } else if self.selects && holder_selects(scene, pane) {
+            let unit = match self.clicks.press(Instant::now(), pane, local) {
+                1 => SelectUnit::Cell,
+                2 => SelectUnit::Word,
+                _ => SelectUnit::Line,
+            };
+            let mut held = Held {
+                pane,
+                anchor: local,
+                unit,
+                started: false,
+                head: local,
+                past: 0,
+                next_scroll: None,
+            };
+            // A word or a line shows at once; a plain drag waits to move.
+            if unit != SelectUnit::Cell {
+                actions.push(held.start());
+                self.shown = Some(pane);
+            }
+            self.drag = Some(Drag::Held(held));
         } else {
             self.drag = Some(Drag::Select(Selection {
                 pane,
@@ -182,6 +280,62 @@ impl Mouse {
                 head: local,
             }));
         }
+        actions
+    }
+
+    /// A drag, or the release that ends it, of a selection the holder
+    /// keeps: the pointer, cut to the pane's cells, and how far past its
+    /// top or bottom it is.
+    fn drag_held(&mut self, scene: &Scene<'_>, mut held: Held, at: (u16, u16)) -> Vec<Action> {
+        let placed = scene.placed();
+        let Some(target) = placed
+            .iter()
+            .find(|p| p.leaf.terminal().map(|pane| pane.raw()) == Some(held.pane))
+        else {
+            return Vec::new();
+        };
+        let inner = target.inner;
+        if inner.width == 0 || inner.height == 0 {
+            return Vec::new();
+        }
+        let head = (
+            at.0.clamp(inner.x, inner.right() - 1) - inner.x,
+            at.1.clamp(inner.y, inner.bottom() - 1) - inner.y,
+        );
+        let past = if at.1 < inner.y {
+            -i32::from(inner.y - at.1)
+        } else if at.1 >= inner.bottom() {
+            i32::from(at.1 - inner.bottom() + 1)
+        } else {
+            0
+        };
+        let mut actions = Vec::new();
+        let starts = !held.started;
+        if starts {
+            if head == held.anchor && past == 0 {
+                return actions;
+            }
+            // A drag is no double click.
+            self.clicks.reset();
+            actions.push(held.start());
+            self.shown = Some(held.pane);
+        }
+        let scroll = if past != 0 && held.past == 0 {
+            // The history scrolls at once, then at a steady rate.
+            held.next_scroll = Some(Instant::now() + AUTOSCROLL);
+            scroll_lines(past)
+        } else {
+            0
+        };
+        if past == 0 {
+            held.next_scroll = None;
+        }
+        if starts || head != held.head || scroll != 0 {
+            held.head = head;
+            actions.push(held.extend(scroll));
+        }
+        held.past = past;
+        self.drag = Some(Drag::Held(held));
         actions
     }
 
@@ -231,6 +385,7 @@ impl Mouse {
                 };
                 vec![Action::Send(ToDaemon::MoveFloating { leaf, geometry })]
             }
+            Drag::Held(held) => self.drag_held(scene, held, at),
             Drag::Select(selection) => {
                 let placed = scene.placed();
                 if let Some(target) = placed
@@ -252,6 +407,17 @@ impl Mouse {
     }
 
     fn release(&mut self, scene: &Scene<'_>, mouse: MouseEvent) -> Vec<Action> {
+        if let Some(Drag::Held(held)) = self.drag {
+            // Where the button came up, then the copy, of what the holder
+            // selected: the copy happens on the release.
+            let mut actions = self.drag_held(scene, held, (mouse.column, mouse.row));
+            if let Some(Drag::Held(held)) = self.drag.take()
+                && held.started
+            {
+                actions.push(select(held.pane, SelectAction::Copy));
+            }
+            return actions;
+        }
         match self.drag.take() {
             Some(Drag::Select(selection)) if selection.anchor != selection.head => {
                 let text = scene.selected_text(&selection);
@@ -385,6 +551,54 @@ impl Mouse {
     }
 }
 
+impl Held {
+    fn start(&mut self) -> Action {
+        self.started = true;
+        select(
+            self.pane,
+            SelectAction::Start {
+                col: self.anchor.0,
+                row: self.anchor.1,
+                unit: self.unit,
+            },
+        )
+    }
+
+    fn extend(&self, scroll: i32) -> Action {
+        select(
+            self.pane,
+            SelectAction::Extend {
+                col: self.head.0,
+                row: self.head.1,
+                scroll,
+            },
+        )
+    }
+}
+
+fn select(pane: u64, action: SelectAction) -> Action {
+    Action::Send(ToDaemon::Select { pane, action })
+}
+
+/// The lines one step of a drag past an edge scrolls, up when negative.
+fn scroll_lines(past: i32) -> i32 {
+    past.clamp(-AUTOSCROLL_LINES, AUTOSCROLL_LINES)
+}
+
+/// Whether the pane's holder keeps the selection: a holder of minor 8 or
+/// later, which still runs, outside copy mode, which has the holder's
+/// selection. Copy mode is only ever in the focused pane, where a press
+/// selects.
+fn holder_selects(scene: &Scene<'_>, pane: u64) -> bool {
+    let running = scene
+        .panes
+        .get(&pane)
+        .is_some_and(|info| info.state == PaneState::Running);
+    running
+        && scene.keymap.mode() != Mode::Copy
+        && scene.views.get(&pane).is_some_and(|view| view.selects)
+}
+
 /// Whether the pointer moved, with a button held or none.
 pub fn is_motion(kind: MouseEventKind) -> bool {
     matches!(kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
@@ -458,6 +672,8 @@ mod tests {
         keymap: Keymap,
         /// The holders are from before minor 7, adopted after an upgrade.
         old_holders: bool,
+        /// The holders keep the selection: minor 8 or later.
+        holders_select: bool,
     }
 
     /// A shell's screen with 100 lines of history, at its live screen.
@@ -474,6 +690,7 @@ mod tests {
                 states: [PaneState::Running, PaneState::Running],
                 keymap: Keymap::default(),
                 old_holders: false,
+                holders_select: true,
             }
         }
 
@@ -497,6 +714,17 @@ mod tests {
             mouse: &mut Mouse,
             kind: MouseEventKind,
             column: u16,
+        ) -> (Vec<Action>, bool) {
+            self.take_at(mouse, kind, column, 2)
+        }
+
+        /// One event to `mouse`, which keeps its drag, at a cell.
+        fn take_at(
+            &self,
+            mouse: &mut Mouse,
+            kind: MouseEventKind,
+            column: u16,
+            row: u16,
         ) -> (Vec<Action>, bool) {
             let leaf = |n: u64| Leaf::pane(LeafId(n), PaneId::from_raw(n));
             let mut layout = Layout::default();
@@ -532,6 +760,8 @@ mod tests {
             let [mut left, mut right] = self.views.clone();
             left.viewport.scrolls = !self.old_holders;
             right.viewport.scrolls = !self.old_holders;
+            left.selects = self.holders_select && !self.old_holders;
+            right.selects = self.holders_select && !self.old_holders;
             let views = HashMap::from([(1, left), (2, right)]);
             let pen = Pen::on_paper(Theme::sheet(Variant::Dark), Depth::Truecolor);
             let scene = Scene {
@@ -563,7 +793,7 @@ mod tests {
                 MouseEvent {
                     kind,
                     column,
-                    row: 2,
+                    row,
                     modifiers: KeyModifiers::NONE,
                 },
             )
@@ -799,8 +1029,9 @@ mod tests {
         two.take(&mut mouse, MouseEventKind::Up(MouseButton::Left), 15);
 
         // A drag that selects text draws the selection as it grows, and
-        // not again while it stays the same.
+        // not again while it stays the same, where the client selects.
         two.views[1].modes.mouse = MouseMode::Off;
+        two.holders_select = false;
         two.take(&mut mouse, MouseEventKind::Down(MouseButton::Left), RIGHT);
         let (_, changed) = two.take(&mut mouse, MouseEventKind::Drag(MouseButton::Left), 16);
         assert!(changed);
@@ -812,5 +1043,129 @@ mod tests {
     fn a_notch_scrolls_the_lines_the_config_gives() {
         let two = Two::new(shell());
         assert_eq!(two.wheel(&Mouse::new(5, true), true, LEFT), scroll(1, -5));
+    }
+
+    const DOWN: MouseEventKind = MouseEventKind::Down(MouseButton::Left);
+    const UP: MouseEventKind = MouseEventKind::Up(MouseButton::Left);
+    const DRAG: MouseEventKind = MouseEventKind::Drag(MouseButton::Left);
+
+    fn select(pane: u64, action: SelectAction) -> Action {
+        Action::Send(ToDaemon::Select { pane, action })
+    }
+
+    fn start(col: u16, row: u16, unit: SelectUnit) -> Action {
+        select(2, SelectAction::Start { col, row, unit })
+    }
+
+    fn extend(col: u16, row: u16, scroll: i32) -> Action {
+        select(2, SelectAction::Extend { col, row, scroll })
+    }
+
+    #[test]
+    fn a_drag_selects_in_the_holder_and_the_release_copies() {
+        let two = Two::new(shell());
+        let mut mouse = Mouse::default();
+        // A click alone selects nothing.
+        assert_eq!(two.take(&mut mouse, DOWN, RIGHT).0, []);
+        assert_eq!(two.take(&mut mouse, UP, RIGHT).0, []);
+        assert_eq!(two.take(&mut mouse, DOWN, RIGHT + 1).0, []);
+        // The first move off the cell starts it there.
+        assert_eq!(
+            two.take(&mut mouse, DRAG, RIGHT + 3).0,
+            [start(3, 0, SelectUnit::Cell), extend(5, 0, 0)]
+        );
+        assert_eq!(two.take(&mut mouse, DRAG, RIGHT + 3).0, []);
+        assert_eq!(
+            two.take(&mut mouse, UP, RIGHT + 4).0,
+            [extend(6, 0, 0), select(2, SelectAction::Copy)]
+        );
+        // The next press ends it, and is no double click after a drag.
+        assert_eq!(
+            two.take(&mut mouse, DOWN, RIGHT + 4).0,
+            [select(2, SelectAction::Clear)]
+        );
+        assert_eq!(two.take(&mut mouse, UP, RIGHT + 4).0, []);
+    }
+
+    #[test]
+    fn a_double_click_selects_a_word_and_a_triple_click_a_line() {
+        let two = Two::new(shell());
+        let mut mouse = Mouse::default();
+        two.take(&mut mouse, DOWN, RIGHT);
+        two.take(&mut mouse, UP, RIGHT);
+        assert_eq!(
+            two.take(&mut mouse, DOWN, RIGHT).0,
+            [start(2, 0, SelectUnit::Word)]
+        );
+        assert_eq!(
+            two.take(&mut mouse, UP, RIGHT).0,
+            [select(2, SelectAction::Copy)]
+        );
+        assert_eq!(
+            two.take(&mut mouse, DOWN, RIGHT).0,
+            [
+                select(2, SelectAction::Clear),
+                start(2, 0, SelectUnit::Line)
+            ]
+        );
+        // A drag after it extends by lines.
+        assert_eq!(two.take_at(&mut mouse, DRAG, RIGHT, 3).0, [extend(2, 1, 0)]);
+        assert_eq!(
+            two.take_at(&mut mouse, UP, RIGHT, 3).0,
+            [select(2, SelectAction::Copy)]
+        );
+    }
+
+    #[test]
+    fn a_drag_past_the_edge_scrolls_the_history_while_it_is_held() {
+        let two = Two::new(shell());
+        let mut mouse = Mouse::default();
+        two.take_at(&mut mouse, DOWN, RIGHT, 3);
+        // Pane 2's cells are on rows 2 and 3: two rows above them, it
+        // scrolls two lines at once, with the end on its top row.
+        assert_eq!(
+            two.take_at(&mut mouse, DRAG, RIGHT, 0).0,
+            [start(2, 1, SelectUnit::Cell), extend(2, 0, -2)]
+        );
+        let due = mouse.next_scroll().expect("a scroll to come");
+        assert_eq!(mouse.tick(due - Duration::from_millis(1)), []);
+        assert_eq!(mouse.tick(due), [extend(2, 0, -2)]);
+        assert!(mouse.next_scroll().is_some_and(|next| next > due));
+        // Back over the pane it stops.
+        assert_eq!(two.take_at(&mut mouse, DRAG, RIGHT, 3).0, [extend(2, 1, 0)]);
+        assert_eq!(mouse.next_scroll(), None);
+        // Below it, it scrolls down.
+        assert_eq!(
+            two.take_at(&mut mouse, DRAG, RIGHT + 1, 4).0,
+            [extend(3, 1, 1)]
+        );
+        assert_eq!(
+            two.take_at(&mut mouse, UP, RIGHT + 1, 4).0,
+            [select(2, SelectAction::Copy)]
+        );
+        assert_eq!(mouse.next_scroll(), None, "the release ends it");
+    }
+
+    #[test]
+    fn an_older_daemon_or_holder_or_copy_mode_selects_in_the_client() {
+        let copies = |two: &Two, mouse: &mut Mouse| {
+            two.take(mouse, DOWN, RIGHT);
+            two.take(mouse, DRAG, RIGHT + 3);
+            assert!(mouse.selection().is_some(), "the client selects");
+            two.take(mouse, UP, RIGHT + 3).0
+        };
+        let mut two = Two::new(shell());
+        two.holders_select = false;
+        // The view is blank: the client copies nothing.
+        assert_eq!(copies(&two, &mut Mouse::default()), []);
+        let two = Two::new(shell());
+        let mut old = Mouse {
+            selects: false,
+            ..Mouse::default()
+        };
+        assert_eq!(copies(&two, &mut old), []);
+        let mut two = Two::new(shell());
+        two.keymap.open(Mode::Copy);
+        assert_eq!(copies(&two, &mut Mouse::default()), []);
     }
 }

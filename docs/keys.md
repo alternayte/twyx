@@ -40,6 +40,10 @@ The wheel goes to the pane under the pointer, whether it has the focus or not, a
 
 A program on the alternate screen, such as `less` or Neovim, gets arrow keys from the wheel, three a notch, as most terminals send them, unless it turned that off (alternate scroll, `CSI ? 1007 l`). A program that asked for the mouse gets the wheel itself.
 
+A drag over the focused pane selects text, unless the program in it asked for the mouse; with `shift` held it always selects. A double click selects a word and a triple click the whole line, and a drag after either goes on by words or lines. A word is letters, digits and `_-./~:@%+#?=&`, so a double click takes all of a path such as `src/main.rs:12` or a URL. The terminal engine in the pane's holder keeps the selection, so a line that wrapped because it was too long for the pane copies as one line, and wide characters copy as they are. A drag past the pane's top or bottom scrolls its history, faster the further past it the pointer is, for as long as the button is held. The selection stays on its text while output arrives or the pane scrolls.
+
+The TUI copies the selection when you let go of the button, and the status bar says how many characters it copied. The selection stays shown until the next click, a key typed or a paste into the pane, or until its text is gone: erased, written over, or dropped off the top of the history. The desktop app copies it with `cmd-c` (`ctrl-shift-c` on Linux). Every client of the pane sees the same selection. In copy mode, and in a pane whose holder is from twyx 0.2 or earlier, a selection covers only the cells on screen, and a wrapped line copies as several. See [the config](config.md#clipboard) for how the copy reaches the clipboard.
+
 ## Change a key
 
 Put bindings in `~/.config/twyx/config.toml`. A binding replaces the default for the same key in the same mode, and `none` removes it.
