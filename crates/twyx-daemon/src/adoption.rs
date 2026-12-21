@@ -183,7 +183,9 @@ impl Daemon {
                 let _ = std::fs::remove_file(&socket);
                 if late {
                     self.settle_unanswered(pane);
-                    self.revive(pane, false);
+                    if !self.revive(pane, false) {
+                        self.resume_later(pane);
+                    }
                     if self.panes.contains_key(&pane) && self.leaf_of(pane).is_none() {
                         // A leafless pane start-up kept for its holder goes.
                         self.reconcile();

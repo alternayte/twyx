@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use twyx_core::keys::CopyMotion;
 use twyx_core::layout::Axis;
 use twyx_protocol::client::{
-    FromDaemon, Launch, MAJOR, MINOR, PaneState, Place, ServerHello, ToDaemon,
+    Closing, FromDaemon, Launch, MAJOR, MINOR, PaneState, Place, ServerHello, ToDaemon,
 };
 use twyx_protocol::holder::{CopyAction, PaneColours, SelectAction, SelectUnit, ToHolder};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
@@ -2180,4 +2180,233 @@ fn pane_new_inside_a_pane_goes_beside_it_and_moves_no_client() {
             .and_then(|leaf| leaf.terminal())
     });
     assert_eq!(focused.map(|pane| pane.raw()), Some(caller));
+}
+
+/// The ids of the client's tabs, in order.
+fn tab_order(client: &Client) -> Vec<u64> {
+    client
+        .workspace
+        .as_ref()
+        .map(|workspace| workspace.tabs.iter().map(|tab| tab.tab).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn tabs_move_and_keep_their_order_after_the_daemon_restarts() {
+    let mut sandbox = Sandbox::new("movetab");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    let cwd = sandbox.cwd();
+    new_pane_at(&mut client, &cwd, sh("exec cat"), Place::Split(Axis::Row));
+    new_pane_at(&mut client, &cwd, sh("exec cat"), Place::NewTab);
+    new_pane_at(&mut client, &cwd, sh("exec cat"), Place::NewTab);
+    client.wait_until("three tabs", |c| c.tab_count() == 3);
+    let [a, b, c] = <[u64; 3]>::try_from(tab_order(&client)).expect("three tabs");
+
+    let moved = |client: &mut Client, message: ToDaemon, order: [u64; 3]| {
+        client.send(&message).expect("move a tab");
+        client.wait_until(&format!("the order {order:?}"), |client| {
+            tab_order(client) == order
+        });
+    };
+    moved(&mut client, ToDaemon::MoveTab { tab: a, to: 2 }, [b, c, a]);
+    moved(&mut client, ToDaemon::MoveTab { tab: c, to: 0 }, [c, b, a]);
+    // Past the end is the end.
+    moved(&mut client, ToDaemon::MoveTab { tab: c, to: 99 }, [b, a, c]);
+    // The shown tab moves one place, and wraps at the ends.
+    client
+        .send(&ToDaemon::SelectTab { tab: a })
+        .expect("show a");
+    client.wait_until("a shown", |client| client.tab == Some(a));
+    moved(
+        &mut client,
+        ToDaemon::ShiftTab { forward: false },
+        [a, b, c],
+    );
+    moved(
+        &mut client,
+        ToDaemon::ShiftTab { forward: false },
+        [b, c, a],
+    );
+    moved(&mut client, ToDaemon::ShiftTab { forward: true }, [a, b, c]);
+    moved(&mut client, ToDaemon::ShiftTab { forward: true }, [b, a, c]);
+    assert_eq!(
+        client.tab,
+        Some(a),
+        "moving a tab does not change the tab shown"
+    );
+
+    drop(client);
+    sandbox.kill();
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    client.wait_until("the workspace", |client| client.tab_count() == 3);
+    assert_eq!(
+        tab_order(&client),
+        [b, a, c],
+        "the order outlives the daemon"
+    );
+}
+
+/// The leaf that shows a pane.
+fn leaf_of(client: &Client, pane: u64) -> twyx_core::layout::LeafId {
+    client
+        .workspace
+        .as_ref()
+        .and_then(|workspace| {
+            workspace
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.layout.leaves())
+                .find(|leaf| leaf.terminal().map(|shown| shown.raw()) == Some(pane))
+        })
+        .expect("a leaf for the pane")
+        .id
+}
+
+/// Asks to close, and gives the question the daemon answers with.
+fn ask_close(client: &mut Client, what: Closing) -> (Closing, Vec<String>) {
+    client
+        .send(&ToDaemon::Close { what, ask: true })
+        .expect("ask to close");
+    client.expect("a question before closing", |message| match message {
+        FromDaemon::ConfirmClose { what, programs } => Some((*what, programs.clone())),
+        _ => None,
+    })
+}
+
+/// Asks to close a tab until the programs it names pass `done`.
+fn wait_for_programs(client: &mut Client, tab: u64, done: impl Fn(&[String]) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, programs) = ask_close(client, Closing::Tab(tab));
+        if done(&programs) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the tab runs {programs:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn closing_a_pane_or_a_tab_that_runs_a_program_asks_first() {
+    let mut sandbox = Sandbox::new("confirm");
+    sandbox.start();
+    let mut client = sandbox.connect(120, 12);
+    let cwd = sandbox.cwd();
+    let ended = new_pane_at(&mut client, &cwd, sh("exit 3"), Place::Split(Axis::Row));
+    let busy = new_pane_at(&mut client, &cwd, sh("exec cat"), Place::Split(Axis::Row));
+    let shell = new_pane_at(&mut client, &cwd, Launch::Shell, Place::Split(Axis::Row));
+    client.wait_until("the command ended", |c| {
+        c.panes.get(&ended).map(|info| info.state.clone()) == Some(PaneState::Exited { code: 3 })
+    });
+    let tab = tab_of(&client, busy).expect("a tab");
+
+    // An ended pane closes at once.
+    client
+        .send(&ToDaemon::Close {
+            what: Closing::Leaf(leaf_of(&client, ended)),
+            ask: true,
+        })
+        .expect("close the ended pane");
+    client.wait_until("the ended pane closed", |c| !c.panes.contains_key(&ended));
+
+    // A pane that runs its command asks, and stays.
+    let busy_leaf = leaf_of(&client, busy);
+    let (what, programs) = ask_close(&mut client, Closing::Leaf(busy_leaf));
+    assert_eq!(what, Closing::Leaf(busy_leaf));
+    assert!(!programs.is_empty());
+    assert!(client.panes.contains_key(&busy));
+
+    // A shell asks while it runs a program, and not at its prompt. The
+    // shell has the focus.
+    client.type_text("sleep 30\r");
+    wait_for_programs(&mut client, tab, |programs| {
+        programs.iter().any(|program| program == "sleep")
+    });
+    let shell_leaf = leaf_of(&client, shell);
+    assert_eq!(
+        ask_close(&mut client, Closing::FocusedPane),
+        (Closing::Leaf(shell_leaf), vec!["sleep".to_owned()])
+    );
+    client
+        .send(&ToDaemon::Input(InputEvent::Key(KeyEvent::press(
+            KeyCode::Char('c'),
+            Modifiers::CTRL,
+        ))))
+        .expect("interrupt sleep");
+    wait_for_programs(&mut client, tab, |programs| {
+        !programs.iter().any(|program| program == "sleep")
+    });
+    client
+        .send(&ToDaemon::Close {
+            what: Closing::Leaf(shell_leaf),
+            ask: true,
+        })
+        .expect("close the shell");
+    client.wait_until("the idle shell closed", |c| !c.panes.contains_key(&shell));
+
+    // The tab asks for its busy pane; once confirmed, it closes.
+    let (what, _) = ask_close(&mut client, Closing::FocusedTab);
+    assert_eq!(what, Closing::Tab(tab));
+    assert!(client.panes.contains_key(&busy));
+    client
+        .send(&ToDaemon::Close { what, ask: false })
+        .expect("close the tab");
+    client.wait_until("the tab closed", |c| !c.panes.contains_key(&busy));
+}
+
+#[test]
+fn a_bell_in_a_background_tab_rings_once_and_marks_the_pane_until_it_is_seen() {
+    let mut sandbox = Sandbox::new("bell");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    let cwd = sandbox.cwd();
+    let ring = sandbox.root.join("ring");
+    let notify = sandbox.root.join("notify");
+    let wait = |file: &Path| format!("while [ ! -e '{}' ]; do sleep 0.05; done", file.display());
+    let script = format!(
+        "{}; printf '\\a'; sleep 0.3; printf '\\a'; {}; printf '\\033]9;build ended\\033\\\\'; exec cat",
+        wait(&ring),
+        wait(&notify)
+    );
+    let bell = new_pane_at(&mut client, &cwd, sh(&script), Place::Split(Axis::Row));
+    client.wait_until("its tab", |c| c.tab.is_some());
+    let bell_tab = client.tab.expect("a tab");
+    new_pane_at(&mut client, &cwd, sh("exec cat"), Place::NewTab);
+    client.wait_until("the new tab shown", |c| {
+        c.tab.is_some() && c.tab != Some(bell_tab)
+    });
+
+    std::fs::write(&ring, "").expect("ring");
+    client.wait_until("the pane marked", |c| c.bells == vec![bell]);
+    // Two bells a moment apart ring the terminal once.
+    let quiet = Instant::now() + Duration::from_millis(1500);
+    while client.pump_before(quiet) {}
+    assert_eq!(client.rung, vec![bell]);
+
+    // Its notification goes out as an agent's would.
+    std::fs::write(&notify, "").expect("notify");
+    client.wait_until("the notification", |c| !c.notices.is_empty());
+    assert!(
+        client.notices[0].0.starts_with("build ended · "),
+        "{:?}",
+        client.notices
+    );
+    assert!(!client.notices[0].1, "without a sound");
+
+    // Seen, the mark goes.
+    client
+        .send(&ToDaemon::SelectTab { tab: bell_tab })
+        .expect("select the bell's tab");
+    client.wait_until("the mark gone", |c| c.bells.is_empty());
+
+    // A client that comes is told of the marks even when there are none:
+    // one that comes back after a restart still shows the old ones.
+    let mut second = sandbox.connect(80, 10);
+    let panes = second.expect("the bell marks", |message| match message {
+        FromDaemon::Bells { panes } => Some(panes.clone()),
+        _ => None,
+    });
+    assert_eq!(panes, Vec::<u64>::new());
 }

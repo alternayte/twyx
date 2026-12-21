@@ -6,6 +6,7 @@ use twyx_core::layout::{Leaf, LeafId};
 use twyx_core::palette::{Found, search};
 
 use crate::client::{Overview, ToDaemon, WorkspaceInfo};
+use crate::field::{Edit, Field};
 use crate::sidebar::Target;
 
 /// What a palette entry does.
@@ -77,7 +78,7 @@ impl Scope {
 /// The palette, the switcher or quick open while it is open.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Picker {
-    pub query: String,
+    pub query: Field,
     pub selected: usize,
     pub scope: Scope,
 }
@@ -113,48 +114,39 @@ impl Picker {
     pub fn found(&self, entries: &[Entry]) -> Vec<Found> {
         search(
             entries.iter().map(|entry| entry.label.as_str()),
-            &self.query,
+            self.query.as_str(),
         )
     }
 
     /// Typing edits the query, up and down move the choice, enter takes
     /// it, and esc closes.
     pub fn key(&mut self, chord: Chord, entries: &[Entry]) -> Pick {
-        let typed = match chord.key {
-            Key::Char(ch) if !chord.ctrl && !chord.alt => Some(ch),
-            _ => None,
-        };
         let found = self.found(entries);
-        match (chord.key, typed) {
-            (Key::Escape, _) => Pick::Close,
-            (Key::Enter, _) => found.get(self.selected).map_or(Pick::Close, |found| {
+        match chord.key {
+            Key::Escape => Pick::Close,
+            Key::Enter => found.get(self.selected).map_or(Pick::Close, |found| {
                 Pick::Choose(entries[found.index].choice.clone())
             }),
-            (Key::Up, _) => {
+            Key::Up => {
                 self.selected = self.selected.saturating_sub(1);
                 Pick::Stay
             }
-            (Key::Down, _) => {
+            Key::Down => {
                 self.selected = (self.selected + 1).min(found.len().saturating_sub(1));
                 Pick::Stay
             }
-            (Key::Backspace, _) => {
-                self.query.pop();
-                self.selected = 0;
+            _ => {
+                if self.query.key(chord) == Edit::Changed {
+                    self.selected = 0;
+                }
                 Pick::Stay
             }
-            (_, Some(ch)) => {
-                self.query.push(ch);
-                self.selected = 0;
-                Pick::Stay
-            }
-            _ => Pick::Stay,
         }
     }
 
-    /// Pasted text goes into the query.
+    /// Pasted text goes into the query, as one line.
     pub fn paste(&mut self, text: &str) {
-        self.query.push_str(text);
+        self.query.paste(text);
         self.selected = 0;
     }
 }
@@ -191,7 +183,10 @@ pub fn entries(
                 .filter(|command| {
                     !matches!(
                         command,
-                        Command::Enter(_) | Command::GoToTab(_) | Command::Palette
+                        Command::Enter(_)
+                            | Command::GoToTab(_)
+                            | Command::GoToWorkspace(_)
+                            | Command::Palette
                     )
                 })
                 // Every command stays in reach of the keyboard, bound or not;
@@ -289,4 +284,54 @@ pub fn entries(
     }
     lines.extend(file_entries());
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(label: &str) -> Entry {
+        Entry {
+            label: label.to_owned(),
+            kind: "file".to_owned(),
+            choice: Choice::File(label.to_owned()),
+        }
+    }
+
+    #[test]
+    fn the_query_is_a_text_field_and_an_edit_takes_the_choice_back_to_the_top() {
+        let entries = [entry("src/main.rs"), entry("src/lib.rs"), entry("README")];
+        let mut picker = Picker::files();
+        for ch in "srcmain".chars() {
+            picker.key(Chord::plain(Key::Char(ch)), &entries);
+        }
+        assert_eq!(picker.query.as_str(), "srcmain");
+        // Back over `main`, to put the slash in.
+        for _ in 0..4 {
+            picker.key(Chord::plain(Key::Left), &entries);
+        }
+        picker.key(Chord::plain(Key::Char('/')), &entries);
+        assert_eq!(picker.query.as_str(), "src/main");
+        assert_eq!(picker.query.before(), "src/");
+
+        picker.key(Chord::ctrl(Key::Char('k')), &entries);
+        assert_eq!(picker.found(&entries).len(), 2);
+        picker.key(Chord::plain(Key::Down), &entries);
+        assert_eq!(picker.selected, 1, "down still moves the choice");
+        picker.key(Chord::plain(Key::Home), &entries);
+        assert_eq!(picker.selected, 1, "a move keeps the choice");
+        picker.key(Chord::ctrl(Key::Char('d')), &entries);
+        assert_eq!(picker.query.as_str(), "rc/");
+        assert_eq!(picker.selected, 0, "an edit takes it back to the top");
+
+        picker.key(Chord::ctrl(Key::Char('e')), &entries);
+        picker.key(Chord::ctrl(Key::Char('w')), &entries);
+        assert!(picker.query.is_empty());
+        picker.paste("READ\nME\n");
+        assert_eq!(picker.query.as_str(), "READ ME");
+        assert_eq!(
+            picker.key(Chord::plain(Key::Enter), &entries),
+            Pick::Choose(Choice::File("README".to_owned()))
+        );
+    }
 }

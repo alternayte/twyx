@@ -178,6 +178,49 @@ fn invariant_7_a_holder_keeps_the_exit_and_final_screen_until_the_daemon_acknowl
         .expect("the holder exits after the acknowledgement");
 }
 
+#[test]
+fn a_holder_gives_its_text_to_read_until_the_daemon_acknowledges_the_exit() {
+    let (fixture, handle) = Fixture::new(
+        "i=1; while [ $i -le 20 ]; do echo row $i; i=$((i+1)); done; printf done",
+        Duration::from_secs(5),
+    );
+    let (mut reader, mut writer, _) = fixture.attach();
+    read_until_exit(&mut reader);
+    let mut ask = |id: u64, lines: Option<u32>| {
+        wire::write(
+            &mut writer,
+            &ToHolder::Read {
+                id,
+                lines,
+                ansi: false,
+            },
+        )
+        .expect("ask for the text");
+        loop {
+            match read(&mut reader) {
+                FromHolder::Read {
+                    id: answered,
+                    text,
+                    truncated,
+                } if answered == id => {
+                    assert!(!truncated);
+                    break text;
+                }
+                FromHolder::Frame { .. } | FromHolder::Signal(_) => {}
+                other => panic!("unexpected message {other:?}"),
+            }
+        }
+    };
+    // The screen is six rows; the last lines reach into the history.
+    assert_eq!(ask(1, None), "row 16\nrow 17\nrow 18\nrow 19\nrow 20\ndone");
+    assert_eq!(ask(2, Some(2)), "row 20\ndone");
+    assert!(ask(3, Some(u32::MAX)).starts_with("row 1\nrow 2\n"));
+    wire::write(&mut writer, &ToHolder::AckExit).expect("send the acknowledgement");
+    handle
+        .join()
+        .expect("the holder exits after the acknowledgement");
+}
+
 fn read_until_exit(reader: &mut BufReader<UnixStream>) -> ExitState {
     loop {
         match read(reader) {

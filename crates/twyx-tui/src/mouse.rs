@@ -25,8 +25,16 @@
 //! minor 8, through client protocol minor 20); with an older one the
 //! client reads the row it shows.
 //!
+//! On the tab bar, a click shows a tab, or the nearest tab a `+3` count
+//! hides, and the wheel shows the previous or next tab. A tab dragged along
+//! the bar moves to where the pointer is, once the pointer goes past
+//! another tab the way it moves (client protocol minor 21). The tab bar's
+//! own layout finds the tab under the pointer, so the click lands on what
+//! was drawn there.
+//!
 //! The wheel goes to the pane under the pointer, focused or not, and moves
-//! no focus. A program that asked for the mouse gets the wheel; on the
+//! no focus. [`twyx_protocol::wheel`] says what it does there, as in the
+//! desktop client. A program that asked for the mouse gets the wheel; on the
 //! alternate screen a program gets arrow keys, unless it turned alternate
 //! scroll off; anywhere else the wheel scrolls the pane's viewport through
 //! its history, with no mode to leave: the next key typed into the pane
@@ -39,12 +47,14 @@ use twyx_core::keys::Mode;
 use twyx_core::layout::{Cells, Fractions, LeafId, Placed, Side, rule_at, under};
 use twyx_core::links::Target;
 use twyx_core::select::Clicks;
-use twyx_protocol::client::{PaneState, ToDaemon};
+use twyx_protocol::client::{PaneState, TOO_OLD_TO_MOVE, ToDaemon};
 use twyx_protocol::grid::MouseMode;
-use twyx_protocol::holder::{CopyAction, SelectAction, SelectUnit};
-use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
+use twyx_protocol::holder::{SelectAction, SelectUnit};
 pub use twyx_protocol::view::Selection;
+use twyx_protocol::view::View;
+use twyx_protocol::wheel::{Over, Wheel};
 
+use crate::chrome::bars::Slot;
 use crate::compositor::Scene;
 use crate::input;
 
@@ -66,6 +76,14 @@ enum Drag {
     Held(Held),
     /// The pane took the press; its drags and release go to it too.
     Pane,
+    /// A tab dragged along the tab bar.
+    Tab {
+        tab: u64,
+        /// The pointer's last column.
+        last: u16,
+        /// Whether the user heard that the daemon cannot move tabs.
+        told: bool,
+    },
 }
 
 /// A drag that selects in the pane's holder.
@@ -109,6 +127,8 @@ pub enum Action {
         pane: u64,
         target: Target,
     },
+    /// A note for the status bar.
+    Note(String),
 }
 
 /// A press that opens what is under it if the button comes up on the
@@ -132,6 +152,8 @@ pub struct Mouse {
     /// Whether the daemon passes on a holder's selection: client protocol
     /// minor 20 or later.
     pub selects: bool,
+    /// Whether the daemon moves tabs: client protocol minor 21 or later.
+    pub moves_tabs: bool,
     clicks: Clicks,
     /// The pane that shows the selection this client made last.
     shown: Option<u64>,
@@ -152,6 +174,7 @@ impl Mouse {
             notch,
             targets,
             selects: true,
+            moves_tabs: true,
             clicks: Clicks::default(),
             shown: None,
             link: None,
@@ -223,6 +246,10 @@ impl Mouse {
         // Any press ends the selection shown, wherever it is.
         if let Some(pane) = self.shown.take() {
             actions.push(select(pane, SelectAction::Clear));
+        }
+        if on_tab_bar(scene, mouse) {
+            actions.extend(self.press_tab(scene, col));
+            return actions;
         }
 
         if let Some(floating) = placed
@@ -482,6 +509,95 @@ impl Mouse {
                 Vec::new()
             }
             Drag::Pane => to_focused(scene, mouse).into_iter().collect(),
+            Drag::Tab { tab, last, told } => self.drag_tab(scene, tab, last, told, at.0),
+        }
+    }
+
+    /// A press on the tab bar: a tab shows and can be dragged; a count of
+    /// hidden tabs shows the nearest of them.
+    fn press_tab(&mut self, scene: &Scene<'_>, column: u16) -> Vec<Action> {
+        let Some(workspace) = scene.workspace else {
+            return Vec::new();
+        };
+        let tabs = &workspace.tabs;
+        let index = match scene.tab_slot(column) {
+            Some(Slot::Tab(index)) => index,
+            Some(Slot::Before(count)) => count.saturating_sub(1),
+            Some(Slot::After(count)) => tabs.len().saturating_sub(count),
+            None => return Vec::new(),
+        };
+        let Some(tab) = tabs.get(index).map(|tab| tab.tab) else {
+            return Vec::new();
+        };
+        if matches!(scene.tab_slot(column), Some(Slot::Tab(_))) {
+            self.drag = Some(Drag::Tab {
+                tab,
+                last: column,
+                told: false,
+            });
+        }
+        if Some(tab) == scene.tab {
+            return Vec::new();
+        }
+        vec![Action::Send(ToDaemon::SelectTab { tab })]
+    }
+
+    /// A dragged tab moves to the tab under the pointer once the pointer,
+    /// moving that way, is over it: a wide tab dragged past a narrow one
+    /// does not swap back while the pointer is still over itself.
+    fn drag_tab(
+        &mut self,
+        scene: &Scene<'_>,
+        tab: u64,
+        last: u16,
+        told: bool,
+        column: u16,
+    ) -> Vec<Action> {
+        self.drag = Some(Drag::Tab {
+            tab,
+            last: column,
+            told,
+        });
+        let Some(from) = scene
+            .workspace
+            .and_then(|workspace| workspace.tabs.iter().position(|entry| entry.tab == tab))
+        else {
+            return Vec::new();
+        };
+        let Some(Slot::Tab(to)) = scene.tab_slot(column) else {
+            return Vec::new();
+        };
+        let onward = (to > from && column > last) || (to < from && column < last);
+        if !onward {
+            return Vec::new();
+        }
+        if !self.moves_tabs {
+            if told {
+                return Vec::new();
+            }
+            self.drag = Some(Drag::Tab {
+                tab,
+                last: column,
+                told: true,
+            });
+            return vec![Action::Note(TOO_OLD_TO_MOVE.to_owned())];
+        }
+        vec![Action::Send(ToDaemon::MoveTab { tab, to })]
+    }
+
+    /// The wheel over the tab bar shows the previous or next tab, and stops
+    /// at the ends.
+    fn wheel_tab(scene: &Scene<'_>, up: bool) -> Vec<Action> {
+        let Some(workspace) = scene.workspace else {
+            return Vec::new();
+        };
+        let at = scene.active_tab();
+        let next = if up { at.checked_sub(1) } else { Some(at + 1) };
+        match next.and_then(|index| workspace.tabs.get(index)) {
+            Some(tab) if Some(tab.tab) != scene.tab => {
+                vec![Action::Send(ToDaemon::SelectTab { tab: tab.tab })]
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -530,29 +646,21 @@ impl Mouse {
         let Some(pane) = target.leaf.terminal().map(|pane| pane.raw()) else {
             return Vec::new();
         };
-        let focused = Some(target.leaf.id) == scene.focus;
-        let running = scene
-            .panes
-            .get(&pane)
-            .is_some_and(|info| info.state == PaneState::Running);
-        if !running || !wants_mouse(scene, pane) || (!focused && !self.targets) {
+        let Some(view) = scene.views.get(&pane) else {
+            return Vec::new();
+        };
+        let over = self.over(scene, target, pane, view);
+        if !over.sideways() {
             return Vec::new();
         }
-        local(target, mouse)
-            .and_then(|local| input::to_input(Event::Mouse(local)))
-            .map(|event| {
-                Action::Send(if focused {
-                    ToDaemon::Input(event)
-                } else {
-                    ToDaemon::InputTo { pane, event }
-                })
-            })
-            .into_iter()
-            .collect()
+        report(&over, target, mouse)
     }
 
     /// The wheel over the pane under the pointer.
     fn wheel(&self, scene: &Scene<'_>, mouse: MouseEvent) -> Vec<Action> {
+        if on_tab_bar(scene, mouse) {
+            return Self::wheel_tab(scene, mouse.kind == MouseEventKind::ScrollUp);
+        }
         let placed = scene.placed();
         let Some(target) = under(&placed, mouse.column, mouse.row).filter(|p| p.content) else {
             return Vec::new();
@@ -563,78 +671,34 @@ impl Mouse {
         let Some(view) = scene.views.get(&pane) else {
             return Vec::new();
         };
-        let focused = Some(target.leaf.id) == scene.focus;
+        let over = self.over(scene, target, pane, view);
         let up = mouse.kind == MouseEventKind::ScrollUp;
         let notch = i32::from(self.notch.max(1));
-        let lines = if up { -notch } else { notch };
-        // The old way, copy mode, for a daemon from before minor 18 or a
-        // holder from before minor 7 that outlived an upgrade: neither
-        // scrolls a viewport without it, and copy mode reaches only the
-        // focused pane.
-        let old = !self.targets || !view.viewport.scrolls;
-        if old && !focused {
-            return Vec::new();
+        let wheel = over.wheel(up);
+        if wheel == Wheel::Report {
+            return report(&over, target, mouse);
         }
-        // Copy mode the user opened scrolls its own cursor, as it always
-        // did. A holder that scrolls does that for a Scroll to its pane, so
-        // a wheel over another pane never moves the one in copy mode.
-        if focused && scene.keymap.mode() == Mode::Copy {
-            return vec![Action::Send(if old {
-                ToDaemon::Copy(CopyAction::Scroll(lines))
-            } else {
-                ToDaemon::Scroll { pane, lines }
-            })];
+        let opens = (wheel == Wheel::OpenCopy).then_some(Action::OpenCopy);
+        let sent = over.scroll(wheel, if up { -notch } else { notch });
+        opens
+            .into_iter()
+            .chain(sent.into_iter().map(Action::Send))
+            .collect()
+    }
+
+    /// The pane under the pointer, for what the wheel does there.
+    fn over<'a>(&self, scene: &Scene<'_>, target: &Placed, pane: u64, view: &'a View) -> Over<'a> {
+        Over {
+            pane,
+            view,
+            running: scene
+                .panes
+                .get(&pane)
+                .is_some_and(|info| info.state == PaneState::Running),
+            focused: Some(target.leaf.id) == scene.focus,
+            copying: scene.keymap.mode() == Mode::Copy,
+            targets: self.targets,
         }
-        let running = scene
-            .panes
-            .get(&pane)
-            .is_some_and(|info| info.state == PaneState::Running);
-        let input = |event: InputEvent| {
-            Action::Send(if focused {
-                ToDaemon::Input(event)
-            } else {
-                ToDaemon::InputTo { pane, event }
-            })
-        };
-        if running && view.modes.mouse != MouseMode::Off {
-            return local(target, mouse)
-                .and_then(|local| input::to_input(Event::Mouse(local)))
-                .map(input)
-                .into_iter()
-                .collect();
-        }
-        if view.modes.alt_screen {
-            // Alternate scroll (DECSET 1007), on unless the program turned it
-            // off: the program gets arrow keys, as a terminal sends them.
-            if !running || !view.viewport.alternate_scroll {
-                return Vec::new();
-            }
-            let code = if up { KeyCode::Up } else { KeyCode::Down };
-            return (0..notch)
-                .map(|_| input(InputEvent::Key(KeyEvent::press(code, Modifiers::empty()))))
-                .collect();
-        }
-        // A pane whose holder is gone has no history to scroll.
-        if !running {
-            return Vec::new();
-        }
-        if old {
-            // Copy mode shows in the status bar and closes with its keys;
-            // only up into a history there is.
-            return if up && view.viewport.up < view.scrollback {
-                vec![
-                    Action::OpenCopy,
-                    Action::Send(ToDaemon::Copy(CopyAction::Scroll(lines))),
-                ]
-            } else {
-                Vec::new()
-            };
-        }
-        // The holder knows where the viewport is and stops it at either
-        // end; down at the live screen moves nothing there. The viewport
-        // here is only as new as the pane's last frame, and a burst of
-        // notches, up then down, comes before the next one.
-        vec![Action::Send(ToDaemon::Scroll { pane, lines })]
     }
 }
 
@@ -687,6 +751,12 @@ fn holder_selects(scene: &Scene<'_>, pane: u64) -> bool {
 }
 
 /// Whether the pointer moved, with a button held or none.
+/// Whether an event is on the tab bar: its row, right of a docked sidebar.
+fn on_tab_bar(scene: &Scene<'_>, mouse: MouseEvent) -> bool {
+    let bar = scene.tab_bar_area();
+    mouse.row == bar.y && mouse.column >= bar.x && mouse.column < bar.right()
+}
+
 pub fn is_motion(kind: MouseEventKind) -> bool {
     matches!(kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
 }
@@ -706,6 +776,15 @@ fn to_focused(scene: &Scene<'_>, mouse: MouseEvent) -> Option<Action> {
         .find(|p| Some(p.leaf.id) == scene.focus && p.content)?;
     input::to_input(Event::Mouse(local(target, mouse)?))
         .map(|event| Action::Send(ToDaemon::Input(event)))
+}
+
+/// The wheel as a mouse report to a pane whose program asked for them.
+fn report(over: &Over<'_>, target: &Placed, mouse: MouseEvent) -> Vec<Action> {
+    local(target, mouse)
+        .and_then(|local| input::to_input(Event::Mouse(local)))
+        .map(|event| Action::Send(over.input(event)))
+        .into_iter()
+        .collect()
 }
 
 /// The event in a pane's own cells, cut to its edges.
@@ -742,8 +821,10 @@ mod tests {
     use twyx_core::pane::PaneId;
     use twyx_core::theme::{Theme, Variant};
     use twyx_protocol::client::{Launch, PaneInfo, TabInfo, WorkspaceInfo};
-    use twyx_protocol::input::{MouseAction, MouseButton as Button};
-    use twyx_protocol::view::View;
+    use twyx_protocol::holder::CopyAction;
+    use twyx_protocol::input::{
+        InputEvent, KeyCode, KeyEvent, Modifiers, MouseAction, MouseButton as Button,
+    };
 
     use super::*;
     use crate::chrome::{Depth, Pen};
@@ -870,6 +951,7 @@ mod tests {
                 notice: None,
                 overview: None,
                 inbox: &[],
+                bells: &std::collections::BTreeSet::new(),
                 reviews: &Reviews::default(),
                 documents: &Documents::default(),
                 tops: &Tops::default(),
@@ -1359,5 +1441,308 @@ mod tests {
         // A blank cell opens nothing.
         two.take(&mut old, DOWN, RIGHT + 4);
         assert_eq!(two.take(&mut old, UP, RIGHT + 4).0, []);
+    }
+
+    /// A tab bar `cols` wide over tabs named by `names`, with ids from 10,
+    /// showing the tab at `active`; the tab at `zoomed` zooms a pane.
+    struct Bar {
+        names: Vec<String>,
+        cols: u16,
+        active: usize,
+        zoomed: Option<usize>,
+        keymap: Keymap,
+    }
+
+    impl Bar {
+        fn new(names: &[&str], cols: u16, active: usize) -> Self {
+            Self {
+                names: names.iter().map(|name| (*name).to_owned()).collect(),
+                cols,
+                active,
+                zoomed: None,
+                keymap: Keymap::default(),
+            }
+        }
+
+        fn tab(index: usize) -> u64 {
+            10 + index as u64
+        }
+
+        fn workspace(&self) -> WorkspaceInfo {
+            WorkspaceInfo {
+                workspace: 1,
+                name: "default".to_owned(),
+                directory: "/home/n/project".to_owned(),
+                worktree: None,
+                tabs: self
+                    .names
+                    .iter()
+                    .enumerate()
+                    .map(|(index, name)| {
+                        let mut layout = Layout::default();
+                        let pane = 100 + index as u64;
+                        layout.split(
+                            None,
+                            Leaf::pane(LeafId(pane), PaneId::from_raw(pane)),
+                            Axis::Row,
+                        );
+                        if self.zoomed == Some(index) {
+                            layout.zoomed = Some(LeafId(pane));
+                        }
+                        TabInfo {
+                            tab: Self::tab(index),
+                            name: name.clone(),
+                            layout,
+                            lease: Some(1),
+                            cols: self.cols,
+                            rows: 4,
+                        }
+                    })
+                    .collect(),
+            }
+        }
+
+        fn with_scene<T>(&self, run: impl FnOnce(&Scene<'_>) -> T) -> T {
+            let workspace = self.workspace();
+            let panes = HashMap::new();
+            let views = HashMap::new();
+            let pen = Pen::on_paper(Theme::sheet(Variant::Dark), Depth::Truecolor);
+            let scene = Scene {
+                pen: &pen,
+                cols: self.cols,
+                rows: 6,
+                client: 1,
+                workspace: Some(&workspace),
+                tab: Some(Self::tab(self.active)),
+                focus: None,
+                panes: &panes,
+                views: &views,
+                bells: &std::collections::BTreeSet::new(),
+                keymap: &self.keymap,
+                selection: None,
+                overlay: None,
+                notice: None,
+                overview: None,
+                inbox: &[],
+                reviews: &Reviews::default(),
+                documents: &Documents::default(),
+                tops: &Tops::default(),
+                checks: None,
+                files: &[],
+                files_error: None,
+                sidebar: None,
+            };
+            run(&scene)
+        }
+
+        fn take(&self, mouse: &mut Mouse, kind: MouseEventKind, column: u16) -> Vec<Action> {
+            self.with_scene(|scene| {
+                mouse
+                    .take(
+                        scene,
+                        MouseEvent {
+                            kind,
+                            column,
+                            row: 0,
+                            modifiers: KeyModifiers::NONE,
+                        },
+                    )
+                    .0
+            })
+        }
+
+        /// The tab bar as it is drawn.
+        fn drawn(&self) -> String {
+            self.row(0)
+        }
+
+        /// One row of the screen as it is drawn.
+        fn row(&self, row: usize) -> String {
+            self.with_scene(|scene| {
+                scene.compose().cells[row]
+                    .iter()
+                    .map(|cell| cell.text.chars().next().unwrap_or(' '))
+                    .collect()
+            })
+        }
+
+        /// The first column the drawn bar shows `text` at.
+        fn column_of(&self, text: &str) -> u16 {
+            let drawn = self.drawn();
+            let at = drawn
+                .find(text)
+                .unwrap_or_else(|| panic!("{text:?} in {drawn:?}"));
+            drawn[..at].chars().count() as u16
+        }
+    }
+
+    fn select_tab(index: usize) -> Vec<Action> {
+        vec![Action::Send(ToDaemon::SelectTab {
+            tab: Bar::tab(index),
+        })]
+    }
+
+    #[test]
+    fn a_click_on_the_tab_bar_shows_the_tab_drawn_under_it() {
+        let bar = Bar::new(&["edit", "logs", "tests"], 60, 0);
+        let mut mouse = Mouse::default();
+        assert_eq!(
+            bar.take(&mut mouse, DOWN, bar.column_of("2 logs")),
+            select_tab(1)
+        );
+        bar.take(&mut mouse, UP, bar.column_of("2 logs"));
+        assert_eq!(
+            bar.take(&mut mouse, DOWN, bar.column_of("tests") + 4),
+            select_tab(2)
+        );
+        bar.take(&mut mouse, UP, 0);
+        // The shown tab, the padding and the workspace name show nothing.
+        assert_eq!(bar.take(&mut mouse, DOWN, bar.column_of("1 edit")), []);
+        bar.take(&mut mouse, UP, 0);
+        assert_eq!(bar.take(&mut mouse, DOWN, 0), []);
+        bar.take(&mut mouse, UP, 0);
+        assert_eq!(bar.take(&mut mouse, DOWN, bar.column_of("default")), []);
+    }
+
+    #[test]
+    fn a_click_finds_the_tab_where_a_full_bar_draws_it() {
+        let names = [
+            "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf",
+        ];
+        let bar = Bar::new(&names, 30, 4);
+        let drawn = bar.drawn();
+        // The bar shows the active tab and its neighbours, and counts the rest.
+        assert!(drawn.contains("5 echo"), "{drawn:?}");
+        assert!(drawn.contains('+'), "{drawn:?}");
+        assert!(!drawn.contains("alpha"), "{drawn:?}");
+        bar.with_scene(|scene| {
+            for (index, name) in names.iter().enumerate() {
+                let label = format!("{} {name}", index + 1);
+                if let Some(at) = drawn.find(&label) {
+                    let column = drawn[..at].chars().count() as u16;
+                    for column in column..column + label.chars().count() as u16 {
+                        assert_eq!(scene.tab_slot(column), Some(Slot::Tab(index)), "{label}");
+                    }
+                }
+            }
+        });
+        let mut mouse = Mouse::default();
+        // A count of hidden tabs shows the nearest of them.
+        let left = bar.column_of("+");
+        let hidden = drawn[left as usize + 1..]
+            .split(' ')
+            .next()
+            .and_then(|count| count.parse::<usize>().ok())
+            .expect("a count");
+        assert_eq!(bar.take(&mut mouse, DOWN, left), select_tab(hidden - 1));
+        bar.take(&mut mouse, UP, left);
+        let right = drawn.rfind('+').expect("a count at the right") as u16;
+        assert_ne!(left, right);
+        let after = drawn[right as usize + 1..]
+            .split(' ')
+            .next()
+            .and_then(|count| count.parse::<usize>().ok())
+            .expect("a count");
+        assert_eq!(
+            bar.take(&mut mouse, DOWN, right),
+            select_tab(names.len() - after)
+        );
+        // A tab too wide for the bar is cut, alone, and still takes the
+        // click to its last cell.
+        let wide = Bar::new(&["a-very-long-tab-name-that-cannot-fit", "b"], 20, 0);
+        assert!(
+            wide.drawn().starts_with("  1 a-very-long-tab-"),
+            "{:?}",
+            wide.drawn()
+        );
+        wide.with_scene(|scene| {
+            assert_eq!(scene.tab_slot(19), Some(Slot::Tab(0)));
+            assert_eq!(scene.tab_slot(0), None);
+        });
+    }
+
+    #[test]
+    fn the_wheel_over_the_tab_bar_goes_to_the_previous_or_next_tab() {
+        let mut mouse = Mouse::default();
+        let wheel = |active: usize, kind: MouseEventKind, mouse: &mut Mouse| {
+            Bar::new(&["a", "b", "c"], 40, active).take(mouse, kind, 20)
+        };
+        assert_eq!(
+            wheel(1, MouseEventKind::ScrollUp, &mut mouse),
+            select_tab(0)
+        );
+        assert_eq!(
+            wheel(1, MouseEventKind::ScrollDown, &mut mouse),
+            select_tab(2)
+        );
+        // It stops at the ends.
+        assert_eq!(wheel(0, MouseEventKind::ScrollUp, &mut mouse), []);
+        assert_eq!(wheel(2, MouseEventKind::ScrollDown, &mut mouse), []);
+    }
+
+    #[test]
+    fn a_tab_dragged_past_another_moves_there_and_a_daemon_before_minor_21_is_not_asked() {
+        let names = ["wide-tab-name", "b", "c"];
+        let bar = Bar::new(&names, 60, 0);
+        let start = bar.column_of("1 wide");
+        let over_b = bar.column_of("2 b");
+        let over_c = bar.column_of("3 c");
+        let mut mouse = Mouse::default();
+        assert_eq!(bar.take(&mut mouse, DOWN, start), []);
+        // Still over itself: nothing moves.
+        assert_eq!(bar.take(&mut mouse, DRAG, start + 3), []);
+        assert_eq!(
+            bar.take(&mut mouse, DRAG, over_b),
+            [Action::Send(ToDaemon::MoveTab {
+                tab: Bar::tab(0),
+                to: 1
+            })]
+        );
+        // The daemon moved it: the wide tab is second now, and the pointer,
+        // still going right, is over it.
+        let moved = Bar::new(&["b", "wide-tab-name", "c"], 60, 1);
+        let mut dragged = Mouse::default();
+        moved.take(&mut dragged, DOWN, moved.column_of("2 wide"));
+        assert_eq!(
+            moved.take(&mut dragged, DRAG, moved.column_of("2 wide") + 1),
+            []
+        );
+        // Back left over the narrow tab moves it back.
+        assert_eq!(
+            moved.take(&mut dragged, DRAG, moved.column_of("1 b")),
+            [Action::Send(ToDaemon::MoveTab {
+                tab: Bar::tab(1),
+                to: 0
+            })]
+        );
+        // The pointer going left over a tab to the right moves nothing.
+        let mut back = Mouse::default();
+        bar.take(&mut back, DOWN, start);
+        bar.take(&mut back, DRAG, over_c + 1);
+        assert_eq!(bar.take(&mut back, DRAG, over_c), []);
+        assert_eq!(bar.take(&mut back, UP, over_c), []);
+        // A daemon before minor 21 cannot move tabs: one note, no request.
+        let mut old = Mouse {
+            moves_tabs: false,
+            ..Mouse::default()
+        };
+        bar.take(&mut old, DOWN, start);
+        assert_eq!(
+            bar.take(&mut old, DRAG, over_b),
+            [Action::Note(TOO_OLD_TO_MOVE.to_owned())]
+        );
+        assert_eq!(bar.take(&mut old, DRAG, over_c), []);
+        assert_eq!(bar.take(&mut old, UP, over_c), []);
+    }
+
+    #[test]
+    fn a_zoomed_tab_is_marked_on_the_tab_bar_and_its_pane_on_its_frame() {
+        let mut bar = Bar::new(&["edit", "logs"], 60, 1);
+        assert!(!bar.drawn().contains(" Z "), "{:?}", bar.drawn());
+        bar.zoomed = Some(0);
+        assert!(bar.drawn().contains("1 edit Z "), "{:?}", bar.drawn());
+        bar.active = 0;
+        let frame = bar.row(1);
+        assert!(frame.contains("zoomed"), "{frame:?}");
     }
 }

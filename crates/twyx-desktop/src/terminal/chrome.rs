@@ -2,12 +2,12 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Bounds, Context, Div, FontWeight, MouseButton, MouseDownEvent, Window, div, point,
-    px, size,
+    AnyElement, Bounds, Context, Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ScrollWheelEvent, Window, div, point, px, size,
 };
 use twyx_core::keys::Mode;
-use twyx_core::theme::DESKTOP;
-use twyx_protocol::client::{ToDaemon, WorkspaceInfo};
+use twyx_core::theme::{BELL, DESKTOP, ZOOMED};
+use twyx_protocol::client::{TABS_MINOR, TOO_OLD_TO_MOVE, ToDaemon, WorkspaceInfo};
 
 use super::Terminal;
 use crate::paint::Tones;
@@ -26,10 +26,87 @@ fn clip(text: &str, limit: usize) -> String {
     cut
 }
 
+/// What the tab bar shows of one tab.
+struct TabLabel {
+    tab: u64,
+    /// Its number and name.
+    name: String,
+    /// A pane in it rang its bell unseen.
+    bell: bool,
+    /// A pane in it is zoomed.
+    zoomed: bool,
+}
+
+/// The wheel travel, in pixels, that goes one tab along the tab bar.
+const TAB_WHEEL_STEP: f32 = 48.0;
+
 impl Terminal {
-    /// A tab's width: its label in the body face and a pad each side.
-    fn tab_width(&self, label: &str) -> f32 {
-        label.chars().count() as f32 * f32::from(self.metrics.cell_width) + 4.0 * DESKTOP.pad
+    /// Shows the previous or the next tab, stopping at the ends, as the
+    /// wheel over the tab bar does.
+    fn step_tab(&mut self, back: bool) {
+        let next = {
+            let shared = self.shared();
+            let Some(workspace) = shared.workspace.as_ref() else {
+                return;
+            };
+            let at = workspace
+                .tabs
+                .iter()
+                .position(|tab| Some(tab.tab) == shared.tab)
+                .unwrap_or(0);
+            let index = if back {
+                at.checked_sub(1)
+            } else {
+                Some(at + 1)
+            };
+            index
+                .and_then(|index| workspace.tabs.get(index))
+                .map(|tab| tab.tab)
+                .filter(|tab| Some(*tab) != shared.tab)
+        };
+        if let Some(tab) = next {
+            self.request(ToDaemon::SelectTab { tab });
+        }
+    }
+
+    /// The pointer moved over the tab at `over` while a tab is dragged: the
+    /// dragged tab moves there once the pointer, moving that way, is over
+    /// it, so a wide tab dragged past a narrow one does not swap back.
+    fn drag_tab(&mut self, over: usize, x: f32) {
+        let Some((tab, last, told)) = self.tab_drag else {
+            return;
+        };
+        self.tab_drag = Some((tab, x, told));
+        let (from, minor) = {
+            let shared = self.shared();
+            let from = shared
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.tabs.iter().position(|entry| entry.tab == tab));
+            (from, shared.minor)
+        };
+        let Some(from) = from else {
+            return;
+        };
+        if !((over > from && x > last) || (over < from && x < last)) {
+            return;
+        }
+        if minor < TABS_MINOR {
+            if !told {
+                self.tab_drag = Some((tab, x, true));
+                self.shared().workspaces.message = Some(TOO_OLD_TO_MOVE.to_owned());
+            }
+            return;
+        }
+        self.request(ToDaemon::MoveTab { tab, to: over });
+    }
+
+    /// A tab's width: its label and marks in the body face, a blank before
+    /// each mark, and a pad each side.
+    fn tab_width(&self, label: &TabLabel) -> f32 {
+        let marks = usize::from(label.bell) + usize::from(label.zoomed);
+        let cells = label.name.chars().count() + 2 * marks;
+        cells as f32 * f32::from(self.metrics.cell_width) + 4.0 * DESKTOP.pad
     }
 
     /// The tabs of the workspace, numbered; a click shows one. The pencil
@@ -37,17 +114,23 @@ impl Terminal {
     pub(super) fn tab_bar(&mut self, tones: Tones, reduced: bool, cx: &mut Context<Self>) -> Div {
         let (tabs, active, workspace) = {
             let shared = self.shared();
-            let tabs: Vec<(u64, String)> = shared
+            let tabs: Vec<TabLabel> = shared
                 .workspace
                 .iter()
                 .flat_map(|workspace| &workspace.tabs)
                 .enumerate()
                 .map(|(number, tab)| {
                     let label = tab.label(|leaf| shared.title(leaf));
-                    (
-                        tab.tab,
-                        format!("{} {}", number + 1, clip(&label, TAB_LABEL)),
-                    )
+                    TabLabel {
+                        tab: tab.tab,
+                        name: format!("{} {}", number + 1, clip(&label, TAB_LABEL)),
+                        bell: tab
+                            .layout
+                            .panes()
+                            .iter()
+                            .any(|pane| shared.workspaces.bells.contains(&pane.raw())),
+                        zoomed: tab.layout.zoomed.is_some(),
+                    }
                 })
                 .collect();
             let workspace = shared
@@ -65,11 +148,22 @@ impl Terminal {
             .flex()
             .flex_row()
             .border_b(px(DESKTOP.rule))
-            .border_color(tones.rule);
+            .border_color(tones.rule)
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                this.tab_wheel += f32::from(event.delta.pixel_delta(px(DESKTOP.unit * 5.0)).y);
+                while this.tab_wheel.abs() >= TAB_WHEEL_STEP {
+                    let back = this.tab_wheel > 0.0;
+                    this.tab_wheel -= TAB_WHEEL_STEP.copysign(this.tab_wheel);
+                    this.step_tab(back);
+                }
+                cx.stop_propagation();
+            }));
         let mut left = 0.0;
         let mut mark = None;
-        for (tab, label) in tabs {
+        let blank = self.metrics.cell_width;
+        for (index, label) in tabs.into_iter().enumerate() {
             let width = self.tab_width(&label);
+            let tab = label.tab;
             let current = Some(tab) == active;
             if current {
                 mark = Some((
@@ -87,13 +181,38 @@ impl Terminal {
                     .justify_center()
                     .text_color(if current { tones.ink } else { tones.graphite })
                     .when(current, |tab| tab.font_weight(FontWeight::SEMIBOLD))
-                    .child(label)
+                    .child(label.name)
+                    // The marks and their order are the TUI's.
+                    .when(label.bell, |tab| {
+                        tab.child(
+                            div()
+                                .pl(blank)
+                                .when(!current, |mark| mark.text_color(tones.bell()))
+                                .child(BELL.to_string()),
+                        )
+                    })
+                    .when(label.zoomed, |tab| {
+                        tab.child(div().pl(blank).child(ZOOMED.to_string()))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                             this.request(ToDaemon::SelectTab { tab });
+                            this.tab_drag = Some((tab, f32::from(event.position.x), false));
                             cx.stop_propagation();
                         }),
+                    )
+                    .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            this.tab_drag = None;
+                            return;
+                        }
+                        this.drag_tab(index, f32::from(event.position.x));
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, _| this.tab_drag = None),
                     ),
             );
         }

@@ -112,6 +112,15 @@ impl Side {
     fn forward(self) -> bool {
         matches!(self, Side::Right | Side::Down)
     }
+
+    pub fn opposite(self) -> Side {
+        match self {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+            Side::Up => Side::Down,
+            Side::Down => Side::Up,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -566,12 +575,20 @@ impl Layout {
     }
 
     /// Moves the rule on `side` of a tiled leaf by `step` of its parent's
-    /// size. The nearest split on that axis with a sibling on that side
-    /// takes the change.
+    /// size, so the leaf grows toward `side`. The nearest split on that
+    /// axis with a sibling on that side takes the change. A leaf with no
+    /// rule on `side`, at the edge of the tab, shrinks instead: the rule on
+    /// the opposite side moves toward `side`, as in tmux and Zellij.
     pub fn resize(&mut self, id: LeafId, side: Side, step: f32) {
-        if let Some((path, index, other)) = self.rule_owner(id, side)
-            && let Some(root) = &mut self.root
-        {
+        let (owner, step) = match self.rule_owner(id, side) {
+            Some(owner) => (owner, step),
+            None => match self.rule_owner(id, side.opposite()) {
+                Some(owner) => (owner, -step),
+                None => return,
+            },
+        };
+        let (path, index, other) = owner;
+        if let Some(root) = &mut self.root {
             shift(root, &path, index, other, step);
         }
     }
@@ -1310,6 +1327,63 @@ mod tests {
         };
         assert!((ratios[1] - tuning::MIN_RATIO).abs() < 1e-6, "{ratios:?}");
         assert!((ratios[0] + ratios[1] - 1.0).abs() < 1e-6, "{ratios:?}");
+    }
+
+    #[test]
+    fn resize_toward_an_edge_shrinks_the_pane_by_its_other_rule() {
+        let ratios = |layout: &Layout| match &layout.root {
+            Some(Node::Split { ratios, .. }) => ratios.clone(),
+            _ => panic!("a split"),
+        };
+        let column = |layout: &Layout| match &layout.root {
+            Some(Node::Split { children, .. }) => match &children[1] {
+                Node::Split { ratios, .. } => ratios.clone(),
+                _ => panic!("a column"),
+            },
+            _ => panic!("a split"),
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-6;
+
+        // Leaf 1 is at the left edge: resize-left moves its right rule left.
+        let mut layout = three();
+        layout.resize(LeafId(1), Side::Left, 0.1);
+        assert!(near(ratios(&layout)[0], 0.4), "{:?}", ratios(&layout));
+        // Leaf 2 is at the right edge: resize-right moves its left rule right.
+        let mut layout = three();
+        layout.resize(LeafId(2), Side::Right, 0.1);
+        assert!(near(ratios(&layout)[0], 0.6), "{:?}", ratios(&layout));
+        // Leaf 2 is at the top edge: resize-up moves its bottom rule up.
+        let mut layout = three();
+        layout.resize(LeafId(2), Side::Up, 0.1);
+        assert!(near(column(&layout)[0], 0.4), "{:?}", column(&layout));
+        // Leaf 3 is at the bottom edge: resize-down moves its top rule down.
+        let mut layout = three();
+        layout.resize(LeafId(3), Side::Down, 0.1);
+        assert!(near(column(&layout)[0], 0.6), "{:?}", column(&layout));
+        // Leaf 1 spans the whole height: no rule above or below it.
+        let mut layout = three();
+        let before = layout.clone();
+        layout.resize(LeafId(1), Side::Up, 0.1);
+        layout.resize(LeafId(1), Side::Down, 0.1);
+        assert_eq!(layout, before);
+        // A rule on the side still grows the pane toward it.
+        let mut layout = three();
+        layout.resize(LeafId(1), Side::Right, 0.1);
+        assert!(near(ratios(&layout)[0], 0.6), "{:?}", ratios(&layout));
+        // Shrinking stops at the floor.
+        let mut layout = three();
+        layout.resize(LeafId(1), Side::Left, 1.0);
+        assert!(
+            near(ratios(&layout)[0], tuning::MIN_RATIO),
+            "{:?}",
+            ratios(&layout)
+        );
+        // A lone pane has no rule at all.
+        let mut alone = Layout::default();
+        alone.split(None, leaf(1), Axis::Row);
+        let before = alone.clone();
+        alone.resize(LeafId(1), Side::Left, 0.1);
+        assert_eq!(alone, before);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! the daemon keeps current, the workspace mode cursor, and the requests,
 //! dialogs and answers of the worktree actions.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use twyx_core::keys::Command;
 use twyx_core::layout::LeafId;
@@ -11,6 +11,7 @@ use crate::client::{
     ChecksInfo, FromDaemon, InboxItem, Overview, PaneInfo, RemovalPlan, ToDaemon, WorkspaceInfo,
 };
 use crate::dialog::{Dialog, Purpose};
+use crate::field::Field;
 use crate::lists::{CheckKey, InboxKey};
 use crate::sidebar::{self, Kind, Row, Target};
 
@@ -34,6 +35,8 @@ pub struct Workspaces {
     pub overview: Option<Overview>,
     /// The inbox, newest first, as the daemon last sent it.
     pub inbox: Vec<InboxItem>,
+    /// The panes that rang their bell unseen, as the daemon last sent them.
+    pub bells: BTreeSet<u64>,
     /// Whether the sidebar stays beside the panes.
     pub docked: bool,
     /// The workspace mode cursor, as a row index.
@@ -53,6 +56,8 @@ pub struct Workspaces {
     /// fits when it is not set. A trust prompt that cannot show its whole
     /// file offers no key to trust it.
     pub fits: Option<fn(&[String]) -> bool>,
+    /// Where this client was before, for the last pane, tab and workspace.
+    pub recent: crate::recent::Recent,
 }
 
 impl Workspaces {
@@ -73,6 +78,7 @@ impl Workspaces {
         focus: Option<LeafId>,
         panes: &HashMap<u64, PaneInfo>,
     ) {
+        self.recent.observe(shown, focus);
         let Some(overview) = &self.overview else {
             self.rows.clear();
             return;
@@ -83,6 +89,7 @@ impl Workspaces {
             focus,
             |pane| panes.get(&pane).map(PaneInfo::label).unwrap_or_default(),
         );
+        sidebar::ring(&mut self.rows, overview, &self.bells);
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         if self
             .rows
@@ -204,29 +211,41 @@ impl Workspaces {
                     (at + order.len().max(1) - 1) % order.len().max(1)
                 };
                 if let Some(workspace) = order.get(next) {
-                    // The cursor goes with it: the worktree's row rather than
-                    // its project's.
-                    let target = Some(Target::Workspace(*workspace));
-                    let row = |kinds: &[Kind]| {
-                        self.rows
-                            .iter()
-                            .position(|row| row.target == target && kinds.contains(&row.kind))
-                    };
-                    if let Some(index) =
-                        row(&[Kind::Worktree, Kind::Workspace]).or_else(|| row(&[Kind::Project]))
-                    {
-                        self.cursor = index;
-                    }
-                    effect.requests.push(ToDaemon::SwitchWorkspace {
-                        workspace: *workspace,
-                    });
+                    self.show(*workspace, &mut effect);
                 }
             }
+            Command::GoToWorkspace(number) => {
+                match self.order().get(usize::from(number).saturating_sub(1)) {
+                    Some(workspace) => self.show(*workspace, &mut effect),
+                    None => self.message = Some(format!("no workspace {number}")),
+                }
+                effect.leave = true;
+            }
+            Command::LastWorkspace => {
+                let order = self.order();
+                match self
+                    .recent
+                    .last_workspace()
+                    .filter(|workspace| order.contains(workspace))
+                {
+                    Some(workspace) => self.show(workspace, &mut effect),
+                    None => self.message = Some("no workspace to go back to".to_owned()),
+                }
+                effect.leave = true;
+            }
+            Command::LastPane => match self.recent.last_pane(shown) {
+                Some(request) => effect.requests.push(request),
+                None => self.message = Some("no pane to go back to".to_owned()),
+            },
+            Command::LastTab => match self.recent.last_tab(shown) {
+                Some(request) => effect.requests.push(request),
+                None => self.message = Some("no tab to go back to".to_owned()),
+            },
             Command::NewWorktree => match self.subject(in_mode, shown) {
                 (Some(project), _) if self.git_project(project) => {
                     effect.dialog = Some(Dialog::Prompt {
                         title: "new worktree: branch".to_owned(),
-                        text: String::new(),
+                        text: Field::new(),
                         purpose: Purpose::NewWorktree { project },
                     });
                 }
@@ -235,7 +254,7 @@ impl Workspaces {
             Command::OpenProject => {
                 effect.dialog = Some(Dialog::Prompt {
                     title: "open project".to_owned(),
-                    text: "~/".to_owned(),
+                    text: Field::with("~/"),
                     purpose: Purpose::OpenProject,
                 });
                 effect.leave = true;
@@ -256,6 +275,25 @@ impl Workspaces {
             _ => {}
         }
         effect
+    }
+
+    /// Shows a workspace, and moves the cursor to it: the worktree's row
+    /// rather than its project's.
+    fn show(&mut self, workspace: u64, effect: &mut Effect) {
+        let target = Some(Target::Workspace(workspace));
+        let row = |kinds: &[Kind]| {
+            self.rows
+                .iter()
+                .position(|row| row.target == target && kinds.contains(&row.kind))
+        };
+        if let Some(index) =
+            row(&[Kind::Worktree, Kind::Workspace]).or_else(|| row(&[Kind::Project]))
+        {
+            self.cursor = index;
+        }
+        effect
+            .requests
+            .push(ToDaemon::SwitchWorkspace { workspace });
     }
 
     /// Takes a prompt's text.
@@ -355,6 +393,11 @@ impl Workspaces {
                     .requests
                     .push(ToDaemon::TrustChecks { worktree, hash });
             }
+            Purpose::Close { what } => {
+                if key == 'y' {
+                    effect.requests.push(ToDaemon::Close { what, ask: false });
+                }
+            }
             Purpose::NewWorktree { .. }
             | Purpose::Commit { .. }
             | Purpose::PullRequest { .. }
@@ -377,6 +420,7 @@ impl Workspaces {
         match message {
             FromDaemon::Overview(overview) => self.overview = Some(overview.clone()),
             FromDaemon::Inbox(items) => self.inbox = items.clone(),
+            FromDaemon::Bells { panes } => self.bells = panes.iter().copied().collect(),
             FromDaemon::Delivered { result, .. } => {
                 self.message = Some(match result {
                     Ok(()) => "sent to the agent".to_owned(),
@@ -415,6 +459,9 @@ impl Workspaces {
                 }
             }
             FromDaemon::RemovalPlan(plan) => effect.dialog = Some(removal(plan)),
+            FromDaemon::ConfirmClose { what, programs } => {
+                effect.dialog = Some(Dialog::confirm_close(*what, programs));
+            }
             FromDaemon::WorktreeRemoved { branch, .. } => {
                 self.message = Some(match branch {
                     Some(Ok(branch)) => format!("removed the worktree and the branch {branch}"),
@@ -527,14 +574,14 @@ impl Workspaces {
                 effect.dialog = Some(Dialog::Form {
                     title: "new task".to_owned(),
                     fields: vec![
-                        ("name".to_owned(), String::new()),
-                        ("from".to_owned(), String::new()),
+                        ("name".to_owned(), Field::new()),
+                        ("from".to_owned(), Field::new()),
                         (
                             "agents".to_owned(),
-                            default_agent.unwrap_or("shell").to_owned(),
+                            Field::filled(default_agent.unwrap_or("shell")),
                         ),
-                        ("count".to_owned(), "1".to_owned()),
-                        ("prompt".to_owned(), String::new()),
+                        ("count".to_owned(), Field::filled("1")),
+                        ("prompt".to_owned(), Field::new()),
                     ],
                     at: 4,
                     purpose: Purpose::NewTask {
@@ -559,10 +606,13 @@ impl Workspaces {
                 effect.dialog = Some(Dialog::Form {
                     title: "new loop".to_owned(),
                     fields: vec![
-                        ("agent".to_owned(), default_agent.unwrap_or("").to_owned()),
-                        ("cap".to_owned(), String::new()),
-                        ("checks".to_owned(), String::new()),
-                        ("prompt".to_owned(), String::new()),
+                        (
+                            "agent".to_owned(),
+                            Field::filled(default_agent.unwrap_or("")),
+                        ),
+                        ("cap".to_owned(), Field::new()),
+                        ("checks".to_owned(), Field::new()),
+                        ("prompt".to_owned(), Field::new()),
                     ],
                     at: 3,
                     purpose: Purpose::NewLoop {
@@ -587,7 +637,7 @@ impl Workspaces {
             InboxKey::Answer(id) => {
                 effect.dialog = Some(Dialog::Prompt {
                     title: format!("answer for loop {id}"),
-                    text: String::new(),
+                    text: Field::new(),
                     purpose: Purpose::LoopAnswer { id },
                 });
             }
@@ -724,7 +774,7 @@ impl Workspaces {
             .unwrap_or_default();
         Some(Dialog::Prompt {
             title: "rename tab".to_owned(),
-            text: name,
+            text: Field::filled(name),
             purpose: Purpose::RenameTab { tab },
         })
     }
@@ -736,7 +786,7 @@ impl Workspaces {
         let down = !up && minor >= crate::client::COPY_MINOR;
         Dialog::Prompt {
             title: if up { "search up" } else { "search" }.to_owned(),
-            text: String::new(),
+            text: Field::new(),
             purpose: Purpose::CopySearch { down },
         }
     }
@@ -963,6 +1013,144 @@ mod tests {
     }
 
     #[test]
+    fn rename_tab_fills_in_the_name_that_typing_replaces() {
+        use twyx_core::keys::{Chord, Key};
+
+        use crate::client::TabInfo;
+        use crate::dialog::Answer;
+        let shown = WorkspaceInfo {
+            workspace: 1,
+            name: String::new(),
+            directory: String::new(),
+            worktree: None,
+            tabs: vec![TabInfo {
+                tab: 7,
+                name: "build logs".to_owned(),
+                layout: twyx_core::layout::Layout::default(),
+                lease: None,
+                cols: 80,
+                rows: 24,
+            }],
+        };
+        let rename = || Workspaces::rename_tab(Some(&shown), Some(7)).unwrap();
+        let typed = |dialog: &mut Dialog, text: &str| {
+            for ch in text.chars() {
+                dialog.key(Chord::plain(Key::Char(ch)));
+            }
+        };
+        let enter = |dialog: &mut Dialog| dialog.key(Chord::plain(Key::Enter));
+        let named = |text: &str| Answer::Prompted {
+            purpose: Purpose::RenameTab { tab: 7 },
+            text: text.to_owned(),
+        };
+
+        let mut dialog = rename();
+        typed(&mut dialog, "tests");
+        assert_eq!(
+            enter(&mut dialog),
+            named("tests"),
+            "typing replaces the name"
+        );
+
+        let mut dialog = rename();
+        dialog.key(Chord::ctrl(Key::Char('w')));
+        typed(&mut dialog, "tests");
+        assert_eq!(enter(&mut dialog), named("build tests"));
+
+        let mut dialog = rename();
+        dialog.key(Chord::plain(Key::Home));
+        typed(&mut dialog, "old ");
+        assert_eq!(enter(&mut dialog), named("old build logs"));
+
+        let mut dialog = rename();
+        dialog.key(Chord::plain(Key::Left));
+        dialog.key(Chord::ctrl(Key::Char('u')));
+        assert_eq!(
+            enter(&mut dialog),
+            named("s"),
+            "ctrl-u deletes to the start"
+        );
+
+        let mut dialog = rename();
+        dialog.key(Chord::plain(Key::Backspace));
+        assert_eq!(
+            enter(&mut dialog),
+            named(""),
+            "backspace clears the name, which gives the tab its pane's title"
+        );
+    }
+
+    #[test]
+    fn the_digits_go_to_a_workspace_in_sidebar_order() {
+        let mut workspaces = workspaces();
+        // The sidebar shows app's main worktree, workspace 2, first, then
+        // the default workspace, 1.
+        let effect = workspaces.command(Command::GoToWorkspace(1), true, None);
+        assert_eq!(
+            effect.requests,
+            vec![ToDaemon::SwitchWorkspace { workspace: 2 }]
+        );
+        assert!(effect.leave);
+        assert_eq!(workspaces.cursor, 2);
+        let effect = workspaces.command(Command::GoToWorkspace(2), true, None);
+        assert_eq!(
+            effect.requests,
+            vec![ToDaemon::SwitchWorkspace { workspace: 1 }]
+        );
+        let effect = workspaces.command(Command::GoToWorkspace(3), true, None);
+        assert_eq!(effect.requests, []);
+        assert_eq!(workspaces.message.as_deref(), Some("no workspace 3"));
+    }
+
+    #[test]
+    fn last_workspace_goes_back_to_the_one_shown_before() {
+        use crate::client::TabInfo;
+        use twyx_core::layout::{Axis, Layout, Leaf};
+        use twyx_core::pane::PaneId;
+        let mut workspaces = workspaces();
+        let effect = workspaces.command(Command::LastWorkspace, false, None);
+        assert_eq!(effect.requests, []);
+        assert_eq!(
+            workspaces.message.as_deref(),
+            Some("no workspace to go back to")
+        );
+        let shown = |workspace: u64| {
+            let mut layout = Layout::default();
+            layout.split(
+                None,
+                Leaf::pane(LeafId(workspace), PaneId::from_raw(workspace)),
+                Axis::Row,
+            );
+            WorkspaceInfo {
+                workspace,
+                name: String::new(),
+                directory: String::new(),
+                worktree: None,
+                tabs: vec![TabInfo {
+                    tab: workspace,
+                    name: String::new(),
+                    layout,
+                    lease: None,
+                    cols: 80,
+                    rows: 24,
+                }],
+            }
+        };
+        let (one, two) = (shown(1), shown(2));
+        workspaces.refresh(Some(&one), Some(LeafId(1)), &HashMap::new());
+        workspaces.refresh(Some(&two), Some(LeafId(2)), &HashMap::new());
+        let effect = workspaces.command(Command::LastWorkspace, false, Some(&two));
+        assert_eq!(
+            effect.requests,
+            vec![ToDaemon::SwitchWorkspace { workspace: 1 }]
+        );
+        // The same history answers last-pane and last-tab: none here.
+        let effect = workspaces.command(Command::LastPane, false, Some(&two));
+        assert_eq!(effect.requests, []);
+        assert_eq!(workspaces.message.as_deref(), Some("no pane to go back to"));
+    }
+
+    #[test]
     fn a_copy_search_goes_down_or_up_and_only_up_for_an_older_daemon() {
         use crate::holder::CopyAction;
         let search = |up: bool, minor: u16| {
@@ -1025,7 +1213,8 @@ mod tests {
         let Some(Dialog::Prompt { text, purpose, .. }) = effect.dialog else {
             panic!("no prompt");
         };
-        assert_eq!(text, "~/");
+        assert_eq!(text.as_str(), "~/");
+        assert!(!text.selected(), "the path goes on from home");
         let home = std::env::var("HOME").unwrap();
         let effect = workspaces.prompted(purpose, "~/code/app/".to_owned());
         assert_eq!(
@@ -1075,6 +1264,54 @@ mod tests {
                 plan: 4,
                 delete_branch: true
             }]
+        );
+    }
+
+    #[test]
+    fn closing_a_busy_pane_asks_and_only_y_closes_it() {
+        use crate::client::Closing;
+        use twyx_core::keys::{Chord, Key};
+        let mut workspaces = Workspaces::default();
+        let what = Closing::Leaf(LeafId(4));
+        let effect = workspaces.answer(&FromDaemon::ConfirmClose {
+            what,
+            programs: vec!["nvim".to_owned()],
+        });
+        let mut dialog = effect.dialog.expect("a question");
+        let Dialog::Confirm { title, lines, .. } = &dialog else {
+            panic!("a confirmation")
+        };
+        assert_eq!(title, "close pane");
+        assert_eq!(lines, &["Close the pane running nvim?".to_owned()]);
+        let answer = |dialog: &mut Dialog, ch: char| dialog.key(Chord::plain(Key::Char(ch)));
+        // `n` keeps it, and so does esc.
+        let crate::dialog::Answer::Confirmed { purpose, key } = answer(&mut dialog, 'n') else {
+            panic!("n answers")
+        };
+        assert_eq!(workspaces.confirmed(purpose, key).requests, []);
+        assert_eq!(
+            dialog.key(Chord::plain(Key::Escape)),
+            crate::dialog::Answer::Close
+        );
+        let crate::dialog::Answer::Confirmed { purpose, key } = answer(&mut dialog, 'y') else {
+            panic!("y answers")
+        };
+        assert_eq!(
+            workspaces.confirmed(purpose, key).requests,
+            [ToDaemon::Close { what, ask: false }]
+        );
+        // A tab names every program its panes run.
+        let effect = workspaces.answer(&FromDaemon::ConfirmClose {
+            what: Closing::Tab(3),
+            programs: vec!["nvim".to_owned(), "cargo".to_owned(), "claude".to_owned()],
+        });
+        let Some(Dialog::Confirm { title, lines, .. }) = effect.dialog else {
+            panic!("a confirmation")
+        };
+        assert_eq!(title, "close tab");
+        assert_eq!(
+            lines,
+            ["Close the tab running nvim, cargo and claude?".to_owned()]
         );
     }
 }

@@ -398,6 +398,11 @@ impl Tones {
         }
     }
 
+    /// The mark of a pane that rang its bell unseen.
+    pub fn bell(&self) -> Hsla {
+        hsla(self.theme.needs_approval)
+    }
+
     pub fn agent(&self, state: AgentState) -> Hsla {
         match self.theme.agent(state) {
             twyx_core::theme::Tone::Ink => self.ink,

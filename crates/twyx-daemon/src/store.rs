@@ -166,6 +166,11 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE panes ADD COLUMN last_cwd TEXT;
 ",
+    "
+    CREATE TABLE shell_after (
+        pane INTEGER PRIMARY KEY REFERENCES panes(id) ON DELETE CASCADE
+    );
+",
 ];
 
 #[derive(Debug)]
@@ -1074,6 +1079,28 @@ impl Store {
     }
 
     /// Ends an agent session whose pane lives on.
+    /// The panes whose shell takes their place when their command ends:
+    /// resumed agent sessions.
+    pub(crate) fn shells_after(&self) -> Result<std::collections::BTreeSet<PaneId>> {
+        Ok(self
+            .rows("SELECT pane FROM shell_after", |row| {
+                Ok(PaneId::from_raw(row.get(0)?))
+            })?
+            .into_iter()
+            .collect())
+    }
+
+    /// Records that a shell takes a pane's place when its command ends.
+    pub(crate) fn add_shell_after(&self, pane: PaneId) -> Result<()> {
+        self.db
+            .execute(
+                "INSERT OR IGNORE INTO shell_after (pane) VALUES (?1)",
+                params![pane.raw()],
+            )
+            .context("record a pane's shell")?;
+        Ok(())
+    }
+
     pub(crate) fn end_agent(&self, row: i64) -> Result<()> {
         self.db
             .execute(
@@ -1250,6 +1277,16 @@ mod tests {
         store.save(&saved).unwrap();
         let again = store.load("/home/n").unwrap();
         assert_eq!(again.panes[0].last_cwd.as_deref(), Some("/home/n/src/deep"));
+
+        // A pane's shell after its command is kept until the pane goes.
+        let pane = again.panes[0].id;
+        store.add_shell_after(pane).unwrap();
+        store.add_shell_after(pane).unwrap();
+        assert_eq!(store.shells_after().unwrap(), [pane].into());
+        let mut gone = again;
+        gone.panes.clear();
+        store.save(&gone).unwrap();
+        assert!(store.shells_after().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

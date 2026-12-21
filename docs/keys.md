@@ -1,6 +1,6 @@
 # Keys
 
-Every key goes to the focused pane, except the prefix. The prefix is `ctrl-g`.
+Every key goes to the focused pane, except the prefix and the [keys you bind without it](#keys-without-the-prefix). The prefix is `ctrl-g`.
 
 - The prefix opens command mode for one key.
 - In command mode, a mode key opens a sticky mode. A sticky mode stays open for keys you press again and again, such as moving the focus or resizing, until you press `esc`. A key that makes, closes or names something, such as a split, a new tab, closing a pane, renaming a tab, zoom, float or going to a tab, closes the mode, as in Zellij, so what you type next reaches the pane.
@@ -11,6 +11,7 @@ Every key goes to the focused pane, except the prefix. The prefix is `ctrl-g`.
 - `ctrl-g ?` shows every bound key, by mode, with your own bindings. `j` and `k` scroll it. `esc` or `?` closes it.
 - A split, a new tab and a new floating pane start in the directory the focused pane is in now: the one its shell last reported with OSC 7, else, on Linux and macOS, the one the system reports for its foreground process, else the one the pane started in.
 - `ctrl-[` is `esc` wherever twyx takes the key, as in a terminal without the kitty keyboard protocol: it leaves a mode, copy mode, a dialog or a list. A pane still gets `ctrl-[` as your terminal sent it.
+- `ctrl-g ;` (`last-pane`) focuses the pane the tab had the focus on before, and `ctrl-g tab` (`last-tab`) shows the tab the workspace showed before. Pressed again, each goes back again, so they switch between two. Each client keeps its own history, from the time it attached; a pane or tab that has closed since is not gone back to.
 
 Copy mode (`ctrl-g c`) moves a cursor over the pane and its scrollback, up to 10,000 lines at usual widths, with vim's keys. `v` starts a selection, and `V` selects whole lines, from the line it starts on to the cursor's line whichever way the cursor goes; a line the pane wrapped is copied as one line. `v` and `V` switch a selection between the two, and pressed again drop it. `y` or `enter` copies the selection to the clipboard and leaves copy mode. `w`, `b` and `e` move by words, where letters, digits and `_` make a word and other characters one of their own; `W`, `B` and `E` move by runs of anything but blanks. `ctrl-b` and `ctrl-f` move by a page, `ctrl-u` and `ctrl-d` by half a page. `[` and `]` move to the shell prompt above and below, in a shell that marks its prompts with OSC 133, as a shell set up with a terminal's shell integration does; in a shell that does not, they stay where they are and say so.
 
@@ -18,11 +19,21 @@ Copy mode (`ctrl-g c`) moves a cursor over the pane and its scrollback, up to 10
 
 Output that arrives while copy mode is open does not move the view, so what you select stays where it is. Every client of the pane sees the same copy cursor. Copy mode opened in a pane the wheel scrolled back starts on the last row it shows, and leaving it goes back to that view; copy mode opened at the bottom leaves to the bottom. In copy mode the wheel moves the copy cursor's view. Copy mode stays in the pane it opened in when the focus moves, as with `twyx pane focus`, so `esc` still closes it there. Copy mode closes when the last client that opened it in the pane goes away, so a pane never waits in copy mode for a client that cannot leave it.
 
-Workspace mode (`ctrl-g w`) shows the sidebar while it is open and moves a cursor over it: `j` and `k` move, `enter` shows the workspace, worktree or pane under the cursor, `h` and `l` go to the previous and next workspace, `n` makes a worktree of the project under the cursor, `x` removes the worktree under the cursor after a prompt, and `u` sets it up again, and `o` opens a project: type its directory, `tab` completes it, and `enter` opens it. The desktop sidebar has an `open project` row that does the same. `ctrl-g b` keeps the sidebar open beside the panes, and `ctrl-g s` opens the workspace switcher.
+Workspace mode (`ctrl-g w`) shows the sidebar while it is open and moves a cursor over it: `j` and `k` move, `enter` shows the workspace, worktree or pane under the cursor, `h` and `l` go to the previous and next workspace, `n` makes a worktree of the project under the cursor, `x` removes the worktree under the cursor after a prompt, and `u` sets it up again, and `o` opens a project: type its directory, `tab` completes it, and `enter` opens it. The desktop sidebar has an `open project` row that does the same. `1` to `9` show the first to the ninth workspace in the sidebar's order, as `ctrl-g 1` to `9` show a tab, and `tab` (`last-workspace`) shows the workspace this client showed before; each closes workspace mode. `ctrl-g b` keeps the sidebar open beside the panes, and `ctrl-g s` opens the workspace switcher.
 
-These are all the keys twyx can take from a pane: the prefix, the keys below once the prefix has opened a mode, and the desktop shortcuts.
+These are all the keys twyx can take from a pane: the prefix, the keys below once the prefix has opened a mode, the keys you bind in `[keys.normal]`, and the desktop shortcuts.
 
 A key twyx takes is twyx's until you let it go. Its release never reaches the pane, and a key held in a sticky mode, such as `h` in resize mode or `j` in copy mode, repeats. Holding the prefix, or a key that ran a command and left the mode, does nothing more once the key repeats, with one exception: most terminals send the first repeat after a pause, as a second press, so that one still counts. Holding the prefix therefore sends it to the pane once, as pressing it twice does, and leaves command mode open.
+
+## Tabs, zoom, resize and closing
+
+`move-tab-left` and `move-tab-right` (`ctrl-g t H` and `L`) move the tab you are on one place along the tab bar, from one end to the other at the ends. The tab order is kept when the daemon restarts. With a daemon from before twyx 0.3.0 they do nothing, and the status bar says to restart it.
+
+A tab whose pane is zoomed (`toggle-zoom`) has `Z` after its name in the tab bar, and in the TUI the zoomed pane's frame says `zoomed`.
+
+Resize mode grows the focused pane toward the side of the key. A pane at that edge of the tab, with no pane beyond it, shrinks instead: its rule on the other side moves toward the edge, as in tmux and Zellij.
+
+`close-pane` and `close-tab` ask first, `Close the pane running nvim?`, when a pane they would close runs a program: its foreground process is not its shell, it runs an agent session, or it was started with a command that still runs. `y` closes it, and `n` or `esc` keeps it. A shell at its prompt, and a pane whose program ended, close at once. A daemon from before twyx 0.3.0 closes at once, as it did.
 
 ## Keys in the TUI
 
@@ -40,9 +51,13 @@ A paste reaches a pane as text, never as keys, in both clients: every control ch
 
 A click on a pane focuses it. A drag on a rule between panes resizes them.
 
+A click on a tab in the tab bar shows it. When the tabs do not all fit, the bar shows the tab you are on and as many of its neighbours as fit, and counts the rest at each end as `+3`; a click on a count shows the nearest tab it hides. The wheel over the tab bar shows the previous or the next tab, and stops at the first and the last. A tab dragged along the bar moves to the place of the tab the pointer goes over, so you can put the tabs in any order; the desktop app's tab bar takes the same click, wheel and drag. Moving a tab needs a daemon from twyx 0.3.0 or later: with an older one, the status bar says to restart it.
+
 The wheel goes to the pane under the pointer, whether it has the focus or not, and leaves the focus where it is. Over a shell or any program on the main screen, the wheel scrolls the pane back through its history, three lines a notch (`[mouse] scroll-lines` in the [config](config.md#mouse) changes that). No mode opens and the status bar does not change. The pane's frame shows how far it is scrolled, as `[lines up/lines of history]`. Output that arrives meanwhile does not pull the pane down. The wheel down brings it back, and does nothing at the bottom. A key typed or a paste into the pane brings it back to the bottom at once and reaches the program; a focus change does not, nor does what a script sends with `twyx pane send`. A pane whose program ended shows its live screen last, and the wheel does nothing over a pane whose holder is gone.
 
-A program on the alternate screen, such as `less` or Neovim, gets arrow keys from the wheel, three a notch, as most terminals send them, unless it turned that off (alternate scroll, `CSI ? 1007 l`). A program that asked for the mouse gets the wheel itself.
+A program on the alternate screen, such as `less` or Neovim, gets arrow keys from the wheel, three a notch, as most terminals send them, unless it turned that off (alternate scroll, `CSI ? 1007 l`). A program that asked for the mouse gets the wheel itself, a notch at a time.
+
+In the desktop app, a trackpad moves the text with your fingers, a line for each line's height, whatever `scroll-lines` is. A program on the alternate screen gets an arrow key for each line, and one that asked for the mouse gets the wheel once for each line.
 
 A drag over the focused pane selects text, unless the program in it asked for the mouse; with `shift` held it always selects. A double click selects a word and a triple click the whole line, and a drag after either goes on by words or lines. A word is letters, digits and `_-./~:@%+#?=&`, so a double click takes all of a path such as `src/main.rs:12` or a URL. The terminal engine in the pane's holder keeps the selection, so a line that wrapped because it was too long for the pane copies as one line, and wide characters copy as they are. A drag past the pane's top or bottom scrolls its history, faster the further past it the pointer is, for as long as the button is held. The selection stays on its text while output arrives or the pane scrolls.
 
@@ -64,6 +79,33 @@ A program that asked for the mouse, such as Neovim with `mouse` set, gets its ow
 
 The TUI cannot see `cmd`: mouse reports carry no `cmd`, and most terminals keep `cmd`-click and open URLs themselves, but they see only the part of a URL on one row of a pane. A link a program printed with OSC 8 goes to your terminal, which opens it in its own way; the desktop app shows its target first. Nothing is underlined while the modifier is held, except an OSC 8 link under the pointer in the desktop app.
 
+## Text fields
+
+Every line you type in, in both clients, edits the same way: a prompt such as rename tab or a commit message, each field of a form such as new task, and the query of the palette, the switcher, quick open and find in files. The keys are a shell's:
+
+| Key | Does |
+|---|---|
+| `left`, `right`, `ctrl-b`, `ctrl-f` | move one character |
+| `home`, `end`, `ctrl-a`, `ctrl-e` | move to the start or the end |
+| `alt-b`, `alt-f`, `ctrl-left`, `ctrl-right`, `alt-left`, `alt-right` | move one word back or on |
+| `backspace`, `ctrl-h` | delete the character before the cursor |
+| `delete`, `ctrl-d` | delete the character at the cursor |
+| `ctrl-w` | delete back to a blank: the word before the cursor and its punctuation |
+| `alt-backspace`, `ctrl-backspace` | delete back to the start of a word |
+| `alt-d`, `ctrl-delete`, `alt-delete` | delete on to the end of a word |
+| `ctrl-u` | delete from the start to the cursor |
+| `ctrl-k` | delete from the cursor to the end |
+
+A word is letters and digits, as in readline, so `alt-backspace` takes `rs` from `src/main.rs` where `ctrl-w` takes all of it. A wide character, an emoji or a letter with its accents moves and deletes as one. `enter`, `esc` and `tab` keep their meaning in each dialog, and `up` and `down` move through a list or between the fields of a form. In the TUI without the kitty keyboard protocol, most terminals send `ctrl-backspace` as `ctrl-h`, which deletes one character.
+
+A value twyx fills in for you, such as the tab's name in rename tab or the agent and the count in new task, starts selected. The first character you type replaces it, and so does a paste. `backspace` or `delete` clears it. Any other key keeps it and works as usual: `end` and then typing adds to it, and `ctrl-w` deletes its last word. The `~/` that open project starts with is not selected: what you type goes on from it.
+
+A paste goes in at the cursor as one line: line breaks at its end are left off, a line break inside it and a tab become a space, and other control characters are dropped.
+
+While a field is open, the TUI shows your terminal's cursor in it as a bar, so an input method for Chinese, Japanese or Korean opens its window there. A line longer than the field scrolls to keep the cursor in view.
+
+Otherwise your terminal's cursor stays where the focused pane has its cursor, even when the program hides it, as Claude Code and Codex do while they draw their own. So an input method's window, and the keyboard of a phone over SSH, open where the program types, not at a random spot.
+
 ## Change a key
 
 Put bindings in `~/.config/twyx/config.toml`. A binding replaces the default for the same key in the same mode, and `none` removes it.
@@ -79,7 +121,7 @@ s = "none"
 
 A key is a character (`h`, `H`, `|`), a name (`enter`, `tab`, `esc`, `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `f1` to `f35`), and any of `ctrl-`, `alt-` and `shift-` before it. A shifted character is its own key: write `H`, not `shift-h`.
 
-The tables are `[keys.command]`, `[keys.pane]`, `[keys.tab]`, `[keys.resize]`, `[keys.move]`, `[keys.floating]`, `[keys.copy]` and `[keys.workspace]`, one per mode below. Copy mode has its own commands, the ones that start with `copy-`: `[keys.copy]` takes only those, and no other mode takes them.
+The tables are `[keys.normal]` for [keys without the prefix](#keys-without-the-prefix), `[keys.command]`, `[keys.pane]`, `[keys.tab]`, `[keys.resize]`, `[keys.move]`, `[keys.floating]`, `[keys.copy]` and `[keys.workspace]`, one per mode below. Copy mode has its own commands, the ones that start with `copy-`: `[keys.copy]` takes only those, and no other mode takes them.
 
 ```toml
 [keys.copy]
@@ -89,7 +131,54 @@ N = "none"
 
 You cannot bind the prefix or `esc` in a mode, nor `ctrl-[`, which is `esc`.
 
+A binding can also [run a program](#run-a-program) instead of a command.
+
 A binding with a wrong key or command, or one twyx cannot make, is skipped: that key keeps its default, and every other setting in the file applies. The status bar names the first skipped binding with its line and the reason, and `twyx daemon status` lists them all. A wrong prefix is skipped the same way, and the prefix stays `ctrl-g`. Any other error, such as a table that is not a mode or a file that is not TOML, gives the defaults for the whole file; see [config](config.md).
+
+### Keys without the prefix
+
+`[keys.normal]` binds keys that work without the prefix, while no mode is open. Such a key is twyx's and never reaches a pane; every other key still does. In a mode, a key is that mode's. `ctrl-g ?` lists your keys without the prefix first.
+
+There are none by default, because programs in panes use these chords too: `alt-l` lowercases a word in bash and zsh, `alt-b` and `alt-f` move by words, `ctrl-r` searches the history, and many Neovim setups map `alt` and `ctrl` chords of their own. Once twyx takes a chord, no pane gets it. A key without the prefix needs `ctrl` or `alt`, or is `f1` to `f35`, so text you type still reaches the pane; the prefix and `esc` cannot be one either.
+
+This set is close to Zellij's keys without a mode. Paste it into your config and change what clashes with your programs:
+
+```toml
+[keys.normal]
+"alt-h" = "focus-left"
+"alt-j" = "focus-down"
+"alt-k" = "focus-up"
+"alt-l" = "focus-right"
+"alt-n" = "split-right"
+"alt-f" = "toggle-floating"
+"alt-z" = "toggle-zoom"
+"alt-[" = "previous-tab"
+"alt-]" = "next-tab"
+```
+
+A mode key, such as `"alt-r" = "mode-resize"`, opens its mode without the prefix. In a terminal without the kitty keyboard protocol, `alt-[` is the start of the bytes the terminal sends for other keys, so a key typed fast after it can join it; there, choose another key.
+
+### Run a program
+
+A binding can run a program in a new pane, in any table but `[keys.copy]`:
+
+```toml
+[keys.command]
+g = { run = "lazygit", place = "float" }
+
+[keys.normal]
+"alt-t" = { run = ["htop", "-d", "10"], place = "tab", cwd = "workspace" }
+```
+
+| Key | Values | Default |
+|---|---|---|
+| `run` | the program and its arguments, as a string or an array | none: it must be there |
+| `place` | `float`, `right`, `down` or `tab` | `float` |
+| `cwd` | `pane`, the directory the focused pane is in now, or `workspace`, the workspace's directory | `pane` |
+
+An array is the program and its arguments as they are. A string is split into words as a shell splits them, with its quotes and backslashes, but no shell runs it: `$HOME`, `~`, `*`, `|` and `;` stay as you typed them. For those, run a shell: `run = ["sh", "-c", "git log | less"]`. The daemon finds the program on its own `PATH`.
+
+The new pane takes the focus, and the mode closes. When the program ends, its pane stays with what it showed last: `ctrl-g p a` runs it again, and `ctrl-g x` closes it. The key sheet shows the program on its key.
 
 ## Default bindings
 
@@ -135,6 +224,8 @@ A binding with a wrong key or command, or one twyx cannot make, is skipped: that
 | `7` | `go-to-tab-7` |
 | `8` | `go-to-tab-8` |
 | `9` | `go-to-tab-9` |
+| `;` | `last-pane` |
+| `tab` | `last-tab` |
 
 ### pane
 
@@ -177,6 +268,9 @@ A binding with a wrong key or command, or one twyx cannot make, is skipped: that
 | `7` | `go-to-tab-7` |
 | `8` | `go-to-tab-8` |
 | `9` | `go-to-tab-9` |
+| `tab` | `last-tab` |
+| `H` | `move-tab-left` |
+| `L` | `move-tab-right` |
 
 ### resize
 
@@ -278,6 +372,16 @@ A binding with a wrong key or command, or one twyx cannot make, is skipped: that
 | `right` | `next-workspace` |
 | `h` | `previous-workspace` |
 | `left` | `previous-workspace` |
+| `tab` | `last-workspace` |
+| `1` | `go-to-workspace-1` |
+| `2` | `go-to-workspace-2` |
+| `3` | `go-to-workspace-3` |
+| `4` | `go-to-workspace-4` |
+| `5` | `go-to-workspace-5` |
+| `6` | `go-to-workspace-6` |
+| `7` | `go-to-workspace-7` |
+| `8` | `go-to-workspace-8` |
+| `9` | `go-to-workspace-9` |
 
 
 ## Desktop shortcuts
@@ -302,6 +406,8 @@ A mouse drag in a pane selects text, unless the pane's program asked for the mou
 A program in a pane can print a link (OSC 8). In the desktop client, the link is underlined while the mouse is over it. `cmd`-click on the link (`ctrl`-click on Linux) shows its target, and `y` opens it. Only `http`, `https` and `file` links open. The TUI passes links to your terminal, which opens them in its own way.
 
 The same click on a plain URL or a file path in pane output opens the URL in your browser at once, since what the pane shows is the address, and the path in Neovim at its line. See [Open a URL or a path](#open-a-url-or-a-path).
+
+Files dropped on a pane paste their paths into it, with a space after each, and the pane gets the focus. A path with a space or another character a shell reads is in single quotes, as `'/tmp/my file'`. A name with a line break or another control character is written `$'/tmp/a\nb'`, which bash, zsh and ksh read, so a drop never runs a command by itself. A pane in copy mode and a pane that ended take nothing.
 
 ## Review view
 

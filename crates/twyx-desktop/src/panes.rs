@@ -61,6 +61,9 @@ impl Grid {
 pub struct Shown {
     pub placed: Placed,
     pub title: String,
+    /// How far the pane is scrolled back, at the right end of the top rule;
+    /// empty at the live screen.
+    pub badge: String,
     /// The pane's screen; `None` for a view the client draws itself, or a
     /// pane whose screen has not come yet.
     pub view: Option<View>,
@@ -190,21 +193,42 @@ fn selected(
     }
 }
 
-/// The title over a frame's top rule, on paper so the rule breaks for it.
+/// The title over a frame's top rule, and the badge at the rule's right end,
+/// which the title gives way to.
 fn title(scene: &Scene, shown: &Shown, window: &mut Window, cx: &mut App) {
-    let (grid, tones) = (&scene.grid, scene.tones);
-    let placed = &shown.placed;
-    let outer = grid.rect(placed.outer);
-    let (cell, line) = (grid.metrics.cell_width, grid.metrics.line_height);
-    let room = usize::from(placed.outer.width.saturating_sub(4));
-    let title: String = shown.title.chars().take(room).collect();
-    if title.is_empty() {
-        return;
+    let outer = shown.placed.outer;
+    let mut room = usize::from(outer.width.saturating_sub(4));
+    let badge = shown.badge.chars().count();
+    if badge > 0 && badge <= room {
+        let column = usize::from(outer.width) - 2 - badge;
+        on_rule(scene, shown, column, &shown.badge, window, cx);
+        // A stretch of the rule stays between the title and the badge.
+        room = room.saturating_sub(badge + 3);
     }
-    let length = title.chars().count() as f32;
+    let title: String = shown.title.chars().take(room).collect();
+    if !title.is_empty() {
+        on_rule(scene, shown, 2, &title, window, cx);
+    }
+}
+
+/// Text over a frame's top rule at a column of the frame, on paper with a
+/// cell more on each side, so the rule breaks for it.
+fn on_rule(
+    scene: &Scene,
+    shown: &Shown,
+    column: usize,
+    label: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (grid, tones) = (&scene.grid, scene.tones);
+    let outer = grid.rect(shown.placed.outer);
+    let (cell, line) = (grid.metrics.cell_width, grid.metrics.line_height);
+    let length = label.chars().count() as f32;
+    let x = outer.origin.x + cell * column as f32;
     window.paint_quad(fill(
         Bounds::new(
-            point(outer.origin.x + cell, outer.origin.y),
+            point(x - cell, outer.origin.y),
             size(cell * (length + 2.0), line),
         ),
         tones.paper,
@@ -213,8 +237,8 @@ fn title(scene: &Scene, shown: &Shown, window: &mut Window, cx: &mut App) {
         window,
         cx,
         scene.family,
-        &title,
-        point(outer.origin.x + cell * 2.0, outer.origin.y),
+        label,
+        point(x, outer.origin.y),
         DESKTOP.size.body,
         if shown.focused {
             tones.ink

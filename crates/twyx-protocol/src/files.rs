@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use twyx_core::keys::{Chord, Key};
 
 use crate::client::{FileList, FoundText, Hit, ToDaemon};
+use crate::field::{Edit, Field};
 
 /// A typed path with a leading `~` as the home directory.
 pub fn home_expanded(text: &str) -> String {
@@ -233,7 +234,7 @@ pub enum FindKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Finder {
     pub workspace: u64,
-    pub query: String,
+    pub query: Field,
     pub selected: usize,
     pub found: Option<FoundText>,
 }
@@ -252,7 +253,7 @@ impl Finder {
         if found.workspace != self.workspace {
             return;
         }
-        let newest = found.query == self.query;
+        let newest = found.query == self.query.as_str();
         if newest || self.found.is_none() {
             self.found = Some(found);
             self.selected = 0;
@@ -269,49 +270,40 @@ impl Finder {
     /// Typing changes the query and asks again; up and down move; enter
     /// opens the line in Neovim; esc closes.
     pub fn key(&mut self, chord: Chord) -> FindKey {
-        let typed = match chord.key {
-            Key::Char(ch) if !chord.ctrl && !chord.alt => Some(ch),
-            _ => None,
-        };
-        match (chord.key, typed) {
-            (Key::Escape, _) => FindKey::Close,
-            (Key::Enter, _) => match self.hits().get(self.selected) {
+        match chord.key {
+            Key::Escape => FindKey::Close,
+            Key::Enter => match self.hits().get(self.selected) {
                 Some(hit) => FindKey::Send(ToDaemon::OpenInEditor {
                     path: hit.path.clone(),
                     line: Some(hit.line),
                 }),
                 None => FindKey::Stay,
             },
-            (Key::Up, _) => {
+            Key::Up => {
                 self.selected = self.selected.saturating_sub(1);
                 FindKey::Stay
             }
-            (Key::Down, _) => {
+            Key::Down => {
                 self.selected = (self.selected + 1).min(self.hits().len().saturating_sub(1));
                 FindKey::Stay
             }
-            (Key::Backspace, _) => {
-                self.query.pop();
-                self.ask()
-            }
-            (_, Some(ch)) => {
-                self.query.push(ch);
-                self.ask()
-            }
-            _ => FindKey::Stay,
+            _ => match self.query.key(chord) {
+                Edit::Changed => self.ask(),
+                Edit::Moved | Edit::Unused => FindKey::Stay,
+            },
         }
     }
 
-    /// Pasted text goes into the query.
+    /// Pasted text goes into the query, as one line.
     pub fn paste(&mut self, text: &str) -> FindKey {
-        self.query.push_str(text);
+        self.query.paste(text);
         self.ask()
     }
 
     fn ask(&mut self) -> FindKey {
         FindKey::Send(ToDaemon::FindInFiles {
             workspace: self.workspace,
-            query: self.query.clone(),
+            query: self.query.as_str().to_owned(),
         })
     }
 }
@@ -364,6 +356,34 @@ mod tests {
         tree.key(key('h'));
         tree.key(key('h'));
         assert_eq!(names(&tree), ["src", "  deep", "  a.rs", "zz", "README"]);
+    }
+
+    #[test]
+    fn the_finder_asks_again_only_when_an_edit_changes_the_query() {
+        let mut finder = Finder::new(1);
+        let ask = |query: &str| {
+            FindKey::Send(ToDaemon::FindInFiles {
+                workspace: 1,
+                query: query.to_owned(),
+            })
+        };
+        for ch in "fn main".chars() {
+            finder.key(Chord::plain(Key::Char(ch)));
+        }
+        assert_eq!(finder.key(Chord::plain(Key::Left)), FindKey::Stay);
+        assert_eq!(
+            finder.key(Chord {
+                alt: true,
+                ..Chord::plain(Key::Char('b'))
+            }),
+            FindKey::Stay
+        );
+        assert_eq!(finder.query.before(), "fn ");
+        assert_eq!(finder.key(Chord::ctrl(Key::Char('u'))), ask("main"));
+        assert_eq!(finder.key(Chord::ctrl(Key::Char('u'))), FindKey::Stay);
+        assert_eq!(finder.key(Chord::plain(Key::Char('x'))), ask("xmain"));
+        assert_eq!(finder.key(Chord::ctrl(Key::Char('k'))), ask("x"));
+        assert_eq!(finder.paste("y\n"), ask("xy"));
     }
 
     #[test]

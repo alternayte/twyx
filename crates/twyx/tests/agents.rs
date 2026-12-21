@@ -25,7 +25,8 @@ use support::{Client, Sandbox, new_pane_at, sh};
 /// session on stdin. `posttool-` lines report an event, then a tool that
 /// ran, as Claude Code's post-tool hook of integration version 2 does.
 /// `nest-` lines run the agent again as a tool, through a shell, and that
-/// run reports as a hook does with its own session.
+/// run reports as a hook does with its own session. `cd-` lines change its
+/// directory, and `pwd` prints it.
 const FAKE_AGENT: &str = r#"#!/bin/sh
 if [ "$1" = --nested ]; then
   printf '{"session_id":"s-99"}' |
@@ -49,6 +50,8 @@ while IFS= read -r line; do
     nest-*) "TWYX" notify working --agent fakeagent
       sh -c "'$0' --nested '${line#nest-}'; true"
       printf 'NESTED RAN\n' ;;
+    cd-*) cd "${line#cd-}" ;;
+    pwd) pwd ;;
     quit) exit 0 ;;
   esac
   printf '> '
@@ -306,6 +309,148 @@ fn after_a_host_restart_an_agent_pane_resumes_its_session() {
         client.panes[&resumed].agent.as_ref().is_some_and(|agent| {
             agent.kind == "fakeagent" && agent.session.as_deref() == Some("s-42")
         })
+    });
+}
+
+/// Ends the daemon, the pane's holder and the agent, as a host restart
+/// does.
+fn restart_host(sandbox: &mut Sandbox, pane: u64, agent: &Path) {
+    sandbox.kill();
+    let socket = sandbox.root.join("run/twyx/panes").join(format!(
+        "{}.sock",
+        twyx_core::pane::PaneId::from_raw(pane).stem()
+    ));
+    for process in [socket.as_path(), agent] {
+        let _ = std::process::Command::new("pkill")
+            .args(["-9", "-f"])
+            .arg(process)
+            .status();
+    }
+    sandbox.start();
+}
+
+#[test]
+fn with_the_setting_on_an_agent_resumes_by_itself_where_it_ran_and_leaves_a_shell() {
+    let mut sandbox = Sandbox::new("aautoresume");
+    let agent = install(&sandbox, "fakeagent", FAKE_RULES, FAKE_AGENT);
+    std::fs::write(
+        sandbox.root.join("config/twyx/config.toml"),
+        "[agents]\nresume-after-restart = true\n",
+    )
+    .expect("write the config");
+    let deep = sandbox.root.join("deep");
+    std::fs::create_dir_all(&deep).expect("create a directory");
+    let deep = deep.canonicalize().expect("a real path");
+    let deep = deep.to_string_lossy().into_owned();
+    sandbox.start();
+    let mut client = sandbox.connect(60, 10);
+    let pane = start(&sandbox, &mut client, &agent);
+    wait_for_state(
+        &mut client,
+        pane,
+        AgentState::AwaitingPrompt,
+        Source::Screen,
+    );
+    client.type_text("hook-session\r");
+    client.wait_until("the session reference", |client| {
+        client.panes[&pane]
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.session.as_deref() == Some("s-42"))
+    });
+    // The agent moves away from where its pane started; the daemon looks
+    // for its directory once a second.
+    client.type_text(&format!("cd-{deep}\r"));
+    std::thread::sleep(Duration::from_millis(2_500));
+    drop(client);
+
+    restart_host(&mut sandbox, pane, &agent);
+    let mut client = sandbox.connect(100, 24);
+    // Nobody asks: the agent resumes by itself, in its leaf.
+    client.wait_until("a resumed pane in the leaf", |client| {
+        !client.panes.contains_key(&pane) && client.panes.len() == 1
+    });
+    let resumed = *client.panes.keys().next().unwrap();
+    client.wait_for_text(resumed, "resumed s-42");
+    assert_eq!(client.panes[&resumed].cwd, deep, "where the agent last ran");
+    client.wait_until("the resumed session", |client| {
+        client.panes[&resumed]
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.kind == "fakeagent")
+    });
+    client.type_text("pwd\r");
+    client.wait_for_wrapped(resumed, &deep);
+
+    // When the agent ends, a shell takes its place there, its output above.
+    client.type_text("quit\r");
+    client.wait_until("a shell in the leaf", |client| {
+        !client.panes.contains_key(&resumed)
+            && client.panes.len() == 1
+            && client
+                .panes
+                .values()
+                .all(|info| info.launch == Launch::Shell && info.state == PaneState::Running)
+    });
+    let shell = *client.panes.keys().next().unwrap();
+    assert_eq!(client.panes[&shell].cwd, deep);
+    client.wait_for_text(shell, "resumed s-42");
+    client.type_text("echo shell-in-$PWD\r");
+    client.wait_for_wrapped(shell, &format!("shell-in-{deep}"));
+}
+
+#[test]
+fn a_resumed_agent_by_hand_also_leaves_a_shell_when_it_ends() {
+    let mut sandbox = Sandbox::new("aresumeshell");
+    let agent = install(&sandbox, "fakeagent", FAKE_RULES, FAKE_AGENT);
+    sandbox.start();
+    let mut client = sandbox.connect(60, 10);
+    let pane = start(&sandbox, &mut client, &agent);
+    wait_for_state(
+        &mut client,
+        pane,
+        AgentState::AwaitingPrompt,
+        Source::Screen,
+    );
+    client.type_text("hook-session\r");
+    client.wait_until("the session reference", |client| {
+        client.panes[&pane]
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.session.as_deref() == Some("s-42"))
+    });
+    drop(client);
+    restart_host(&mut sandbox, pane, &agent);
+
+    // The setting is off: the pane waits for the user.
+    let mut client = sandbox.connect(60, 10);
+    client.wait_until("the ended pane to offer Resume", |client| {
+        client
+            .panes
+            .get(&pane)
+            .is_some_and(|info| info.resume.as_deref() == Some("fakeagent"))
+    });
+    assert_eq!(client.panes[&pane].state, PaneState::Lost);
+
+    client
+        .send(&ToDaemon::Resume { panes: vec![pane] })
+        .expect("resume");
+    client.wait_until("a new pane in the leaf", |client| {
+        !client.panes.contains_key(&pane) && client.panes.len() == 1
+    });
+    let resumed = *client.panes.keys().next().unwrap();
+    client.wait_for_text(resumed, "resumed s-42");
+    client.wait_until("the resumed session", |client| {
+        client.panes[&resumed].agent.is_some()
+    });
+    client.type_text("quit\r");
+    client.wait_until("a shell in the leaf", |client| {
+        !client.panes.contains_key(&resumed)
+            && client.panes.len() == 1
+            && client
+                .panes
+                .values()
+                .all(|info| info.launch == Launch::Shell)
     });
 }
 

@@ -5,6 +5,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, Div, FontWeight, Window, div, px};
 use twyx_core::theme::DESKTOP;
 use twyx_protocol::dialog::Dialog;
+use twyx_protocol::field::Field;
 
 use super::Terminal;
 use crate::paint::Tones;
@@ -41,21 +42,6 @@ impl Terminal {
                         .child(div().text_color(tones.graphite).child(word))
                 }))
         };
-        // The text being typed, with the caret after it.
-        let line = |text: &str, active: bool| -> Div {
-            div()
-                .flex()
-                .flex_row()
-                .child(text.to_owned())
-                .when(active, |line| {
-                    line.child(
-                        div()
-                            .w(px(DESKTOP.rule * 2.0))
-                            .h(px(DESKTOP.size.body + 2.0))
-                            .bg(tones.accent),
-                    )
-                })
-        };
         let body = match dialog {
             Dialog::Prompt { title, text, .. } => div()
                 .flex()
@@ -68,7 +54,7 @@ impl Terminal {
                         .flex_row()
                         .gap(px(DESKTOP.unit * 2.0))
                         .child(div().text_color(tones.accent).child("›"))
-                        .child(line(text, true)),
+                        .child(field(text, tones, true)),
                 )
                 .child(keys(vec![
                     ("enter".to_owned(), "ok".to_owned()),
@@ -116,7 +102,7 @@ impl Terminal {
                                     .text_color(tones.graphite)
                                     .child(label.clone()),
                             )
-                            .child(line(value, active)),
+                            .child(field(value, tones, active)),
                     );
                 }
                 form.child(keys(vec![
@@ -164,4 +150,30 @@ impl Terminal {
             .child(body)
             .into_any_element()
     }
+}
+
+/// A text field: its text, with the caret at its cursor while it is the
+/// one being typed in. A value filled in for the user shows selected while
+/// typing would replace it.
+pub(super) fn field(field: &Field, tones: Tones, active: bool) -> Div {
+    let caret = || {
+        div()
+            .w(px(DESKTOP.rule * 2.0))
+            .h(px(DESKTOP.size.body + 2.0))
+            .bg(tones.accent)
+    };
+    let line = div().flex().flex_row().items_center();
+    if field.selected() && active {
+        return line
+            .child(
+                div()
+                    .bg(tones.accent)
+                    .text_color(tones.paper)
+                    .child(field.as_str().to_owned()),
+            )
+            .child(caret());
+    }
+    line.child(field.before().to_owned())
+        .when(active, |line| line.child(caret()))
+        .child(field.after().to_owned())
 }

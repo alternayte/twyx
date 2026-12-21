@@ -14,7 +14,7 @@ use twyx_core::theme::{AgentState, Face, SPACE, Sheet, Theme, Tone, Variant};
 
 use crate::chrome::bars::{HintBar, StatusBar, Tab, TabBar, put};
 use crate::chrome::frames::{Frame, Frames};
-use crate::chrome::palette::{Entry, Palette};
+use crate::chrome::palette::{Entry, Palette, Query};
 use crate::chrome::{Depth, Pen};
 
 const SCENES: [&str; 5] = ["workspace", "prefix", "palette", "inbox", "sheet"];
@@ -69,6 +69,8 @@ fn draw(pen: &Pen, scene: usize, area: Rect, buf: &mut Buffer) {
         .map(|name| Tab {
             name,
             agent: (*name == "inbox").then_some(AgentState::NeedsApproval),
+            zoomed: false,
+            bell: false,
         })
         .collect();
     TabBar {
@@ -262,7 +264,7 @@ fn palette(pen: &Pen, sheet: Rect, buf: &mut Buffer) {
     Palette {
         pen,
         title: "palette",
-        query: "spe",
+        query: Query::Hint("spe"),
         entries: &entries,
         selected: 0,
     }

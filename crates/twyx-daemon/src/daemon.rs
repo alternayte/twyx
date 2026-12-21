@@ -141,6 +141,10 @@ pub(crate) struct Client {
     pub colours: Option<twyx_protocol::holder::PaneColours>,
     /// The pane this client opened copy mode in, until it closes it.
     pub copying: Option<PaneId>,
+    /// The client protocol minor the client speaks.
+    pub minor: u16,
+    /// When the client last rang the outer terminal's bell for a pane.
+    pub rang: Option<std::time::Instant>,
 }
 
 #[derive(Debug)]
@@ -217,11 +221,21 @@ pub struct Daemon {
     pub(crate) revived: crate::revive::Revived,
     /// Shells whose holder vanished, and when each starts again.
     pub(crate) revive_due: BTreeMap<PaneId, std::time::Instant>,
+    /// Agent panes that resume by themselves, and resumed agents whose
+    /// shell takes their place when they end.
+    pub(crate) resumes: crate::resume::Resumes,
+    /// Pane reads and waits, and the last lines of ended panes.
+    pub(crate) reads: crate::reads::Reads,
     /// The panes last told they have focus.
     pub(crate) focused: std::collections::BTreeSet<PaneId>,
     /// Whether the input just handled changed what is written or shown
     /// beyond the pane: the lease, or an agent session.
     pub(crate) input_changed: bool,
+    /// Panes without an agent session that rang their bell or notified
+    /// while not in view in a focused client, until they come into view.
+    pub(crate) bells: std::collections::BTreeSet<PaneId>,
+    /// The marked panes clients last got.
+    pub(crate) bells_told: Vec<u64>,
 }
 
 /// Starts the daemon and serves it until the socket closes. A daemon that
@@ -291,8 +305,12 @@ pub fn run(paths: Paths) -> Result<()> {
         pending_edits: BTreeMap::new(),
         revived: BTreeMap::new(),
         revive_due: BTreeMap::new(),
+        resumes: crate::resume::Resumes::default(),
+        reads: crate::reads::Reads::default(),
         focused: std::collections::BTreeSet::new(),
         input_changed: false,
+        bells: std::collections::BTreeSet::new(),
+        bells_told: Vec::new(),
         legacy: Vec::new(),
         config: twyx_core::config::load(&config_file).unwrap_or_else(|error| {
             eprintln!("twyx daemon: {error}");
@@ -304,6 +322,10 @@ pub fn run(paths: Paths) -> Result<()> {
         }),
     };
     let agents = daemon.restore(saved);
+    match daemon.store.shells_after() {
+        Ok(panes) => daemon.resumes.shell_after = panes,
+        Err(error) => eprintln!("twyx daemon: {error:#}"),
+    }
     daemon.adopt();
     daemon.restore_agents(agents);
     daemon.restore_checks();
@@ -621,7 +643,8 @@ impl Daemon {
                     message: FromHolder::Frame { .. }
                         | FromHolder::Snapshot { .. }
                         | FromHolder::Selected { .. }
-                        | FromHolder::LineAt { .. },
+                        | FromHolder::LineAt { .. }
+                        | FromHolder::Read { .. },
                     ..
                 } | Event::Tick
             );
@@ -639,7 +662,9 @@ impl Daemon {
                 Event::ClientMessage {
                     message: ToDaemon::Scroll { .. }
                         | ToDaemon::Select { .. }
-                        | ToDaemon::LineAt { .. },
+                        | ToDaemon::LineAt { .. }
+                        | ToDaemon::ReadPane { .. }
+                        | ToDaemon::WaitPane { .. },
                     ..
                 }
             );
@@ -673,6 +698,9 @@ impl Daemon {
                     self.retry_busy();
                     self.kill_overdue();
                     self.revive_due_shells();
+                    self.resume_due_agents(false);
+                    self.shells_due();
+                    self.reads_due();
                     self.look_for_directories();
                     self.retry_edits();
                     self.ticks += 1;
@@ -685,6 +713,7 @@ impl Daemon {
             if !screens && (!input || changed) {
                 self.save();
                 self.settle_inbox();
+                self.settle_bells();
                 self.send_overview();
             }
             if !screens && !input {
@@ -750,8 +779,11 @@ impl Daemon {
                 seen: std::collections::BTreeSet::new(),
                 colours: None,
                 copying: None,
+                minor: hello.minor,
+                rang: None,
             },
         );
+        self.hello_bells(id);
         if !hello.interactive {
             self.post(&out, FromDaemon::Workspace(self.workspace_info(workspace)));
             return;
@@ -1013,6 +1045,26 @@ impl Daemon {
             ToDaemon::OpenPathFrom { pane, path, line } => {
                 self.open_path_from(id, PaneId::from_raw(pane), &path, line);
             }
+            ToDaemon::ReadPane {
+                token,
+                pane,
+                lines,
+                ansi,
+            } => self.read_pane(id, token, PaneId::from_raw(pane), lines, ansi),
+            ToDaemon::WaitPane {
+                token,
+                pane,
+                pattern,
+                lines,
+                timeout_ms,
+            } => self.wait_pane(
+                id,
+                token,
+                PaneId::from_raw(pane),
+                &pattern,
+                lines,
+                std::time::Duration::from_millis(timeout_ms),
+            ),
             ToDaemon::TakeLease => {
                 if let Some(tab) = self.client(id).and_then(|client| client.tab) {
                     self.take_lease(tab, id);
@@ -1142,6 +1194,9 @@ impl Daemon {
                 }
             }
             ToDaemon::CycleTab { forward } => self.cycle_tab(id, forward),
+            ToDaemon::MoveTab { tab, to } => self.move_tab(tab, to),
+            ToDaemon::ShiftTab { forward } => self.shift_tab(id, forward),
+            ToDaemon::Close { what, ask } => self.close(id, what, ask),
             ToDaemon::SelectTabAt { index } => {
                 if let Some(tab) = self.workspace_tabs(self.client_workspace(id)).get(index) {
                     self.select_tab(id, *tab);
@@ -1333,6 +1388,7 @@ impl Daemon {
 
     fn client_gone(&mut self, id: u64) {
         self.waiting.retain(|waiting| waiting.client != id);
+        self.reads_client_gone(id);
         let Some(gone) = self.clients.remove(&id) else {
             return;
         };
@@ -1452,6 +1508,7 @@ impl Daemon {
         match message {
             FromHolder::Welcome(_) => {}
             FromHolder::Frame { seq, body } => {
+                self.pane_output(pane);
                 self.broadcast_frames(FromDaemon::Frame {
                     pane: pane.raw(),
                     seq,
@@ -1501,6 +1558,11 @@ impl Daemon {
                 }
             }
             FromHolder::Injected { id, result } => self.injected(id, result),
+            FromHolder::Read {
+                id,
+                text,
+                truncated,
+            } => self.holder_read(id, text, truncated),
             FromHolder::Tail(tail) if self.ships(pane) => self.ship_tail(pane, tail),
             FromHolder::Tail(tail) => self.check_tail(pane, tail),
             FromHolder::Unsupported { .. } | FromHolder::Pong => {}
@@ -1528,11 +1590,17 @@ impl Daemon {
         // The daemon has the exit status, so the holder may go; a check's
         // holder first sends the output's tail.
         let link = self.check_exited(pane, exit, link);
+        // A resumed agent leaves a shell in its place.
+        let shell_after = self.resumed_agent_ended(pane);
         if let Some(link) = self.ship_exited(pane, exit, link) {
-            link.send(ToHolder::AckExit);
+            self.keep_last_lines(pane, link, !shell && !shell_after);
         }
         // Process exit always ends the agent session.
         self.pane_ended(pane);
+        if shell_after {
+            self.broadcast_pane(pane);
+            return;
+        }
         if failed && !shell && !check {
             self.raise(pane, twyx_core::inbox::Reason::Failed);
         }
@@ -1571,6 +1639,8 @@ impl Daemon {
             crate::logs::forget_empty(&self.paths, pane);
             self.advance_removals();
         }
+        self.shell_after_holder(pane);
+        self.reads_pane_gone(pane, false);
         let Some(entry) = self.panes.get_mut(&pane) else {
             return;
         };
@@ -1628,8 +1698,9 @@ impl Daemon {
                 }
                 self.broadcast_pane(pane);
             }
-            Signal::Bell | Signal::Notification { .. } => {
-                self.terminal(pane, Terminal::Attention);
+            Signal::Bell => self.bell(pane),
+            Signal::Notification { title, body } => {
+                self.pane_notification(pane, &title, &body);
             }
             Signal::PromptMark(mark) => self.terminal(pane, Terminal::Mark(mark)),
             Signal::Foreground { pid, name } => {

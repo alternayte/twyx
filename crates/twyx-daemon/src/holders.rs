@@ -307,6 +307,9 @@ pub(crate) struct Start<'a> {
     pub env: &'a [(String, String)],
     pub cols: u16,
     pub rows: u16,
+    /// The lines of history the pane keeps, as `[terminal]
+    /// scrollback-lines` says; fewer for a pane too wide for its budget.
+    pub scrollback: u32,
     /// Where the holder writes the pane's history, if it keeps one.
     pub history: Option<PathBuf>,
     /// A history to show above the new output.
@@ -328,7 +331,7 @@ pub(crate) fn start(
     if start.argv.is_empty() {
         bail!("a pane needs a command");
     }
-    let scrollback_lines = twyx_holder::session::lines(tuning::PANE_SCROLLBACK_BYTES, start.cols);
+    let scrollback_lines = twyx_holder::session::lines_for(start.scrollback, start.cols);
     let mut command = twyx_core::launch::holder(start.binary, &start.pane.to_string());
     if let Some(history) = &start.history {
         command.arg("--history").arg(history);

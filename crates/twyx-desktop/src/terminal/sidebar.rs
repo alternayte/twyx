@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use gpui::prelude::*;
-use gpui::{Context, Div, FontWeight, MouseButton, MouseDownEvent, div, px};
+use gpui::{Context, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, div, px};
 use twyx_core::keys::{Command, Mode};
-use twyx_core::theme::{AgentState, DESKTOP, Motion};
+use twyx_core::theme::{AgentState, BELL, DESKTOP, Motion};
 use twyx_protocol::client::InboxItem;
 use twyx_protocol::lists;
 use twyx_protocol::sidebar::{Kind, Row};
@@ -34,16 +34,21 @@ fn fade_key(row: &Row) -> String {
     format!("{:?}{:?}", row.kind, row.target)
 }
 
-/// The mark cell of a row: the new mark over the fading old one.
-fn mark_cell(fade: Fade, tones: Tones) -> Div {
-    let glyph = |state: Option<AgentState>, opacity: f32| {
+/// The mark cell of a row: the new mark over the fading old one. A row with
+/// no mark shows the bell of a pane that rang unseen.
+fn mark_cell(fade: Fade, bell: bool, tones: Tones) -> Div {
+    let glyph = |glyph: String, colour: Hsla, opacity: f32| {
         div()
             .absolute()
             .left(px(0.0))
             .top(px(0.0))
             .opacity(opacity)
-            .text_color(state.map_or(tones.graphite, |state| tones.agent(state)))
-            .child(state.map_or(String::new(), |state| state.glyph().to_string()))
+            .text_color(colour)
+            .child(glyph)
+    };
+    let mark = |state: Option<AgentState>, opacity: f32| match state {
+        Some(state) => glyph(state.glyph().to_string(), tones.agent(state), opacity),
+        None => glyph(String::new(), tones.graphite, opacity),
     };
     let mut cell = div()
         .relative()
@@ -51,9 +56,12 @@ fn mark_cell(fade: Fade, tones: Tones) -> Div {
         .h(px(DESKTOP.size.body + DESKTOP.unit))
         .flex_shrink_0();
     if fade.progress < 1.0 && fade.from != fade.to {
-        cell = cell.child(glyph(fade.from, 1.0 - fade.progress));
+        cell = cell.child(mark(fade.from, 1.0 - fade.progress));
     }
-    cell.child(glyph(fade.to, fade.progress))
+    if fade.to.is_none() && bell {
+        return cell.child(glyph(BELL.to_string(), tones.bell(), 1.0));
+    }
+    cell.child(mark(fade.to, fade.progress))
 }
 
 /// The most inbox items the sidebar shows; the inbox list has them all.
@@ -251,7 +259,7 @@ impl Terminal {
                     cx.stop_propagation();
                 }),
             )
-            .child(mark_cell(fade, tones))
+            .child(mark_cell(fade, row.bell, tones))
             .child(
                 div()
                     .flex_1()

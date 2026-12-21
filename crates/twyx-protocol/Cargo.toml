@@ -18,3 +18,4 @@ rustix = { version = "1", features = ["process", "net", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 twyx-core = { workspace = true }
+unicode-segmentation = "1"

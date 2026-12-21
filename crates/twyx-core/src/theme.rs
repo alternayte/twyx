@@ -182,6 +182,10 @@ pub const RULES: Rules = Rules {
     cross: '┼',
 };
 
+/// The mark after the name of a tab whose pane is zoomed, as tmux marks a
+/// zoomed window.
+pub const ZOOMED: char = 'Z';
+
 /// Spacing, in cells. One cell is the unit; a field is padded by one cell
 /// and fields are kept apart by one rule with a cell on each side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,6 +301,10 @@ pub const DESKTOP: Desktop = Desktop {
 
 /// The state of an agent session, as the sidebar, inbox and status bar
 /// show it. `ALL` lists them from the most urgent.
+/// The mark of a pane that rang its bell or sent a notification unseen,
+/// on its tab and its sidebar rows.
+pub const BELL: char = '♪';
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AgentState {
     NeedsApproval,

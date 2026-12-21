@@ -15,6 +15,10 @@ twyx has two clients: the TUI and the desktop app. Both attach to the same daemo
 | Stacked panes | full | full |
 | Floating panes: new, move, resize | full | full |
 | Zoom | full | full |
+| A zoomed pane marked on its tab and on its frame | full | partial: on its tab only |
+| Click a tab, the wheel over the tab bar, drag a tab to move it | full | full |
+| Move a tab left or right with a key | full | full |
+| Ask before closing a pane or a tab that runs a program | full | full |
 | Drag a pane by its title to split, stack or float it | none | full |
 | Drag a rule between panes to resize | full | full |
 | Copy mode with search | full | full |
@@ -23,10 +27,11 @@ twyx has two clients: the TUI and the desktop app. Both attach to the same daemo
 | A drag past the pane's edge scrolls its history | full | none: the selection stops at the edge |
 | Copy on release, with a note of what was copied | full | none: `cmd-c` copies |
 | Mouse wheel to the pane | full | full |
-| Wheel scrollback without copy mode, on the pane under the pointer, with its position on the frame | full | partial: the wheel reaches the focused pane only, and a shell's history scrolls in copy mode |
+| Wheel scrollback without copy mode, on the pane under the pointer, with its position on the frame | full | full: a trackpad moves the text with the fingers |
 | Open a link from pane output (OSC 8) | full: your terminal opens it | full: cmd-click shows the target first |
 | Click a plain URL or a `file:line` path in pane output, wrapped or not, to open it in the browser or in Neovim | full: `ctrl`-click or `alt`-click; over SSH the URL is copied | full: `cmd`-click, `ctrl`-click on Linux |
 | Underline a URL or a path while the modifier is held | none: the TUI does not see the modifier alone | none: only OSC 8 links are underlined |
+| Files dropped on a pane paste their paths, quoted for a shell | none: your terminal pastes them, into the focused pane | full |
 | Two clients on one tab, with the size lease | full | full |
 
 ## Projects and workspaces
@@ -47,6 +52,8 @@ twyx has two clients: the TUI and the desktop app. Both attach to the same daemo
 | Inbox list: jump, mark unread, dismiss | full | full |
 | Inbox in the sidebar | none: the inbox list shows it | full |
 | Notifications | full: OSC 9 or OSC 777 and the bell | full: OS notification and sound |
+| A pane's own bell | full: rings the terminal's bell and marks the tab and the sidebar | full: rings the system's bell, and marks the same; on Wayland it rings only where the compositor has a system bell |
+| Following light and dark | full: mode 2031, else on focus | full: the system appearance |
 | Unread count on the Dock icon | none: a terminal has no Dock icon | full on macOS |
 | Resume agent sessions | full | full |
 | Agent integrations offer | full | full |

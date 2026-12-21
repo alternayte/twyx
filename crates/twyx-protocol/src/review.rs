@@ -10,6 +10,7 @@ use twyx_core::layout::LeafId;
 
 use crate::client::{GitState, NoteInfo, Overview, PaneInfo, ReviewInfo, ToDaemon};
 use crate::dialog::{Dialog, Purpose};
+use crate::field::Field;
 
 /// Where the user is in one review leaf.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -48,7 +49,7 @@ impl Action {
             Action::Send(_) | Action::SendNotes => return None,
             Action::Note { path, lines } => Dialog::Prompt {
                 title: format!("note on {path} lines {}-{}", lines.0, lines.1),
-                text: String::new(),
+                text: Field::new(),
                 purpose: Purpose::Note {
                     worktree,
                     path: path.clone(),
@@ -57,7 +58,7 @@ impl Action {
             },
             Action::Commit => Dialog::Prompt {
                 title: "commit message".to_owned(),
-                text: String::new(),
+                text: Field::new(),
                 purpose: Purpose::Commit { worktree },
             },
             Action::Push => Dialog::Confirm {
@@ -72,8 +73,8 @@ impl Action {
             Action::PullRequest => Dialog::Form {
                 title: "pull request".to_owned(),
                 fields: vec![
-                    ("title".to_owned(), String::new()),
-                    ("body".to_owned(), String::new()),
+                    ("title".to_owned(), Field::new()),
+                    ("body".to_owned(), Field::new()),
                 ],
                 at: 0,
                 purpose: Purpose::PullRequest { worktree },

@@ -2,13 +2,15 @@
 //! and the keys that answer it.
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::widgets::Widget;
 use twyx_core::theme::{SPACE, Tone};
+use twyx_protocol::field::Field;
 
 use super::Pen;
 use super::bars::put;
 use super::frames::{Frame, Frames};
+use super::palette::draw_field;
 
 #[derive(Debug)]
 pub struct Dialog<'a> {
@@ -17,6 +19,17 @@ pub struct Dialog<'a> {
     pub lines: &'a [String],
     /// Key and what it does.
     pub keys: &'a [(String, String)],
+    /// The line that ends in the text field being typed in, if any.
+    pub field: Option<FieldLine<'a>>,
+}
+
+/// A line of a dialog that ends in a text field: the line shows on one row
+/// and the field fills the rest of it, with the cursor in it.
+#[derive(Debug, Clone, Copy)]
+pub struct FieldLine<'a> {
+    /// Which of the lines it is; its text is what comes before the field.
+    pub line: usize,
+    pub field: &'a Field,
 }
 
 /// The widest the dialog grows, in cells.
@@ -71,23 +84,34 @@ fn wrap(line: &str, room: usize) -> Vec<String> {
 
 impl Widget for Dialog<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.draw(area, buf);
+    }
+}
+
+impl Dialog<'_> {
+    /// Draws the dialog, and says where the cursor of its text field is.
+    pub fn draw(self, area: Rect, buf: &mut Buffer) -> Option<Position> {
         let width = area.width.saturating_sub(4).min(WIDTH);
         let room = usize::from(width.saturating_sub(2 + 2 * SPACE.pad)).max(1);
-        // Each row with whether it belongs to the first line.
-        let rows: Vec<(bool, String)> = self
+        let field_line = self.field.map(|field| field.line);
+        // Each row with its line's number; the field's line keeps to one.
+        let rows: Vec<(usize, String)> = self
             .lines
             .iter()
             .enumerate()
             .flat_map(|(number, line)| {
-                wrap(line, room)
-                    .into_iter()
-                    .map(move |row| (number == 0, row))
+                let rows = if Some(number) == field_line {
+                    vec![line.clone()]
+                } else {
+                    wrap(line, room)
+                };
+                rows.into_iter().map(move |row| (number, row))
             })
             .collect();
         // Rows, one blank, the keys, and the two rules.
         let height = (rows.len() as u16 + 4).min(area.height.saturating_sub(2));
         if width < 12 || height < 4 {
-            return;
+            return None;
         }
         let outer = Rect {
             x: area.x + (area.width - width) / 2,
@@ -117,18 +141,25 @@ impl Widget for Dialog<'_> {
         let right = outer.right() - 1 - SPACE.pad;
         let fits = usize::from(height - 4);
         let shown = rows.len().min(fits);
-        for (number, (first, row)) in rows.iter().take(shown).enumerate() {
-            let face = if *first { kind.label } else { kind.caption };
-            put(
-                buf,
-                left,
-                outer.y + 1 + number as u16,
-                right,
-                row,
-                pen.face(face),
-            );
+        let mut cursor = None;
+        for (number, (line, row)) in rows.iter().take(shown).enumerate() {
+            let face = if *line == 0 { kind.label } else { kind.caption };
+            let y = outer.y + 1 + number as u16;
+            let x = put(buf, left, y, right, row, pen.face(face));
+            if let Some(field) = self.field.filter(|field| field.line == *line) {
+                cursor = draw_field(
+                    pen,
+                    buf,
+                    Position::new(x, y),
+                    right,
+                    field.field,
+                    pen.face(kind.label),
+                );
+            }
         }
         if rows.len() > shown && shown > 0 {
+            // The note takes the last row shown, and the cursor with it.
+            cursor = cursor.filter(|at| at.y != outer.y + shown as u16);
             let more = format!("and {} more lines", rows.len() - shown + 1);
             put(
                 buf,
@@ -154,6 +185,7 @@ impl Widget for Dialog<'_> {
             );
             x = put(buf, x, y, right, "   ", pen.paper());
         }
+        cursor
     }
 }
 

@@ -22,6 +22,9 @@ notes carry the measured results.
 | Cursor shape and blink | Neovim's insert and replace modes, `CSI 5 SP q` from a shell | the engine's cursor shape; the outer terminal gets DECSCUSR only when the shape changes, and its own cursor (`CSI 0 SP q`) and window title back on exit |
 | Wide graphemes in the chrome | a CJK tab name and pane title, a floating pane over half of a wide cell | every wide cell on screen is followed by its spacer, and no spacer stands alone (`crates/twyx-tui/src/compositor.rs` tests) |
 | Reverse video | `CSI ? 5 h` from a pane, as Vim's visual bell | the pane's cells shown inverted |
+| Hidden cursor | a program that hides the cursor (`CSI ? 25 l`) and draws its own | the outer terminal's cursor parked, hidden, at the program's cursor, inside the pane (`crates/twyx-tui/src/emitter.rs` and `compositor.rs` tests) |
+| Light and dark switch | the outer terminal reports a switch with `CSI ? 997 ; 1 n` | the TUI asks for OSC 10 and 11 again, and a pane's OSC 11 answer changes (`crates/twyx/tests/terminal.rs`) |
+| Bell | `printf '\a'` in a pane in a background tab | one BEL to the outer terminal and a mark on the tab (`crates/twyx/tests/terminal.rs`, `daemon.rs`) |
 | Scroll region and alternate screen | Neovim entering and leaving the alternate screen | screen content after leave |
 | OSC 52 write | Neovim `yy` with `clipboard=unnamed` | the clipboard contains the yanked text |
 

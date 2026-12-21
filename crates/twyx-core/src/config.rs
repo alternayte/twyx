@@ -37,6 +37,17 @@ pub struct Config {
     pub native_clipboard: bool,
     /// `[mouse] scroll-lines`: the lines one notch of the wheel scrolls.
     pub scroll_lines: u16,
+    /// `[bell] audible`: whether a pane's bell rings the outer terminal's.
+    pub bell_audible: bool,
+    /// `[agents] resume-after-restart`: whether agent panes whose process
+    /// is gone after a reboot resume their sessions by themselves.
+    pub resume_agents: bool,
+    /// `[terminal] scrollback-lines`: the lines of history a new pane
+    /// keeps above its screen.
+    pub scrollback_lines: u32,
+    /// `[terminal] shell`: the program a new shell pane runs; `None` is
+    /// `$SHELL`.
+    pub shell: Option<String>,
     /// The bindings in `[keys]` that were skipped, each with its line and
     /// why. The rest of the file applies.
     pub warnings: Vec<ConfigError>,
@@ -45,6 +56,10 @@ pub struct Config {
 /// The lines one notch of the wheel scrolls by default, as in most
 /// terminals.
 pub const SCROLL_LINES: u16 = 3;
+
+/// The most `[terminal] scrollback-lines` takes. The engine keeps about a
+/// kilobyte a line, so this is about 120 MiB for one pane.
+pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
 
 /// Which panes may set the clipboard with OSC 52. No pane reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -122,6 +137,10 @@ impl Default for Config {
             osc52: Osc52::default(),
             native_clipboard: true,
             scroll_lines: SCROLL_LINES,
+            bell_audible: true,
+            resume_agents: false,
+            scrollback_lines: crate::tuning::PANE_SCROLLBACK_LINES,
+            shell: None,
             warnings: Vec::new(),
         }
     }
@@ -204,6 +223,21 @@ struct Raw {
     check: Vec<crate::check::RawCheck>,
     clipboard: Option<RawClipboard>,
     mouse: Option<RawMouse>,
+    bell: Option<RawBell>,
+    terminal: Option<RawTerminal>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBell {
+    audible: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawTerminal {
+    scrollback_lines: Option<Spanned<i64>>,
+    shell: Option<Spanned<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,9 +266,10 @@ struct RawNotifications {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct RawAgents {
     default: Option<Spanned<String>>,
+    resume_after_restart: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -261,6 +296,8 @@ struct RawTheme {
 #[serde(deny_unknown_fields)]
 struct RawKeys {
     prefix: Option<Spanned<toml::Value>>,
+    /// Keys without the prefix, in normal mode.
+    normal: Option<Bindings>,
     command: Option<Bindings>,
     pane: Option<Bindings>,
     tab: Option<Bindings>,
@@ -352,6 +389,11 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         None => None,
     };
     let known = crate::agent::names_in(&file.with_file_name("agents"));
+    let resume_agents = raw
+        .agents
+        .as_ref()
+        .and_then(|agents| agents.resume_after_restart)
+        .unwrap_or(false);
     let default_agent = match raw.agents.and_then(|agents| agents.default) {
         Some(kind) if !known.contains(kind.get_ref()) => {
             return Err(fail(
@@ -433,6 +475,8 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
             }
         },
     };
+    let bell_audible = raw.bell.and_then(|bell| bell.audible).unwrap_or(true);
+    let (scrollback_lines, shell) = terminal(raw.terminal, &fail)?;
     let (keymap, warnings) = match raw.keys {
         Some(keys) => read_keys(keys, &fail),
         None => (Keymap::default(), Vec::new()),
@@ -449,8 +493,57 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         osc52,
         native_clipboard,
         scroll_lines,
+        bell_audible,
+        resume_agents,
+        scrollback_lines,
+        shell,
         warnings,
     })
+}
+
+/// `[terminal]`: the scrollback of new panes and the shell they run.
+fn terminal(
+    raw: Option<RawTerminal>,
+    fail: &impl Fn(Option<std::ops::Range<usize>>, String) -> ConfigError,
+) -> Result<(u32, Option<String>), ConfigError> {
+    let Some(raw) = raw else {
+        return Ok((crate::tuning::PANE_SCROLLBACK_LINES, None));
+    };
+    let scrollback = match raw.scrollback_lines {
+        None => crate::tuning::PANE_SCROLLBACK_LINES,
+        Some(lines) => match u32::try_from(*lines.get_ref()) {
+            Ok(value) if value <= MAX_SCROLLBACK_LINES => value,
+            _ => {
+                return Err(fail(
+                    Some(lines.span()),
+                    format!(
+                        "scrollback-lines {} is not from 0 to {MAX_SCROLLBACK_LINES}",
+                        lines.get_ref()
+                    ),
+                ));
+            }
+        },
+    };
+    let shell = match raw.shell {
+        None => None,
+        Some(shell) if shell.get_ref().trim().is_empty() => {
+            return Err(fail(
+                Some(shell.span()),
+                "shell is empty; leave it out for $SHELL".to_owned(),
+            ));
+        }
+        Some(shell) if shell.get_ref().chars().any(char::is_whitespace) => {
+            return Err(fail(
+                Some(shell.span()),
+                format!(
+                    "shell {:?} is not one program: write its path, without arguments",
+                    shell.get_ref()
+                ),
+            ));
+        }
+        Some(shell) => Some(shell.into_inner()),
+    };
+    Ok((scrollback, shell))
 }
 
 /// `[keys]` over the default keymap. A binding that cannot apply, for a
@@ -484,6 +577,7 @@ fn read_keys(
         }
     }
     let modes = [
+        (Mode::Normal, keys.normal),
         (Mode::Command, keys.command),
         (Mode::Pane, keys.pane),
         (Mode::Tab, keys.tab),
@@ -508,7 +602,7 @@ fn read_keys(
                     ),
                 )
             };
-            match binding(&keymap, mode, key.get_ref(), command.get_ref()) {
+            match binding(&mut keymap, mode, key.get_ref(), command.get_ref()) {
                 Ok((chord, command)) => keymap.bind(mode, chord, command),
                 Err(reason) => warnings.push(skip(reason)),
             }
@@ -520,9 +614,9 @@ fn read_keys(
 }
 
 /// One binding of `[keys.<mode>]`, checked: the chord and the command, or
-/// `None` for `none`.
+/// `None` for `none`. A program to run is kept in the keymap.
 fn binding(
-    keymap: &Keymap,
+    keymap: &mut Keymap,
     mode: Mode,
     key: &str,
     command: &toml::Value,
@@ -533,8 +627,23 @@ fn binding(
             "{chord} is taken: the prefix and esc leave every mode"
         ));
     }
-    let toml::Value::String(name) = command else {
-        return Err(format!("{command} is not a command"));
+    // Without the prefix, a key twyx takes is never typed text.
+    if mode == Mode::Normal && !chord.fits_without_prefix() {
+        return Err(format!(
+            "{chord} would take typing from the pane; a key without the prefix \
+             needs ctrl or alt, or is f1 to f35"
+        ));
+    }
+    let name = match command {
+        toml::Value::String(name) => name,
+        toml::Value::Table(_) if mode == Mode::Copy => {
+            return Err("copy mode runs no program; its commands start with copy-".to_owned());
+        }
+        toml::Value::Table(table) => {
+            let run = crate::runs::Run::from_toml(table)?;
+            return Ok((chord, Some(keymap.add_run(run))));
+        }
+        other => return Err(format!("{other} is not a command")),
     };
     if name == "none" {
         return Ok((chord, None));
@@ -807,8 +916,159 @@ mod tests {
 
     #[test]
     fn an_unknown_mode_table_is_still_an_error() {
-        let error = read("[keys.normal]\nh = \"focus-left\"\n").expect_err("no such mode");
-        assert!(error.reason.contains("normal"), "{}", error.reason);
+        let error = read("[keys.insert]\nh = \"focus-left\"\n").expect_err("no such mode");
+        assert!(error.reason.contains("insert"), "{}", error.reason);
+    }
+
+    #[test]
+    fn keys_without_the_prefix_bind_in_keys_normal_and_never_take_typing() {
+        let config = read(concat!(
+            "[keys.normal]\n",
+            "\"alt-h\" = \"focus-left\"\n",
+            "\"alt-p\" = \"mode-pane\"\n",
+            "\"f6\" = \"next-tab\"\n",
+            "h = \"focus-left\"\n",
+            "\"ctrl-g\" = \"palette\"\n",
+            "esc = \"palette\"\n",
+            "\"ctrl-[\" = \"palette\"\n",
+            "\"shift-left\" = \"previous-tab\"\n",
+            "\"alt-y\" = \"copy-yank\"\n",
+        ))
+        .expect("a config with warnings");
+        let lines: Vec<usize> = config.warnings.iter().map(|warning| warning.line).collect();
+        assert_eq!(lines, [5, 6, 7, 8, 9, 10]);
+        assert!(
+            config.warnings[0]
+                .reason
+                .contains("would take typing from the pane"),
+            "{}",
+            config.warnings[0]
+        );
+        assert!(config.warnings[1].reason.contains("is taken"));
+        assert!(config.warnings[2].reason.contains("is taken"));
+        assert!(config.warnings[3].reason.contains("is taken"));
+        assert!(config.warnings[4].reason.contains("would take typing"));
+        assert!(config.warnings[5].reason.contains("only in [keys.copy]"));
+        let mut keymap = config.keymap;
+        assert_eq!(keymap.bindings(Mode::Normal).len(), 3);
+        assert_eq!(
+            press_all(&mut keymap, &["alt-h", "h", "f6", "alt-p"]),
+            [
+                Outcome::Run(Command::Focus(crate::layout::Side::Left)),
+                Outcome::ToPane,
+                Outcome::Run(Command::NextTab),
+                Outcome::Consumed
+            ]
+        );
+        assert_eq!(keymap.mode(), Mode::Pane);
+        // The prefix stays the prefix.
+        keymap.reset();
+        assert_eq!(
+            press_all(&mut keymap, &["ctrl-g", "z"]),
+            [Outcome::Consumed, Outcome::Run(Command::ToggleZoom)]
+        );
+    }
+
+    #[test]
+    fn a_key_runs_a_program_from_a_line_or_an_argv() {
+        use crate::runs::{RunDir, RunPlace};
+        let config = read(concat!(
+            "[keys.command]\n",
+            "g = { run = \"lazygit --path 'my repo'\" }\n",
+            "\n",
+            "[keys.normal]\n",
+            "\"alt-t\" = { run = [\"htop\", \"-d\", \"10\"], place = \"tab\", cwd = \"workspace\" }\n",
+            "\n",
+            "[keys.pane]\n",
+            "t = { run = \"tig\", place = \"down\" }\n",
+        ))
+        .expect("a config");
+        assert_eq!(config.warnings, []);
+        let mut keymap = config.keymap;
+        let Outcome::Run(Command::Run(index)) = press_all(&mut keymap, &["ctrl-g", "g"])[1] else {
+            panic!("ctrl-g g runs nothing");
+        };
+        let lazygit = keymap.run(index).expect("lazygit");
+        assert_eq!(lazygit.argv, ["lazygit", "--path", "my repo"]);
+        assert_eq!(
+            (lazygit.place, lazygit.dir),
+            (RunPlace::Float, RunDir::Pane)
+        );
+        let Outcome::Run(Command::Run(index)) = press_all(&mut keymap, &["alt-t"])[0] else {
+            panic!("alt-t runs nothing");
+        };
+        let htop = keymap.run(index).expect("htop");
+        assert_eq!(htop.argv, ["htop", "-d", "10"]);
+        assert_eq!((htop.place, htop.dir), (RunPlace::Tab, RunDir::Workspace));
+        let Outcome::Run(Command::Run(index)) = press_all(&mut keymap, &["ctrl-g", "p", "t"])[2]
+        else {
+            panic!("pane mode t runs nothing");
+        };
+        assert_eq!(keymap.run(index).map(|run| run.place), Some(RunPlace::Down));
+    }
+
+    #[test]
+    fn a_bad_program_binding_is_skipped_and_the_key_keeps_its_default() {
+        let config = read(concat!(
+            "[keys.command]\n",
+            "n = { run = \"\" }\n",
+            "x = { run = \"top\", place = \"left\" }\n",
+            "z = { run = \"echo 'open\" }\n",
+            "g = { program = \"tig\" }\n",
+            "\n",
+            "[keys.copy]\n",
+            "t = { run = \"tig\" }\n",
+            "\n",
+            "[keys.tab]\n",
+            "g = { run = [\"tig\"] }\n",
+        ))
+        .expect("a config with warnings");
+        let lines: Vec<usize> = config.warnings.iter().map(|warning| warning.line).collect();
+        assert_eq!(lines, [2, 3, 4, 5, 8]);
+        for (warning, reason) in config.warnings.iter().zip([
+            "names no program",
+            "place \"left\" is not float, right, down or tab",
+            "is not closed",
+            "\"program\" is not run, place or cwd",
+            "copy mode runs no program",
+        ]) {
+            assert!(warning.reason.contains(reason), "{warning}");
+        }
+        assert!(
+            config.warnings[0]
+                .reason
+                .starts_with("[keys.command] \"n\" = { run = \"\" } skipped"),
+            "{}",
+            config.warnings[0]
+        );
+        // The keys keep their defaults; the good binding applies.
+        let command = config.keymap.bindings(Mode::Command);
+        assert!(command.contains(&(Chord::plain(Key::Char('n')), Command::SplitRight)));
+        assert!(command.contains(&(Chord::plain(Key::Char('x')), Command::ClosePane)));
+        assert!(command.contains(&(Chord::plain(Key::Char('z')), Command::ToggleZoom)));
+        assert!(
+            config
+                .keymap
+                .bindings(Mode::Tab)
+                .contains(&(Chord::plain(Key::Char('g')), Command::Run(0)))
+        );
+        assert_eq!(
+            config.keymap.run(0).map(|run| run.argv.clone()),
+            Some(vec!["tig".to_owned()])
+        );
+    }
+
+    #[test]
+    fn the_keys_without_the_prefix_in_the_docs_read_with_no_warning() {
+        let docs = include_str!("../../../docs/keys.md");
+        let start = docs
+            .find("```toml\n[keys.normal]\n")
+            .expect("a [keys.normal] example in docs/keys.md");
+        let block = &docs[start + "```toml\n".len()..];
+        let block = &block[..block.find("```").expect("the block's end")];
+        let config = read(block).expect("the example reads");
+        assert_eq!(config.warnings, []);
+        assert!(config.keymap.bindings(Mode::Normal).len() >= 8);
     }
 
     #[test]
@@ -833,6 +1093,17 @@ mod tests {
     }
 
     #[test]
+    fn a_panes_bell_rings_unless_the_config_turns_it_off() {
+        assert!(read("").expect("a config").bell_audible);
+        assert!(
+            !read("[bell]\naudible = false\n")
+                .expect("a config")
+                .bell_audible
+        );
+        assert!(read("[bell]\nloud = true\n").is_err());
+    }
+
+    #[test]
     fn the_wheel_scrolls_three_lines_a_notch_unless_the_config_says_otherwise() {
         assert_eq!(read("").expect("a config").scroll_lines, 3);
         let config = read("[mouse]\nscroll-lines = 5\n").expect("a config");
@@ -842,6 +1113,65 @@ mod tests {
                 .expect_err("lines out of range");
             assert_eq!(error.line, 3);
         }
+    }
+
+    #[test]
+    fn agents_resume_after_a_restart_only_when_the_config_says_so() {
+        assert!(!read("").expect("a config").resume_agents);
+        assert!(
+            !read("[agents]\nresume-after-restart = false\n")
+                .expect("a config")
+                .resume_agents
+        );
+        assert!(
+            read("[agents]\nresume-after-restart = true\n")
+                .expect("a config")
+                .resume_agents
+        );
+        assert!(read("[agents]\nresume-after-restart = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn new_panes_keep_ten_thousand_lines_unless_the_config_says_otherwise() {
+        assert_eq!(read("").expect("a config").scrollback_lines, 10_000);
+        let config = read("[terminal]\nscrollback-lines = 50000\n").expect("a config");
+        assert_eq!(config.scrollback_lines, 50_000);
+        assert_eq!(
+            read("[terminal]\nscrollback-lines = 0\n")
+                .expect("a config")
+                .scrollback_lines,
+            0
+        );
+        for wrong in ["-1", "100001", "\"many\""] {
+            let error = read(&format!("[terminal]\n\nscrollback-lines = {wrong}\n"))
+                .expect_err("lines out of range");
+            assert_eq!(error.line, 3, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_configured_shell_is_one_program() {
+        assert_eq!(read("").expect("a config").shell, None);
+        assert_eq!(
+            read("[terminal]\nshell = \"/usr/bin/fish\"\n")
+                .expect("a config")
+                .shell
+                .as_deref(),
+            Some("/usr/bin/fish")
+        );
+        assert_eq!(
+            read("[terminal]\nshell = \"zsh\"\n")
+                .expect("a config")
+                .shell
+                .as_deref(),
+            Some("zsh")
+        );
+        for wrong in ["\"\"", "\"  \"", "\"fish -l\""] {
+            let error =
+                read(&format!("[terminal]\nshell = {wrong}\n")).expect_err("not one program");
+            assert_eq!(error.line, 2, "{wrong}");
+        }
+        assert!(read("[terminal]\nshel = \"fish\"\n").is_err());
     }
 
     #[test]

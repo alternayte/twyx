@@ -8,7 +8,7 @@ A wrong binding in `[keys]` is not such an error: twyx skips that one binding, t
 
 ## `[keys]`
 
-The prefix and the bindings of each mode. See [keys](keys.md).
+The prefix and the bindings of each mode. `[keys.normal]` binds keys that work without the prefix; it is empty by default, because `alt` and `ctrl` chords are keys that shells and Neovim use. A binding can run a program in a new pane, as `g = { run = "lazygit", place = "float" }`. See [keys](keys.md#change-a-key).
 
 ## `[theme]`
 
@@ -21,6 +21,8 @@ The TUI draws its chrome on your terminal's own background and text colours. It 
 
 The variant sets the accent and the colours of agent states. `auto` asks the terminal for its background colour. A terminal that does not answer gets `dark`.
 
+The TUI follows your terminal when it switches between light and dark. A terminal that reports the switch (mode 2031, as Ghostty and kitty do) is asked for its colours again at once; any other terminal is asked again when its window gets the focus back, at most every two seconds. The chrome takes the new colours, and so do the programs in the panes: a program that asks for the background, such as Neovim choosing its `background`, gets the new one, and one that asked to hear of switches hears of this one.
+
 ```toml
 [theme]
 variant = "light"
@@ -29,7 +31,7 @@ accent = "#c8401c"
 
 ## `[history]`
 
-Each pane keeps its screen and scrollback on disk, so they survive a crash, a power loss and a host restart. A shell pane whose process is gone, after a restart or a crash, starts again by itself with its history above, in the directory the shell was last in. twyx learns that directory from OSC 7 when the shell sends it, and on Linux from the system. A command pane that ended shows its history, and "Run again" puts it above the new run; a shell that ran an agent keeps its offer to resume the agent. Closing a pane deletes its history, and `twyx history purge` deletes all of it. The files are in `~/.local/state/twyx/history`, readable only by you.
+Each pane keeps its screen and scrollback on disk, so they survive a crash, a power loss and a host restart. A shell pane whose process is gone, after a restart or a crash, starts again by itself with its history above, in the directory the shell was last in. twyx learns that directory from OSC 7 when the shell sends it, and on Linux from the system. A command pane that ended shows its history, and "Run again" puts it above the new run; an agent pane keeps its offer to resume the agent, and with [`[agents] resume-after-restart`](#agents) it resumes by itself. Closing a pane deletes its history, and `twyx history purge` deletes all of it. The files are in `~/.local/state/twyx/history`, readable only by you.
 
 A pane appends its output as it comes and rewrites its whole scrollback now and then: every ten seconds when the scrollback is small, and up to every five minutes when it is several megabytes, so a busy agent pane does not keep rewriting megabytes to disk.
 
@@ -60,13 +62,19 @@ location = "~/worktrees/{repo}/{branch}"
 | Key | Values | Default |
 |---|---|---|
 | `default` | `claude`, `pi`, `opencode`, `codex`, `cursor` | none: an agent pane runs your shell |
+| `resume-after-restart` | `true`, `false` | `false` |
 
 A recipe pane with `agent = true` starts the default agent.
 
 ```toml
 [agents]
 default = "claude"
+resume-after-restart = true
 ```
+
+An agent pane whose process is gone after a reboot offers to resume its agent session: `ctrl-g p e` resumes the focused pane's, or all of the workspace's. With `resume-after-restart = true`, they resume by themselves when the daemon starts: after the shells, two at a time, the workspace you were in first. The next starts when one of those reaches its prompt, or after ten seconds. Only an agent session whose kind can resume and whose integration reported its session ID can resume.
+
+An agent resumes in the directory it last ran in, as twyx saw it, not the one its pane started in. When a resumed agent exits, your shell takes its place in that directory, with the agent's output above; the pane does not stay a dead command.
 
 A rule file in `~/.config/twyx/agents/<kind>.toml` adds an agent kind or replaces a built-in one. Its `headless` key is an argv with `{prompt}` in one argument that runs one task and exits, such as `["codex", "exec", "{prompt}"]`. A loop step uses it when the kind has no integration installed: the step ends when the process exits.
 
@@ -88,6 +96,23 @@ No notification fires for a pane you can see in a focused client. When several c
 ```toml
 [notifications]
 turn-finished = "inbox"
+```
+
+## `[bell]`
+
+A bell from a pane with no agent session, as `printf '\a'` rings it, rings through the client that shows the pane's workspace, else through the one you used last, at most once a second. A notification a program sends with OSC 9 or OSC 777 goes out as an agent's does, to one client and never for a pane you can see (see [`[notifications]`](#notifications)), without a sound.
+
+A bell or a notification from a pane you cannot see marks the pane with `♪` until you see it: its tab in the tab bar, and its row and the rows of its workspace, worktree and project in the sidebar. A pane counts as seen once it is in view in a focused client. An agent session's bell and notifications are the agent's: they move its state and its inbox item instead.
+
+| Key | Values | Default |
+|---|---|---|
+| `audible` | `true`, `false` | `true`: a pane's bell rings, in your terminal or with the system's bell in the desktop app |
+
+With `false`, a bell still marks the pane.
+
+```toml
+[bell]
+audible = false
 ```
 
 ## `[clipboard]`
@@ -123,13 +148,30 @@ The wheel scrolls the pane under the pointer. See [keys](keys.md#the-mouse).
 
 | Key | Values | Default |
 |---|---|---|
-| `scroll-lines` | the lines one notch of the wheel scrolls, from 1 to 100 | `3` |
+| `scroll-lines` | the lines one notch of the wheel scrolls, from 1 to 100; a trackpad in the desktop app follows your fingers instead | `3` |
 
 A program on the alternate screen gets that many arrow keys a notch. A program that asked for the mouse gets the wheel itself, a notch at a time.
 
 ```toml
 [mouse]
 scroll-lines = 5
+```
+
+## `[terminal]`
+
+Settings for new panes. A change applies to the next pane that starts, a pane that runs again included; a pane that runs keeps what it started with.
+
+| Key | Values | Default |
+|---|---|---|
+| `scrollback-lines` | the lines of history a pane keeps above its screen, from 0 to 100000 | `10000` |
+| `shell` | the shell a shell pane runs: a path, or a name on `PATH`, without arguments | `$SHELL` of the daemon |
+
+A pane needs about a kilobyte of memory for each line of scrollback, so 100000 lines take about 120 MiB a pane. A pane wider than about 150 columns keeps fewer lines than `scrollback-lines`, within the same memory. On macOS the shell starts as a login shell, the configured one too. A configured shell is the pane's `SHELL` as well.
+
+```toml
+[terminal]
+scrollback-lines = 50000
+shell = "/opt/homebrew/bin/fish"
 ```
 
 ## A pane's environment
@@ -147,7 +189,7 @@ A pane's process starts with the environment of the daemon, which has the enviro
 
 A program in a pane runs in twyx, not in the terminal that started the daemon, so a pane does not inherit the variables by which a terminal, a multiplexer or an agent CLI names itself: `TERM_SESSION_ID`, `COLORFGBG`, `ITERM_SESSION_ID`, `ITERM_PROFILE`, `LC_TERMINAL`, `LC_TERMINAL_VERSION`, `KITTY_WINDOW_ID`, `KITTY_PID`, `KITTY_PUBLIC_KEY`, `KITTY_LISTEN_ON`, `KITTY_INSTALLATION_DIR`, `VTE_VERSION`, `GNOME_TERMINAL_SCREEN`, `GNOME_TERMINAL_SERVICE`, `TILIX_ID`, `TERMINATOR_UUID`, `WT_SESSION`, `WT_PROFILE_ID`, `TERMINAL_EMULATOR`, `XTERM_VERSION`, `TMUX`, `TMUX_PANE`, `STY`, `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_CHILD_SESSION`, `CODEX_THREAD_ID`, and every variable that starts with `GHOSTTY_`, `WEZTERM_`, `ALACRITTY_` or `KONSOLE_`. A recipe pane's `env` can still set any of them.
 
-On macOS, a shell pane starts your shell as a login shell, as Terminal.app, iTerm2 and Ghostty do, so `~/.zprofile` and `~/.bash_profile` run in each pane. On Linux it starts an interactive shell that is not a login shell, as most Linux terminals do.
+On macOS, a shell pane starts your shell, or the one [`[terminal] shell`](#terminal) names, as a login shell, as Terminal.app, iTerm2 and Ghostty do, so `~/.zprofile` and `~/.bash_profile` run in each pane. On Linux it starts an interactive shell that is not a login shell, as most Linux terminals do.
 
 On Linux with a systemd user manager, the daemon runs as a systemd unit, which starts with the user manager's environment. Of the `twyx` that started it, the daemon keeps `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, every `LC_` variable, `TZ`, `TMPDIR`, the `XDG_` directories, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`, `BROWSER`, `EDITOR`, `VISUAL`, `PAGER`, `TERMINFO_DIRS`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and the proxy variables, such as `https_proxy`. A proxy URL with a password in it stays out, as the values pass on a command line that other users can read. Set any other variable in your shell's startup file. The daemon keeps these values until it stops, so after you log in again, a new pane still has the `SSH_AUTH_SOCK` of the session that started the daemon; see [Over SSH](ssh.md#the-ssh-agent).
 

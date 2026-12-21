@@ -5,13 +5,14 @@ use twyx_core::agent::{AgentState, Source};
 use twyx_core::inbox::Reason;
 use twyx_core::keys::Command;
 use twyx_core::layout::{Axis, Drop, Fractions, Layout, Leaf, LeafId, Side};
+use twyx_core::runs::{Run, RunDir, RunPlace};
 use twyx_core::theme::AgentState as Mark;
 
 use crate::holder::{CopyAction, SelectAction};
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 3;
-pub const MINOR: u16 = 20;
+pub const MINOR: u16 = 21;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -1000,6 +1001,60 @@ pub enum ToDaemon {
         path: String,
         line: Option<u32>,
     },
+    /// Moves a tab to a zero-based position among its workspace's tabs,
+    /// as a drag in the tab bar does; past the end is the end. Since
+    /// minor 21.
+    MoveTab {
+        tab: u64,
+        to: usize,
+    },
+    /// Moves the tab this client shows one place, wrapping at the ends.
+    /// Since minor 21.
+    ShiftTab {
+        forward: bool,
+    },
+    /// Closes a pane or a tab as `ClosePane`, `CloseTab` and
+    /// `CloseFocusedTab` do, unless `ask` is set and a pane in it runs a
+    /// program: then nothing closes, and the daemon answers this client
+    /// with `ConfirmClose`. Since minor 21.
+    Close {
+        what: Closing,
+        ask: bool,
+    },
+    /// Reads a pane's text, as its holder's engine has it: the live screen
+    /// when `lines` is `None`, else the last `lines` lines of its history
+    /// and screen. `ansi` keeps colours and styles as escape sequences. A
+    /// pane whose process ended gives the last lines it showed, as plain
+    /// text. Answered with `PaneText` for `token`. Since minor 21.
+    ReadPane {
+        token: u64,
+        pane: u64,
+        lines: Option<u32>,
+        ansi: bool,
+    },
+    /// Waits until a line of the last `lines` lines of a pane matches
+    /// `pattern`, a regular expression, at once if one does already, or
+    /// until `timeout_ms` passes. Answered with `PaneText` for `token`,
+    /// with the line that matched. Since minor 21.
+    WaitPane {
+        token: u64,
+        pane: u64,
+        pattern: String,
+        lines: u32,
+        timeout_ms: u64,
+    },
+}
+
+/// What a `Close` closes. Since minor 21.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Closing {
+    /// The pane that has this client's focus.
+    FocusedPane,
+    /// The tab this client shows.
+    FocusedTab,
+    /// One leaf and its pane.
+    Leaf(LeafId),
+    Tab(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1172,6 +1227,35 @@ pub enum FromDaemon {
         text: String,
         at: u32,
     },
+    /// A `Close` with `ask` found programs running, for this client only:
+    /// `what` names the leaf or the tab, and `programs` what runs in its
+    /// panes, such as `nvim` or an agent kind. Since minor 21.
+    ConfirmClose {
+        what: Closing,
+        programs: Vec<String>,
+    },
+    /// A pane rang its bell: the client rings the outer terminal's. The
+    /// daemon sends it to the clients that show the pane's workspace, else
+    /// to the one used last, at most once a second each, and not at all
+    /// with `[bell] audible = false`. Since minor 21.
+    Bell {
+        pane: u64,
+    },
+    /// The panes that rang their bell or sent a notification while they
+    /// were not in view in a focused client, until they come into view.
+    /// Sent to every interactive client whenever it changes. Since minor
+    /// 21.
+    Bells {
+        panes: Vec<u64>,
+    },
+    /// The answer to this client's `ReadPane` or `WaitPane` with `token`:
+    /// the text, and whether it kept only its end; or why there is none.
+    /// Since minor 21.
+    PaneText {
+        token: u64,
+        pane: u64,
+        result: Result<(String, bool), String>,
+    },
 }
 
 /// A document leaf's file as the daemon read it.
@@ -1286,6 +1370,27 @@ pub struct CheckRun {
 /// The first minor that reads the copy actions of holder protocol minor 8.
 pub const COPY_MINOR: u16 = 20;
 
+/// The first minor that moves tabs: `MoveTab` and `ShiftTab`.
+pub const TABS_MINOR: u16 = 21;
+
+/// The first minor that asks before it closes a busy pane: `Close`.
+pub const CLOSE_MINOR: u16 = 21;
+
+/// What the client tells the user when a daemon of client protocol minor
+/// `minor` cannot do `command`, which [`request`] then leaves unsent.
+pub fn too_old(command: Command, minor: u16) -> Option<&'static str> {
+    match command {
+        Command::MoveTabLeft | Command::MoveTabRight if minor < TABS_MINOR => Some(TOO_OLD_TO_MOVE),
+        _ => None,
+    }
+}
+
+/// The note for a tab move the daemon cannot make.
+pub const TOO_OLD_TO_MOVE: &str = "this daemon is too old to move tabs; `twyx daemon stop` ends it and the next twyx starts the new one";
+
+/// The client protocol minor that brings `Bell` and `Bells`.
+pub const BELL_MINOR: u16 = 21;
+
 /// The request a keymap command makes of the daemon, for a client whose
 /// focused pane is `focused`, of a daemon that speaks client protocol
 /// minor `minor`. `None` for a command the client handles alone.
@@ -1313,6 +1418,12 @@ pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Opti
         Command::NewStacked => new_pane(Place::Stack),
         Command::NewFloating => new_pane(Place::Floating),
         Command::NewTab => new_pane(Place::NewTab),
+        // Since minor 21 the daemon asks first when the pane runs a
+        // program.
+        Command::ClosePane if minor >= CLOSE_MINOR => ToDaemon::Close {
+            what: Closing::FocusedPane,
+            ask: true,
+        },
         Command::ClosePane => ToDaemon::ClosePane,
         Command::RunAgain => ToDaemon::RunAgain {
             pane: focused?.pane,
@@ -1329,7 +1440,15 @@ pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Opti
         Command::GoToTab(number) => ToDaemon::SelectTabAt {
             index: usize::from(number.saturating_sub(1)),
         },
+        Command::CloseTab if minor >= CLOSE_MINOR => ToDaemon::Close {
+            what: Closing::FocusedTab,
+            ask: true,
+        },
         Command::CloseTab => ToDaemon::CloseFocusedTab,
+        Command::MoveTabLeft | Command::MoveTabRight if minor < TABS_MINOR => return None,
+        Command::MoveTabLeft | Command::MoveTabRight => ToDaemon::ShiftTab {
+            forward: command == Command::MoveTabRight,
+        },
         // A daemon before minor 20 cannot read the motions added since.
         Command::CopyMove(motion) if minor < COPY_MINOR && motion.holder_minor() > 1 => {
             return None;
@@ -1369,7 +1488,52 @@ pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Opti
         | Command::CopySearchBack => {
             return None;
         }
+        // The client keeps the history and the sidebar order these need,
+        // and the program a key runs is in its keymap: see
+        // `Workspaces::command` and [`run_request`].
+        Command::LastPane
+        | Command::LastTab
+        | Command::LastWorkspace
+        | Command::GoToWorkspace(_)
+        | Command::Run(_) => return None,
     })
+}
+
+/// The request that runs a key's program in a new pane, for a client whose
+/// focused pane is `focused`, of a daemon that speaks client protocol minor
+/// `minor`.
+pub fn run_request(run: &Run, focused: Option<&PaneInfo>, minor: u16) -> ToDaemon {
+    let launch = Launch::Command(run.argv.clone());
+    let place = match run.place {
+        RunPlace::Float => Place::Floating,
+        RunPlace::Right => Place::Split(Axis::Row),
+        RunPlace::Down => Place::Split(Axis::Column),
+        RunPlace::Tab => Place::NewTab,
+    };
+    match (run.dir, focused) {
+        // Where the focused pane's shell is now; a daemon before minor 19
+        // knows only where it started.
+        (RunDir::Pane, Some(pane)) if minor >= 19 => ToDaemon::NewPaneBeside {
+            pane: pane.pane,
+            launch,
+            cwd: None,
+            place,
+            history: true,
+        },
+        (RunDir::Pane, Some(pane)) => ToDaemon::NewPane {
+            launch,
+            cwd: pane.cwd.clone(),
+            place,
+            history: true,
+        },
+        // With no directory the daemon starts it in the workspace's.
+        (RunDir::Workspace, _) | (RunDir::Pane, None) => ToDaemon::NewPane {
+            launch,
+            cwd: String::new(),
+            place,
+            history: true,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1391,6 +1555,48 @@ mod tests {
             Some(ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
         );
         const { assert!(COPY_MINOR <= MINOR) };
+    }
+
+    #[test]
+    fn a_daemon_before_minor_21_is_never_asked_to_move_a_tab_or_to_ask_before_closing() {
+        for command in [Command::MoveTabLeft, Command::MoveTabRight] {
+            assert_eq!(request(command, None, 20), None);
+            assert_eq!(too_old(command, 20), Some(TOO_OLD_TO_MOVE));
+            assert_eq!(too_old(command, TABS_MINOR), None);
+        }
+        assert_eq!(
+            request(Command::MoveTabRight, None, TABS_MINOR),
+            Some(ToDaemon::ShiftTab { forward: true })
+        );
+        assert_eq!(
+            request(Command::MoveTabLeft, None, TABS_MINOR),
+            Some(ToDaemon::ShiftTab { forward: false })
+        );
+        // An older daemon closes at once, as it always did.
+        assert_eq!(
+            request(Command::ClosePane, None, 20),
+            Some(ToDaemon::ClosePane)
+        );
+        assert_eq!(
+            request(Command::CloseTab, None, 20),
+            Some(ToDaemon::CloseFocusedTab)
+        );
+        assert_eq!(
+            request(Command::ClosePane, None, CLOSE_MINOR),
+            Some(ToDaemon::Close {
+                what: Closing::FocusedPane,
+                ask: true
+            })
+        );
+        assert_eq!(
+            request(Command::CloseTab, None, CLOSE_MINOR),
+            Some(ToDaemon::Close {
+                what: Closing::FocusedTab,
+                ask: true
+            })
+        );
+        assert_eq!(too_old(Command::ClosePane, 20), None);
+        const { assert!(TABS_MINOR <= MINOR && CLOSE_MINOR <= MINOR) };
     }
 
     fn shell_in(cwd: &str) -> PaneInfo {
@@ -1440,5 +1646,48 @@ mod tests {
                 history: true,
             })
         );
+    }
+
+    #[test]
+    fn a_keys_program_starts_beside_the_focused_pane_or_in_the_workspace() {
+        let focused = shell_in("/src");
+        let mut run = Run {
+            argv: vec!["lazygit".to_owned()],
+            place: RunPlace::Float,
+            dir: RunDir::Pane,
+        };
+        let launch = Launch::Command(vec!["lazygit".to_owned()]);
+        assert_eq!(
+            run_request(&run, Some(&focused), 19),
+            ToDaemon::NewPaneBeside {
+                pane: 7,
+                launch: launch.clone(),
+                cwd: None,
+                place: Place::Floating,
+                history: true,
+            }
+        );
+        run.place = RunPlace::Down;
+        assert_eq!(
+            run_request(&run, Some(&focused), 18),
+            ToDaemon::NewPane {
+                launch: launch.clone(),
+                cwd: "/src".to_owned(),
+                place: Place::Split(Axis::Column),
+                history: true,
+            }
+        );
+        run.place = RunPlace::Tab;
+        run.dir = RunDir::Workspace;
+        assert_eq!(
+            run_request(&run, Some(&focused), MINOR),
+            ToDaemon::NewPane {
+                launch,
+                cwd: String::new(),
+                place: Place::NewTab,
+                history: true,
+            }
+        );
+        assert_eq!(request(Command::Run(0), Some(&focused), MINOR), None);
     }
 }

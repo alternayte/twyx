@@ -156,6 +156,17 @@ impl View {
         self.selects = frame.selects;
     }
 
+    /// Where the viewport is while it is scrolled back into the pane's
+    /// history, for the pane's frame: the lines it is up from the live
+    /// screen, and the lines of history there are, as `[12/340]`. Empty at
+    /// the live screen.
+    pub fn scrolled(&self) -> String {
+        match self.viewport.up {
+            0 => String::new(),
+            up => format!("[{up}/{}]", self.scrollback),
+        }
+    }
+
     /// Link target of a cell, if it has one.
     pub fn link(&self, cell: &Cell) -> Option<&str> {
         cell.link
@@ -266,6 +277,15 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_view_scrolled_into_its_history_says_where_it_is() {
+        let mut view = View::new(4, 2);
+        view.scrollback = 340;
+        assert_eq!(view.scrolled(), "");
+        view.viewport.up = 12;
+        assert_eq!(view.scrolled(), "[12/340]");
     }
 
     #[test]

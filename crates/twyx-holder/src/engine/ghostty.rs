@@ -31,6 +31,7 @@ use twyx_core::tuning;
 use super::{EngineSignal, Geometry, Links, View};
 use crate::history::Entry;
 
+mod read;
 mod select;
 
 /// What [`Ghostty::forget_program`] resets: a held frame, an open link,
@@ -146,7 +147,7 @@ impl Ghostty {
         // engine's small default keeps only a few hundred lines.
         term.set_scrollback_max_lines(Some(geometry.scrollback_lines as usize))
             .ok()?;
-        term.set_scrollback_max_bytes(Some(tuning::PANE_SCROLLBACK_BYTES))
+        term.set_scrollback_max_bytes(Some(crate::session::budget(geometry.scrollback_lines)))
             .ok()?;
         // See `cursor_shape`: the hollow block stands for "never chosen".
         term.set_default_cursor_style(Some(CursorStyle::BlockHollow))

@@ -17,9 +17,10 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
-    SystemNotification, Window, canvas, div, point, px, size,
+    AnyWindowHandle, Bounds, ClipboardItem, Context, ExternalPaths, FocusHandle, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+    Render, ScrollDelta, ScrollWheelEvent, SystemNotification, TouchPhase, Window, canvas, div,
+    point, px, size,
 };
 
 use twyx_core::config::{Config, ThemeConfig, Watch};
@@ -39,10 +40,11 @@ use twyx_protocol::dialog::{Answer, Dialog, Purpose};
 use twyx_protocol::files::Finder;
 use twyx_protocol::grid::{Frame, MouseMode, Snapshot};
 use twyx_protocol::holder::{CopyAction, SelectAction, SelectUnit};
-use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers, MouseAction, MouseEvent};
+use twyx_protocol::input::{InputEvent, Modifiers, MouseAction, MouseEvent};
 use twyx_protocol::palette::{Choice, Entry, Pick, Picker, Scope, entries};
 use twyx_protocol::review::{Action as ReviewAction, Reviews};
 use twyx_protocol::view::{Selection, View};
+use twyx_protocol::wheel::{Axis, Over, Travel, Turn, Wheel};
 use twyx_protocol::wire;
 use twyx_protocol::workspaces::{Effect, Workspaces};
 
@@ -83,6 +85,8 @@ struct Shared {
     /// Notifications the daemon asked this client to show: title, body,
     /// sound, and the pane.
     notices: Vec<(String, String, bool, u64)>,
+    /// A pane rang its bell, and the daemon picked this client to ring.
+    ring: bool,
     /// Text found in the files, for the find sheet.
     found: Vec<twyx_protocol::client::FoundText>,
     /// What modifier-clicks found in the lines the panes' holders gave.
@@ -272,13 +276,27 @@ pub struct Terminal {
     pictures: HashMap<String, Picture>,
     /// The wheel's turn over a review leaf not yet taken as a hunk step.
     review_wheel: f32,
-    /// Wheel travel over a pane not yet a whole line.
-    pane_wheel: f32,
+    /// The wheel's turn over a pane not yet a whole line.
+    pane_wheel: Travel,
+    /// Lines one notch of the wheel scrolls, from config.
+    notch: u16,
+    /// The pane copy mode opened in, while the keymap is in copy mode.
+    copying: Option<u64>,
+    /// The window, to ring its bell.
+    window: AnyWindowHandle,
+    /// Wheel travel over the tab bar not yet a whole tab.
+    tab_wheel: f32,
+    /// The tab a drag along the tab bar holds, the pointer's last x, and
+    /// whether the user heard that the daemon cannot move tabs.
+    tab_drag: Option<(u64, f32, bool)>,
     highlighter: Highlighter,
     /// The unread count the Dock badge shows.
     badge: usize,
     /// The paper and ink the daemon last heard from this window.
     colours_sent: Option<twyx_protocol::holder::PaneColours>,
+    /// Whether the window has the system's focus. The daemon takes a pane
+    /// in view for seen only in a focused client.
+    focused: bool,
 }
 
 impl std::fmt::Debug for Terminal {
@@ -310,6 +328,14 @@ impl Terminal {
         let metrics = Metrics::measure(window.text_system(), family, px(DESKTOP.size.body));
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
+        cx.observe_window_activation(window, |this, window, _| {
+            let focused = window.is_window_active();
+            if this.focused != focused {
+                this.focused = focused;
+                this.send(InputEvent::Focus(focused));
+            }
+        })
+        .detach();
         let shared = Arc::new(Mutex::new(Shared {
             views: HashMap::new(),
             asked_screens: HashSet::new(),
@@ -332,6 +358,7 @@ impl Terminal {
             reviews: Reviews::default(),
             documents: Default::default(),
             notices: Vec::new(),
+            ring: false,
             found: Vec::new(),
         }));
         let this = cx.weak_entity();
@@ -385,10 +412,16 @@ impl Terminal {
             document_scroll: HashMap::new(),
             pictures: HashMap::new(),
             review_wheel: 0.0,
-            pane_wheel: 0.0,
+            pane_wheel: Travel::default(),
+            notch: config.scroll_lines,
+            copying: None,
+            window: window.window_handle(),
+            tab_wheel: 0.0,
+            tab_drag: None,
             highlighter: Highlighter::default(),
             badge: 0,
             colours_sent: None,
+            focused: true,
         }
     }
 
@@ -441,6 +474,10 @@ impl Terminal {
         self.keymap.reset();
         self.drag = None;
         let _ = outgoing.send(ToDaemon::WatchOverview);
+        // The daemon takes a client that just came for focused.
+        if !self.focused {
+            let _ = outgoing.send(ToDaemon::Input(InputEvent::Focus(false)));
+        }
 
         // The daemon says what to show. A reconnect keeps this window's own
         // focus: the new daemon keeps the leaves.
@@ -462,8 +499,11 @@ impl Terminal {
             shared.asked_screens.clear();
             shared.tab = None;
             shared.leaf = None;
+            // A daemon before 0.3.0 says nothing of bells.
+            shared.workspaces.bells.clear();
         }
 
+        let window = self.window;
         let shared = Arc::clone(&self.shared);
         let incoming = parts.incoming;
         cx.spawn(async move |this, cx| {
@@ -549,12 +589,16 @@ impl Terminal {
                     let _ = outgoing.send(request);
                 }
                 drop(state);
-                let notices = std::mem::take(
-                    &mut shared
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner())
-                        .notices,
-                );
+                let (notices, ring) = {
+                    let mut state = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+                    (
+                        std::mem::take(&mut state.notices),
+                        std::mem::take(&mut state.ring),
+                    )
+                };
+                if ring {
+                    let _ = window.update(cx, |_, window, _| window.play_system_bell());
+                }
                 let updated = this.update(cx, |terminal, cx| {
                     for effect in effects {
                         terminal.apply(effect);
@@ -631,6 +675,7 @@ impl Terminal {
                 self.keymap = config.keymap;
                 self.theme = config.theme;
                 self.default_agent = config.default_agent;
+                self.notch = config.scroll_lines;
             }
             Err(error) => self.config_error = Some(error.brief()),
         }
@@ -717,6 +762,15 @@ impl Terminal {
         self.request(ToDaemon::Input(event));
     }
 
+    /// Whether a sheet, a list or a dialog is open over the panes.
+    fn covered(&self) -> bool {
+        self.picker.is_some()
+            || self.list.is_some()
+            || self.finder.is_some()
+            || self.shared().dialog.is_some()
+            || self.keys
+    }
+
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         match keys::shortcut(&event.keystroke) {
             Some(Shortcut::Paste) => self.paste(cx),
@@ -740,13 +794,7 @@ impl Terminal {
                 }
             }
             // A shortcut runs only where a key would reach the panes.
-            Some(Shortcut::Run(command))
-                if self.picker.is_none()
-                    && self.list.is_none()
-                    && self.finder.is_none()
-                    && self.shared().dialog.is_none()
-                    && !self.keys =>
-            {
+            Some(Shortcut::Run(command)) if !self.covered() => {
                 self.keymap.reset();
                 self.run(command, cx);
             }
@@ -763,14 +811,12 @@ impl Terminal {
                 && let Some(text) = item.text()
             {
                 if let Some(picker) = self.picker.as_mut() {
-                    picker.paste(&text.replace(['\n', '\r'], ""));
+                    picker.paste(&text);
                     cx.notify();
                     return;
                 }
                 if let Some(finder) = self.finder.as_mut() {
-                    if let twyx_protocol::files::FindKey::Send(request) =
-                        finder.paste(&text.replace(['\n', '\r'], ""))
-                    {
+                    if let twyx_protocol::files::FindKey::Send(request) = finder.paste(&text) {
                         self.request(request);
                     }
                     cx.notify();
@@ -779,7 +825,6 @@ impl Terminal {
                 let mut shared = self.shared();
                 match shared.dialog.as_mut() {
                     Some(dialog) => {
-                        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
                         dialog.paste(&text);
                         cx.notify();
                     }
@@ -867,6 +912,8 @@ impl Terminal {
         // keymap's copy mode.
         let after = self.keymap.mode();
         if before != after && (before == Mode::Copy || after == Mode::Copy) {
+            let pane = focused_pane(&self.shared());
+            self.copying = pane.filter(|_| after == Mode::Copy);
             self.request(ToDaemon::Copy(if after == Mode::Copy {
                 CopyAction::Enter
             } else {
@@ -996,7 +1043,11 @@ impl Terminal {
             | Command::RemoveWorktree
             | Command::SetupWorktree
             | Command::OpenProject
-            | Command::Switcher) => {
+            | Command::Switcher
+            | Command::LastPane
+            | Command::LastTab
+            | Command::LastWorkspace
+            | Command::GoToWorkspace(_)) => {
                 let in_mode = self.keymap.mode() == Mode::Workspace;
                 let effect = {
                     let mut shared = self.shared();
@@ -1120,6 +1171,18 @@ impl Terminal {
                 self.apply(effect);
                 cx.notify();
             }
+            Command::Run(index) => {
+                let request = {
+                    let shared = self.shared();
+                    let focused = focused_pane(&shared).and_then(|pane| shared.panes.get(&pane));
+                    self.keymap
+                        .run(index)
+                        .map(|run| twyx_protocol::client::run_request(run, focused, shared.minor))
+                };
+                if let Some(request) = request {
+                    self.request(request);
+                }
+            }
             command => {
                 let request = {
                     let shared = self.shared();
@@ -1128,6 +1191,12 @@ impl Terminal {
                 };
                 if let Some(request) = request {
                     self.request(request);
+                } else {
+                    let mut shared = self.shared();
+                    if let Some(note) = twyx_protocol::client::too_old(command, shared.minor) {
+                        shared.workspaces.message = Some(note.to_owned());
+                        cx.notify();
+                    }
                 }
             }
         }
@@ -1142,19 +1211,10 @@ impl Terminal {
         button: MouseButton,
         action: MouseAction,
     ) {
-        let inner = placed.inner;
-        if inner.width == 0 || inner.height == 0 {
-            return;
+        let mods = Modifiers::empty();
+        if let Some(event) = report(placed, (col, row), mouse_button(button), action, mods) {
+            self.send(event);
         }
-        self.send(InputEvent::Mouse(MouseEvent {
-            col: col.clamp(inner.x, inner.right() - 1) - inner.x,
-            row: row.clamp(inner.y, inner.bottom() - 1) - inner.y,
-            button: mouse_button(button),
-            action,
-            mods: Modifiers::empty(),
-            pixel_col: None,
-            pixel_row: None,
-        }));
     }
 
     fn focused_placed(&self) -> Option<Placed> {
@@ -1652,70 +1712,125 @@ impl Terminal {
         }
     }
 
-    /// The wheel over the focused pane scrolls a program that asked for
-    /// the mouse. A full-screen program that did not gets arrow keys, and
-    /// a shell's history scrolls in copy mode, as in the TUI. A wheel
-    /// notch is three lines; a trackpad moves a line per line height.
-    fn on_scroll(&mut self, event: &ScrollWheelEvent) {
+    /// The wheel over the pane under the pointer, focused or not, which
+    /// keeps the focus where it is. [`twyx_protocol::wheel`] says what it
+    /// does there, as in the TUI. A trackpad moves the text with the
+    /// fingers, and a program that asked for the mouse gets a report for
+    /// each line of its travel.
+    fn on_scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        if event.touch_phase == TouchPhase::Started {
+            self.pane_wheel.restart();
+        }
         let Some((col, row)) = self.cell(event.position) else {
             return;
         };
-        let Some(focused) = self.focused_placed() else {
+        let Some(target) = under(&self.placement.placed, col, row)
+            .filter(|p| p.content)
+            .cloned()
+        else {
             return;
         };
-        let Some(pane) = focused.leaf.terminal().map(|pane| pane.raw()) else {
+        let Some(pane) = target.leaf.terminal().map(|pane| pane.raw()) else {
             return;
         };
-        if focused.local(col, row).is_none() {
+        let (axis, turn) = turn(event.delta, self.metrics.line_height);
+        let shared = Arc::clone(&self.shared);
+        let shared = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(view) = shared.views.get(&pane) else {
             return;
-        }
-        self.pane_wheel += match event.delta {
-            ScrollDelta::Lines(lines) => lines.y * 3.0,
-            ScrollDelta::Pixels(pixels) => pixels.y / self.metrics.line_height,
         };
-        let lines = self.pane_wheel.trunc();
-        self.pane_wheel -= lines;
-        if lines == 0.0 {
+        let over = Over {
+            pane,
+            view,
+            running: running(&shared, pane),
+            focused: Some(target.leaf.id) == self.placement.focus,
+            copying: self.keymap.mode() == Mode::Copy,
+            targets: shared.minor >= 18,
+        };
+        let wheel = match axis {
+            Axis::Vertical => over.wheel(turn.is_up()),
+            Axis::Sideways if over.sideways() => Wheel::Report,
+            Axis::Sideways => Wheel::Nothing,
+        };
+        // A program that asked for the mouse gets a notch at a time.
+        let notch = match wheel {
+            Wheel::Nothing => return,
+            Wheel::Report => 1,
+            _ => self.notch,
+        };
+        let steps = self.pane_wheel.take(pane, axis, turn, notch);
+        if steps == 0 {
             return;
         }
-        let (up, count) = (lines > 0.0, lines.abs() as u32);
-        let modes = self
-            .shared()
-            .views
-            .get(&pane)
-            .map(|view| (view.modes.mouse != MouseMode::Off, view.modes.alt_screen));
-        let inner = focused.inner;
-        match modes {
-            Some((true, _)) => {
-                for _ in 0..count {
-                    self.send(InputEvent::Mouse(MouseEvent {
-                        col: col - inner.x,
-                        row: row - inner.y,
-                        button: if up {
-                            twyx_protocol::input::MouseButton::WheelUp
-                        } else {
-                            twyx_protocol::input::MouseButton::WheelDown
-                        },
-                        action: MouseAction::Press,
-                        mods: Modifiers::empty(),
-                        pixel_col: None,
-                        pixel_row: None,
-                    }));
-                }
+        if wheel == Wheel::Report {
+            let button = match (axis, steps > 0) {
+                (Axis::Vertical, true) => twyx_protocol::input::MouseButton::WheelUp,
+                (Axis::Vertical, false) => twyx_protocol::input::MouseButton::WheelDown,
+                (Axis::Sideways, true) => twyx_protocol::input::MouseButton::WheelLeft,
+                (Axis::Sideways, false) => twyx_protocol::input::MouseButton::WheelRight,
+            };
+            let mods = keys::modifiers(&event.modifiers);
+            let Some(report) = report(&target, (col, row), button, MouseAction::Press, mods) else {
+                return;
+            };
+            for _ in 0..steps.unsigned_abs() {
+                self.request(over.input(report.clone()));
             }
-            Some((false, true)) => {
-                let code = if up { KeyCode::Up } else { KeyCode::Down };
-                for _ in 0..count {
-                    self.send(InputEvent::Key(KeyEvent::press(code, Modifiers::empty())));
-                }
-            }
-            Some((false, false)) => {
-                self.keymap.open(Mode::Copy);
-                let lines = if up { -(count as i32) } else { count as i32 };
-                self.request(ToDaemon::Copy(CopyAction::Scroll(lines)));
-            }
-            None => {}
+            return;
         }
+        if wheel == Wheel::OpenCopy {
+            self.keymap.open(Mode::Copy);
+            self.copying = Some(pane);
+            cx.notify();
+        }
+        for request in over.scroll(wheel, -steps) {
+            self.request(request);
+        }
+    }
+
+    /// Files dropped on a pane: their paths go into it as a paste, quoted
+    /// for a shell, and the pane gets the focus, as the user goes on typing
+    /// there. A pane that ended or is in copy mode takes nothing.
+    fn on_files(&mut self, files: &ExternalPaths, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.covered() || files.paths().is_empty() {
+            return;
+        }
+        let Some(target) = self
+            .cell(at)
+            .and_then(|(col, row)| under(&self.placement.placed, col, row))
+            .filter(|p| p.content)
+        else {
+            return;
+        };
+        let leaf = target.leaf.id;
+        let Some(pane) = target.leaf.terminal().map(|pane| pane.raw()) else {
+            return;
+        };
+        let (running, minor) = {
+            let shared = self.shared();
+            (running(&shared, pane), shared.minor)
+        };
+        let copying = self.keymap.mode() == Mode::Copy;
+        if !running || (copying && self.copying == Some(pane)) {
+            return;
+        }
+        let paste = InputEvent::Paste(twyx_core::quote::words(files.paths()));
+        if Some(leaf) == self.placement.focus {
+            self.send(paste);
+            return;
+        }
+        // Focus leaving a pane in copy mode closes copy mode there.
+        if copying {
+            self.request(ToDaemon::Copy(CopyAction::Exit));
+            self.keymap.reset();
+        }
+        self.request(ToDaemon::FocusLeaf { leaf });
+        self.request(if minor >= 18 {
+            ToDaemon::InputTo { pane, event: paste }
+        } else {
+            ToDaemon::Input(paste)
+        });
+        cx.notify();
     }
 
     /// The tab-area cell under a window point.
@@ -1858,12 +1973,26 @@ impl Terminal {
                     }
                     view
                 });
+            // At the live screen, and in a pane that ended, there is nothing
+            // to say: no holder scrolls its history any more.
+            let badge = view
+                .as_ref()
+                .filter(|_| {
+                    each.content
+                        && each
+                            .leaf
+                            .terminal()
+                            .is_some_and(|pane| running(&shared, pane.raw()))
+                })
+                .map(View::scrolled)
+                .unwrap_or_default();
             let selection = self.selection.filter(|selection| {
                 each.leaf.terminal().map(|pane| pane.raw()) == Some(selection.pane)
             });
             scene.leaves.push(Shown {
                 placed: each.clone(),
                 title,
+                badge,
                 view,
                 focused,
                 selection,
@@ -1975,7 +2104,9 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::CheckEnded(_)
         | FromDaemon::Files(_)
         | FromDaemon::LoopStarted { .. }
-        | FromDaemon::Shipped(_)) => return Some(state.workspaces.answer(&answer)),
+        | FromDaemon::Shipped(_)
+        | FromDaemon::ConfirmClose { .. }
+        | FromDaemon::Bells { .. }) => return Some(state.workspaces.answer(&answer)),
         FromDaemon::Found(found) => state.found.push(found),
         FromDaemon::Notify {
             title,
@@ -1983,6 +2114,7 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
             sound,
             pane,
         } => state.notices.push((title, body, sound, pane)),
+        FromDaemon::Bell { .. } => state.ring = true,
         FromDaemon::Review(info) => state.reviews.answer(info),
         FromDaemon::Document(text) => state.documents.answer(text),
         FromDaemon::Notes { worktree, notes } => {
@@ -2006,6 +2138,7 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::Recipes(_)
         | FromDaemon::RecipeOpened { .. }
         | FromDaemon::RecipeTrusted { .. }
+        | FromDaemon::PaneText { .. }
         | FromDaemon::Unsupported { .. } => {}
     }
     None
@@ -2020,6 +2153,61 @@ fn focused_pane(state: &Shared) -> Option<u64> {
             .terminal()?
             .raw(),
     )
+}
+
+/// Whether the pane's program runs, so it has a holder.
+fn running(state: &Shared, pane: u64) -> bool {
+    state
+        .panes
+        .get(&pane)
+        .is_some_and(|info| info.state == PaneState::Running)
+}
+
+/// The `Lines` of a [`ScrollDelta`] one notch of a wheel turns: GPUI's
+/// Linux backends count three, and macOS counts one for a slow notch and
+/// more for a fast one.
+const NOTCH_LINES: f32 = if cfg!(target_os = "macos") { 1.0 } else { 3.0 };
+
+/// What one wheel event turned, along the way it turned most: a trackpad
+/// mixes a little of the other into every swipe.
+fn turn(delta: ScrollDelta, line_height: Pixels) -> (Axis, Turn) {
+    let (x, y) = match delta {
+        ScrollDelta::Lines(lines) => (lines.x, lines.y),
+        ScrollDelta::Pixels(pixels) => (f32::from(pixels.x), f32::from(pixels.y)),
+    };
+    let (axis, by) = if x.abs() > y.abs() {
+        (Axis::Sideways, x)
+    } else {
+        (Axis::Vertical, y)
+    };
+    let turn = match delta {
+        ScrollDelta::Lines(_) => Turn::Notches(by / NOTCH_LINES),
+        ScrollDelta::Pixels(_) => Turn::Lines(by / f32::from(line_height).max(1.0)),
+    };
+    (axis, turn)
+}
+
+/// A mouse event in a pane's own cells, cut to its edges.
+fn report(
+    placed: &Placed,
+    (col, row): (u16, u16),
+    button: twyx_protocol::input::MouseButton,
+    action: MouseAction,
+    mods: Modifiers,
+) -> Option<InputEvent> {
+    let inner = placed.inner;
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+    Some(InputEvent::Mouse(MouseEvent {
+        col: col.clamp(inner.x, inner.right() - 1) - inner.x,
+        row: row.clamp(inner.y, inner.bottom() - 1) - inner.y,
+        button,
+        action,
+        mods,
+        pixel_col: None,
+        pixel_row: None,
+    }))
 }
 
 fn mouse_button(button: MouseButton) -> twyx_protocol::input::MouseButton {
@@ -2200,10 +2388,25 @@ impl Render for Terminal {
                         }),
                     )
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
-                        if !this.keys {
-                            this.on_scroll(event);
+                        if !this.covered() {
+                            this.on_scroll(event, cx);
                         }
                         cx.stop_propagation();
+                    }))
+                    // GPUI hovers nothing after a key until the mouse moves,
+                    // and files dragged in from another app are no mouse
+                    // move to it: their drop would find no element. The move
+                    // is told as one.
+                    .on_drag_move::<ExternalPaths>(|event, window, cx| {
+                        if window.last_input_was_keyboard() {
+                            let moved = PlatformInput::MouseMove(event.event.clone());
+                            window.defer(cx, |window, cx| {
+                                window.dispatch_event(moved, cx);
+                            });
+                        }
+                    })
+                    .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
+                        this.on_files(files, window.mouse_position(), cx);
                     }))
                     .child(
                         canvas(
@@ -2253,6 +2456,8 @@ impl Render for Terminal {
                         .left(px(0.0))
                         .top(px(DESKTOP.tab_bar))
                         .bottom(px(DESKTOP.status_bar))
+                        // The panes under it take no wheel and no drop.
+                        .occlude()
                         .child(sidebar.h_full()),
                 );
             }
@@ -2263,5 +2468,27 @@ impl Render for Terminal {
             .children(finder)
             .children(list)
             .children(dialog)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wheels_notch_and_a_trackpads_line_are_told_apart() {
+        let line = px(20.0);
+        let lines = |x, y| turn(ScrollDelta::Lines(point(x, y)), line);
+        assert_eq!(
+            lines(0.0, NOTCH_LINES),
+            (Axis::Vertical, Turn::Notches(1.0))
+        );
+        assert_eq!(
+            lines(-NOTCH_LINES, 0.0),
+            (Axis::Sideways, Turn::Notches(-1.0))
+        );
+        let pixels = |x, y| turn(ScrollDelta::Pixels(point(px(x), px(y))), line);
+        assert_eq!(pixels(3.0, -10.0), (Axis::Vertical, Turn::Lines(-0.5)));
+        assert_eq!(pixels(30.0, 10.0), (Axis::Sideways, Turn::Lines(1.5)));
     }
 }

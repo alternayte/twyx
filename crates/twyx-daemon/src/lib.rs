@@ -6,6 +6,7 @@
 mod adoption;
 mod agents;
 mod api;
+mod bells;
 mod checks;
 mod colours;
 pub mod daemon;
@@ -20,8 +21,10 @@ mod loops;
 mod notes;
 mod outgoing;
 pub mod peer;
+mod reads;
 mod reap;
 mod recipes;
+mod resume;
 mod review;
 mod revive;
 mod setup;

@@ -33,9 +33,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gpui::{
-    AnyWindowHandle, AppContext, HeadlessAppContext, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, ScrollDelta,
-    ScrollWheelEvent, point, px, size,
+    AnyWindowHandle, AppContext, ExternalPaths, FileDropEvent, HeadlessAppContext, Keystroke,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput,
+    Point, ScrollDelta, ScrollWheelEvent, point, px, size,
 };
 
 /// Lets the window and the daemon run for `wait`, then draws a frame.
@@ -193,7 +193,9 @@ fn main() -> Result<()> {
     keys(cx, window, &["ctrl-g", "z"])?;
     keys(cx, window, &["ctrl-g", "p", "f", "escape"])?;
     shot(cx, window, &out, "9-floating")?;
-    keys(cx, window, &["ctrl-g", "t", "n", "escape"])?;
+    // `n` ends tab mode, so an escape here would reach the new shell, which
+    // reads it with the next key as one meta key.
+    keys(cx, window, &["ctrl-g", "t", "n"])?;
     shot(cx, window, &out, "10-new-tab")?;
 
     // The palette narrows as you type; enter runs the choice.
@@ -257,7 +259,8 @@ fn main() -> Result<()> {
     shot(cx, window, &out, "10f-open-link")?;
     keys(cx, window, &["escape"])?;
 
-    // The wheel over a shell scrolls its history back in copy mode.
+    // The wheel over a shell scrolls its history back, with no mode, and the
+    // frame says how far.
     keys(
         cx,
         window,
@@ -268,7 +271,39 @@ fn main() -> Result<()> {
         mouse(cx, window, wheel(at(200.0, 200.0), 3.0))?;
     }
     shot(cx, window, &out, "10g-wheel-history")?;
-    keys(cx, window, &["escape"])?;
+    // Files dropped on the pane paste their quoted paths, which brings it
+    // back to its live screen.
+    let dropped = at(200.0, 200.0);
+    let paths = ["/tmp/plain.txt", "/tmp/it's here"].map(std::path::PathBuf::from);
+    mouse(
+        cx,
+        window,
+        PlatformInput::FileDrop(FileDropEvent::Entered {
+            position: dropped,
+            paths: ExternalPaths(paths.into_iter().collect()),
+        }),
+    )?;
+    mouse(
+        cx,
+        window,
+        PlatformInput::FileDrop(FileDropEvent::Submit { position: dropped }),
+    )?;
+    shot(cx, window, &out, "10g-files-dropped")?;
+    keys(cx, window, &["ctrl-c"])?;
+    // A bell rung in a tab out of view marks the tab and its sidebar rows.
+    std::fs::write("/tmp/twyxbell.sh", "sleep 2; printf '\\a'\n")?;
+    keys(
+        cx,
+        window,
+        &"sh /tmp/twyxbell.sh"
+            .split("")
+            .filter(|key| !key.is_empty())
+            .map(|key| if key == " " { "space" } else { key })
+            .collect::<Vec<_>>(),
+    )?;
+    keys(cx, window, &["enter", "ctrl-g", "1"])?;
+    pump(cx, window, Duration::from_secs(3))?;
+    shot(cx, window, &out, "10g-bell")?;
 
     // Open project asks for a directory; tab completes it. GPUI reads a
     // typed dash as a separator, so the name has none.
