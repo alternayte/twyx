@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::client::{AgentEvent, LoopSpec, Place};
 
 pub const VERSION: u16 = 1;
-pub const MINOR: u16 = 1;
+pub const MINOR: u16 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -197,6 +197,56 @@ pub struct SendToPane {
     pub paste: bool,
     #[serde(default)]
     pub keys: Vec<String>,
+}
+
+/// `pane.read`: a pane's screen, or the last `lines` lines of its history
+/// and screen. Since API minor 2.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadPane {
+    pub pane: u64,
+    /// The last lines to read, counted up from the last line with text;
+    /// the screen without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u32>,
+    /// The whole history and the screen.
+    #[serde(default)]
+    pub scrollback: bool,
+    /// Keep colours and styles as escape sequences.
+    #[serde(default)]
+    pub ansi: bool,
+}
+
+/// What `pane.read` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneText {
+    pub pane: u64,
+    pub text: String,
+    /// The text kept only its end, as it was longer than a read gives.
+    pub truncated: bool,
+}
+
+/// `pane.wait`: waits until a line of the pane matches `text`, a regular
+/// expression. Since API minor 2.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitForText {
+    pub pane: u64,
+    pub text: String,
+    /// Seconds; 30 without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<f64>,
+    /// How many of the last lines to look at; 100 without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<u32>,
+}
+
+/// What `pane.wait` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneMatch {
+    pub pane: u64,
+    /// The newest line that matched.
+    pub line: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

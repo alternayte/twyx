@@ -98,7 +98,7 @@ impl Daemon {
     ) {
         self.reload_config();
         let history = history && self.config.history;
-        if argv(&launch).is_none() {
+        if argv(&launch, None).is_none() {
             self.refuse(id, "a pane needs a command".to_owned());
             return;
         }
@@ -264,7 +264,16 @@ impl Daemon {
         record: Pane,
         after: Option<PathBuf>,
     ) -> anyhow::Result<()> {
-        let argv = argv(&record.launch).context("a pane needs a command")?;
+        let shell = self.config.shell.clone();
+        let argv = argv(&record.launch, shell.as_deref()).context("a pane needs a command")?;
+        // A configured shell is the pane's `SHELL` too, for the programs
+        // that start a shell of their own.
+        let mut env = record.env.clone();
+        if record.launch == Launch::Shell
+            && let Some(shell) = shell
+        {
+            env.push(("SHELL".to_owned(), shell));
+        }
         let (link, welcome) = holders::start(
             holders::Start {
                 binary: &self.holder_binary,
@@ -272,9 +281,10 @@ impl Daemon {
                 pane,
                 argv: &argv,
                 cwd: &record.cwd,
-                env: &record.env,
+                env: &env,
                 cols: record.cols,
                 rows: record.rows,
+                scrollback: self.config.scrollback_lines,
                 history: record.history.then(|| self.paths.pane_history(pane)),
                 after,
                 colours: self.colours_for(pane),
@@ -366,6 +376,8 @@ impl Daemon {
     pub(crate) fn end_pane(&mut self, pane: PaneId) {
         // Closing a setup pane skips the rest of the setup.
         self.setup_ended(pane, None);
+        self.resumes.forget(pane);
+        self.reads_pane_gone(pane, true);
         self.loop_pane_gone(pane);
         let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
         let entry = self.panes.remove(&pane);
@@ -479,7 +491,7 @@ impl Daemon {
         let Some(entry) = self.panes.get(&old) else {
             return;
         };
-        if argv(&entry.launch).is_none() {
+        if argv(&entry.launch, None).is_none() {
             return;
         }
         let launch = entry.launch.clone();
@@ -487,13 +499,15 @@ impl Daemon {
     }
 
     /// Runs an ended pane's agent kind's resume command, for the agent
-    /// session that ran when the pane ended, in the pane's leaf.
+    /// session that ran when the pane ended, in the pane's leaf and the
+    /// directory the agent last ran in, and focuses it for the client.
     pub(crate) fn resume(&mut self, id: u64, old: PaneId) {
-        let Some((kind, reference, argv)) = self.resume_argv(old) else {
+        let Some((_, tab, leaf)) = self.resume_in_leaf(old) else {
             return;
         };
-        let agent = crate::agents::PaneAgent::resuming(kind, reference);
-        self.restart(id, old, Launch::Command(argv), agent);
+        self.set_focus(id, tab, leaf);
+        self.apply_size(tab);
+        self.broadcast_workspace();
     }
 
     /// Starts `launch` in a new holder that takes an ended pane's place, its
@@ -523,6 +537,8 @@ impl Daemon {
         agent: crate::agents::PaneAgent,
         cwd: Option<String>,
     ) -> Option<(PaneId, u64, LeafId)> {
+        // A new shell or scrollback in the config applies to this pane.
+        self.reload_config();
         let entry = self.panes.get(&old)?;
         if entry.state == PaneState::Running {
             return None;
@@ -719,12 +735,14 @@ struct Target {
     focus: bool,
 }
 
-/// The command a pane runs. An adopted pane with no record cannot run again.
-pub(crate) fn argv(launch: &Launch) -> Option<Vec<String>> {
+/// The command a pane runs: a shell runs `shell`, the configured one, else
+/// `$SHELL`. An adopted pane with no record cannot run again.
+pub(crate) fn argv(launch: &Launch, shell: Option<&str>) -> Option<Vec<String>> {
     match launch {
-        Launch::Shell => Some(vec![
-            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned()),
-        ]),
+        Launch::Shell => Some(vec![shell.map_or_else(
+            || std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned()),
+            str::to_owned,
+        )]),
         Launch::Command(argv) if !argv.is_empty() => Some(argv.clone()),
         Launch::Command(_) | Launch::Unknown => None,
     }
@@ -867,6 +885,7 @@ impl Daemon {
                 .session
                 .as_ref()
                 .map(|session| session.kind.as_str()),
+            self.config.shell.as_deref(),
         )
     }
 }
@@ -880,13 +899,19 @@ const SHELLS: &[&str] = &[
 
 /// What runs in a running pane started with `launch`, whose foreground
 /// process is `foreground` and whose agent session is of kind `agent`.
-fn running(launch: &Launch, foreground: Option<&str>, agent: Option<&str>) -> Option<String> {
+/// `configured` is the shell the config names.
+fn running(
+    launch: &Launch,
+    foreground: Option<&str>,
+    agent: Option<&str>,
+    configured: Option<&str>,
+) -> Option<String> {
     if let Some(kind) = agent {
         return Some(kind.to_owned());
     }
     let shell = |name: &str| {
         SHELLS.contains(&name)
-            || argv(&Launch::Shell)
+            || argv(&Launch::Shell, configured)
                 .is_some_and(|shell| twyx_core::agent::process_name(&shell) == name)
     };
     match launch {
@@ -909,30 +934,59 @@ mod tests {
     fn a_pane_runs_a_program_unless_its_shell_is_at_the_prompt() {
         let command = Launch::Command(vec!["/bin/sh".to_owned(), "-c".to_owned(), "x".to_owned()]);
         // A shell at its prompt, or not heard from yet, runs nothing.
-        assert_eq!(running(&Launch::Shell, Some("zsh"), None), None);
-        assert_eq!(running(&Launch::Shell, Some("bash"), None), None);
-        assert_eq!(running(&Launch::Shell, None, None), None);
-        assert_eq!(running(&Launch::Unknown, Some("fish"), None), None);
+        assert_eq!(running(&Launch::Shell, Some("zsh"), None, None), None);
+        assert_eq!(running(&Launch::Shell, Some("bash"), None, None), None);
+        assert_eq!(running(&Launch::Shell, None, None, None), None);
+        assert_eq!(running(&Launch::Unknown, Some("fish"), None, None), None);
+        // So does a shell only the config names.
+        assert_eq!(
+            running(&Launch::Shell, Some("rc"), None, Some("/opt/rc")),
+            None
+        );
+        assert_eq!(
+            running(&Launch::Shell, Some("rc"), None, None),
+            Some("rc".to_owned())
+        );
         // A program in the foreground, or an agent session, does.
         assert_eq!(
-            running(&Launch::Shell, Some("nvim"), None),
+            running(&Launch::Shell, Some("nvim"), None, None),
             Some("nvim".to_owned())
         );
         assert_eq!(
-            running(&Launch::Shell, Some("node"), Some("claude")),
+            running(&Launch::Shell, Some("node"), Some("claude"), None),
             Some("claude".to_owned())
         );
         assert_eq!(
-            running(&Launch::Shell, Some("zsh"), Some("codex")),
+            running(&Launch::Shell, Some("zsh"), Some("codex"), None),
             Some("codex".to_owned())
         );
         // A command pane runs its command, even a shell's script.
-        assert_eq!(running(&command, Some("sh"), None), Some("sh".to_owned()));
-        assert_eq!(running(&command, None, None), Some("sh".to_owned()));
         assert_eq!(
-            running(&command, Some("cargo"), None),
+            running(&command, Some("sh"), None, None),
+            Some("sh".to_owned())
+        );
+        assert_eq!(running(&command, None, None, None), Some("sh".to_owned()));
+        assert_eq!(
+            running(&command, Some("cargo"), None, None),
             Some("cargo".to_owned())
         );
+    }
+
+    #[test]
+    fn a_shell_pane_runs_the_configured_shell_else_the_users() {
+        assert_eq!(
+            argv(&Launch::Shell, Some("/usr/bin/fish")),
+            Some(vec!["/usr/bin/fish".to_owned()])
+        );
+        let users = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+        assert_eq!(argv(&Launch::Shell, None), Some(vec![users]));
+        // A command is not a shell.
+        let command = Launch::Command(vec!["htop".to_owned()]);
+        assert_eq!(
+            argv(&command, Some("/usr/bin/fish")),
+            Some(vec!["htop".to_owned()])
+        );
+        assert_eq!(argv(&Launch::Unknown, Some("/usr/bin/fish")), None);
     }
 
     #[test]

@@ -221,6 +221,37 @@ pub const SHELL_REVIVE_GAP: Duration = Duration::from_secs(30);
 /// does not start new ones.
 pub const SHELL_CRASH_REVIVE_DELAY: Duration = Duration::from_secs(1);
 
+/// How many agent panes resume at once after a restart, when
+/// `[agents] resume-after-restart` is on. The next starts when one of them
+/// reaches its prompt, or after [`AGENT_RESUME_WAIT`].
+pub const AGENT_RESUMES_AT_ONCE: usize = 2;
+
+/// How long a resuming agent counts against [`AGENT_RESUMES_AT_ONCE`] when
+/// it does not reach its prompt.
+pub const AGENT_RESUME_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a resumed agent's pane waits for its holder to go before its
+/// shell takes its place, so that the holder has written the history the
+/// shell shows above.
+pub const SHELL_FALLBACK_WAIT: Duration = Duration::from_secs(2);
+
+/// The most text one pane read gives, in bytes; a longer read keeps its
+/// end.
+pub const PANE_READ_BYTES: usize = 4 << 20;
+
+/// How many lines of an ended pane the daemon keeps to read after its
+/// holder is gone.
+pub const PANE_ENDED_LINES: u32 = 2_000;
+
+/// How many lines, the screen and the history above it, a wait looks at
+/// unless it says otherwise.
+pub const PANE_WAIT_LINES: u32 = 100;
+
+/// How long a pane wait waits unless it says otherwise, and the longest it
+/// may ask for.
+pub const PANE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PANE_WAIT_TIMEOUT_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// The size past which a log file is moved aside and started again.
 pub const LOG_BYTES: u64 = 2 << 20;
 

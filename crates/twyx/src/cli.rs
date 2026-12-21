@@ -383,6 +383,42 @@ enum PaneCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Print a pane's text: its screen, or the last lines of its history
+    /// and screen. A line the pane wrapped prints as one line.
+    Read {
+        /// The pane to read; `twyx pane list` gives the IDs.
+        pane: u64,
+        /// The last N lines, counted up from the last line with text.
+        #[arg(long, value_name = "N", conflicts_with = "scrollback")]
+        lines: Option<u32>,
+        /// The whole history and the screen.
+        #[arg(long)]
+        scrollback: bool,
+        /// Keep colours and styles as escape sequences.
+        #[arg(long)]
+        ansi: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wait until a line of a pane matches a regular expression, and print
+    /// that line. Exits non-zero when the time is up or the pane ends
+    /// first.
+    Wait {
+        /// The pane to watch.
+        pane: u64,
+        /// The regular expression a line must match.
+        #[arg(long)]
+        text: String,
+        /// Seconds to wait.
+        #[arg(long, value_name = "SECONDS", default_value_t = 30.0)]
+        timeout: f64,
+        /// How many of the last lines, the screen and the history above
+        /// it, to look at.
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        lines: u32,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub fn run() -> Result<()> {
@@ -853,7 +889,76 @@ fn pane(command: PaneCommand) -> Result<()> {
             )?;
             done(json, &format!("sent to pane {pane}"))
         }
+        PaneCommand::Read {
+            pane,
+            lines,
+            scrollback,
+            ansi,
+            json,
+        } => {
+            needs_minor(&connection, 2, "pane read")?;
+            let read: api::PaneText = connection.call(
+                "pane.read",
+                &api::ReadPane {
+                    pane,
+                    lines,
+                    scrollback,
+                    ansi,
+                },
+            )?;
+            if json {
+                return print_json(&read);
+            }
+            if read.truncated {
+                eprintln!("twyx: the text is longer than one read gives; this is its end");
+            }
+            // Escape sequences are what --ansi asks for; plain text is
+            // printed as `say!` prints, with any control character shown.
+            let mut text = read.text;
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            if ansi {
+                crate::put(&text);
+            } else {
+                crate::put(&twyx_core::text::printable(&text));
+            }
+            Ok(())
+        }
+        PaneCommand::Wait {
+            pane,
+            text,
+            timeout,
+            lines,
+            json,
+        } => {
+            needs_minor(&connection, 2, "pane wait")?;
+            let found: api::PaneMatch = connection.call(
+                "pane.wait",
+                &api::WaitForText {
+                    pane,
+                    text,
+                    timeout: Some(timeout),
+                    lines: Some(lines),
+                },
+            )?;
+            if json {
+                return print_json(&found);
+            }
+            say!("{}", found.line);
+            Ok(())
+        }
     }
+}
+
+/// Fails for a daemon whose API is older than `minor`.
+fn needs_minor(connection: &Connection, minor: u16, command: &str) -> Result<()> {
+    if connection.welcome.minor < minor {
+        bail!(
+            "this daemon is too old for `twyx {command}`; `twyx daemon stop` ends it and the next command starts the new one"
+        );
+    }
+    Ok(())
 }
 
 /// The pane this command runs in, when this daemon has it and can place a

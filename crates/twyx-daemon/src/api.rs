@@ -19,6 +19,10 @@ use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 
 use crate::daemon::Event;
 
+/// The most lines a `pane.wait` looks at; it reads them again at each
+/// output.
+const WAIT_LINES_MAX: u32 = 10_000;
+
 /// Takes each daemon message for a method until it gives the answer.
 type Matcher = Box<dyn FnMut(&FromDaemon) -> Option<Result<Value, String>> + Send>;
 
@@ -380,6 +384,36 @@ impl Session {
         )
     }
 
+    /// A `ReadPane` or `WaitPane` with a fresh token, answered by `shape`
+    /// from its `PaneText`.
+    fn pane_text(
+        &mut self,
+        mut request: ToDaemon,
+        shape: impl Fn(u64, (String, bool)) -> Result<Value, String> + Send + 'static,
+    ) -> Start {
+        self.next_token += 1;
+        let token = self.next_token;
+        if let ToDaemon::ReadPane { token: asked, .. } | ToDaemon::WaitPane { token: asked, .. } =
+            &mut request
+        {
+            *asked = token;
+        }
+        Start::Send(
+            vec![request],
+            Box::new(move |message| match message {
+                FromDaemon::PaneText {
+                    token: answered,
+                    pane,
+                    result,
+                } if *answered == token => Some(match result {
+                    Ok(text) => shape(*pane, text.clone()),
+                    Err(reason) => Err(reason.clone()),
+                }),
+                _ => None,
+            }),
+        )
+    }
+
     fn start(&mut self, method: &str, value: Value) -> Result<Start, String> {
         Ok(match method {
             "hello" => return Err("hello comes once, first".to_owned()),
@@ -513,6 +547,66 @@ impl Session {
                     pane: asked.pane,
                     input,
                 }])
+            }
+            "pane.read" => {
+                let asked: api::ReadPane = params(value)?;
+                let lines = match asked.scrollback {
+                    true => Some(u32::MAX),
+                    false => asked.lines,
+                };
+                self.pane_text(
+                    ToDaemon::ReadPane {
+                        token: 0,
+                        pane: asked.pane,
+                        lines,
+                        ansi: asked.ansi,
+                    },
+                    |pane, (text, truncated)| {
+                        json_of(api::PaneText {
+                            pane,
+                            text,
+                            truncated,
+                        })
+                    },
+                )
+            }
+            "pane.wait" => {
+                let asked: api::WaitForText = params(value)?;
+                let timeout = match asked.timeout {
+                    None => twyx_core::tuning::PANE_WAIT_TIMEOUT,
+                    Some(seconds)
+                        if (0.0..=twyx_core::tuning::PANE_WAIT_TIMEOUT_MAX.as_secs_f64())
+                            .contains(&seconds) =>
+                    {
+                        std::time::Duration::from_secs_f64(seconds)
+                    }
+                    Some(seconds) => {
+                        return Err(format!(
+                            "timeout {seconds} is not from 0 to {} seconds",
+                            twyx_core::tuning::PANE_WAIT_TIMEOUT_MAX.as_secs()
+                        ));
+                    }
+                };
+                let lines = match asked.lines {
+                    None => twyx_core::tuning::PANE_WAIT_LINES,
+                    Some(lines @ 1..=WAIT_LINES_MAX) => lines,
+                    Some(lines) => {
+                        return Err(format!("lines {lines} is not from 1 to {WAIT_LINES_MAX}"));
+                    }
+                };
+                if asked.text.is_empty() {
+                    return Err("pane.wait needs text to wait for".to_owned());
+                }
+                self.pane_text(
+                    ToDaemon::WaitPane {
+                        token: 0,
+                        pane: asked.pane,
+                        pattern: asked.text,
+                        lines,
+                        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    },
+                    |pane, (line, _)| json_of(api::PaneMatch { pane, line }),
+                )
             }
             "worktree.new" => {
                 let asked: api::NewWorktree = params(value)?;

@@ -1021,6 +1021,28 @@ pub enum ToDaemon {
         what: Closing,
         ask: bool,
     },
+    /// Reads a pane's text, as its holder's engine has it: the live screen
+    /// when `lines` is `None`, else the last `lines` lines of its history
+    /// and screen. `ansi` keeps colours and styles as escape sequences. A
+    /// pane whose process ended gives the last lines it showed, as plain
+    /// text. Answered with `PaneText` for `token`. Since minor 21.
+    ReadPane {
+        token: u64,
+        pane: u64,
+        lines: Option<u32>,
+        ansi: bool,
+    },
+    /// Waits until a line of the last `lines` lines of a pane matches
+    /// `pattern`, a regular expression, at once if one does already, or
+    /// until `timeout_ms` passes. Answered with `PaneText` for `token`,
+    /// with the line that matched. Since minor 21.
+    WaitPane {
+        token: u64,
+        pane: u64,
+        pattern: String,
+        lines: u32,
+        timeout_ms: u64,
+    },
 }
 
 /// What a `Close` closes. Since minor 21.
@@ -1225,6 +1247,14 @@ pub enum FromDaemon {
     /// 21.
     Bells {
         panes: Vec<u64>,
+    },
+    /// The answer to this client's `ReadPane` or `WaitPane` with `token`:
+    /// the text, and whether it kept only its end; or why there is none.
+    /// Since minor 21.
+    PaneText {
+        token: u64,
+        pane: u64,
+        result: Result<(String, bool), String>,
     },
 }
 

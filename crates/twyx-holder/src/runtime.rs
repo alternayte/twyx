@@ -715,6 +715,14 @@ impl Core<'_> {
                 let (text, at) = self.engine.line_at(col, row).unwrap_or_default();
                 self.send(FromHolder::LineAt { client, text, at });
             }
+            ToHolder::Read { id, lines, ansi } => {
+                let (text, truncated) = self.engine.read(lines, ansi);
+                self.send(FromHolder::Read {
+                    id,
+                    text,
+                    truncated,
+                });
+            }
             ToHolder::Agent(rules) => self.agent(rules),
             ToHolder::Inject { id, text } => {
                 let result = match self.exited {

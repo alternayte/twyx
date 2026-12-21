@@ -39,6 +39,15 @@ pub struct Config {
     pub scroll_lines: u16,
     /// `[bell] audible`: whether a pane's bell rings the outer terminal's.
     pub bell_audible: bool,
+    /// `[agents] resume-after-restart`: whether agent panes whose process
+    /// is gone after a reboot resume their sessions by themselves.
+    pub resume_agents: bool,
+    /// `[terminal] scrollback-lines`: the lines of history a new pane
+    /// keeps above its screen.
+    pub scrollback_lines: u32,
+    /// `[terminal] shell`: the program a new shell pane runs; `None` is
+    /// `$SHELL`.
+    pub shell: Option<String>,
     /// The bindings in `[keys]` that were skipped, each with its line and
     /// why. The rest of the file applies.
     pub warnings: Vec<ConfigError>,
@@ -47,6 +56,10 @@ pub struct Config {
 /// The lines one notch of the wheel scrolls by default, as in most
 /// terminals.
 pub const SCROLL_LINES: u16 = 3;
+
+/// The most `[terminal] scrollback-lines` takes. The engine keeps about a
+/// kilobyte a line, so this is about 120 MiB for one pane.
+pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
 
 /// Which panes may set the clipboard with OSC 52. No pane reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -125,6 +138,9 @@ impl Default for Config {
             native_clipboard: true,
             scroll_lines: SCROLL_LINES,
             bell_audible: true,
+            resume_agents: false,
+            scrollback_lines: crate::tuning::PANE_SCROLLBACK_LINES,
+            shell: None,
             warnings: Vec::new(),
         }
     }
@@ -208,12 +224,20 @@ struct Raw {
     clipboard: Option<RawClipboard>,
     mouse: Option<RawMouse>,
     bell: Option<RawBell>,
+    terminal: Option<RawTerminal>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBell {
     audible: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RawTerminal {
+    scrollback_lines: Option<Spanned<i64>>,
+    shell: Option<Spanned<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,9 +266,10 @@ struct RawNotifications {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct RawAgents {
     default: Option<Spanned<String>>,
+    resume_after_restart: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -364,6 +389,11 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         None => None,
     };
     let known = crate::agent::names_in(&file.with_file_name("agents"));
+    let resume_agents = raw
+        .agents
+        .as_ref()
+        .and_then(|agents| agents.resume_after_restart)
+        .unwrap_or(false);
     let default_agent = match raw.agents.and_then(|agents| agents.default) {
         Some(kind) if !known.contains(kind.get_ref()) => {
             return Err(fail(
@@ -446,6 +476,7 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         },
     };
     let bell_audible = raw.bell.and_then(|bell| bell.audible).unwrap_or(true);
+    let (scrollback_lines, shell) = terminal(raw.terminal, &fail)?;
     let (keymap, warnings) = match raw.keys {
         Some(keys) => read_keys(keys, &fail),
         None => (Keymap::default(), Vec::new()),
@@ -463,8 +494,56 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         native_clipboard,
         scroll_lines,
         bell_audible,
+        resume_agents,
+        scrollback_lines,
+        shell,
         warnings,
     })
+}
+
+/// `[terminal]`: the scrollback of new panes and the shell they run.
+fn terminal(
+    raw: Option<RawTerminal>,
+    fail: &impl Fn(Option<std::ops::Range<usize>>, String) -> ConfigError,
+) -> Result<(u32, Option<String>), ConfigError> {
+    let Some(raw) = raw else {
+        return Ok((crate::tuning::PANE_SCROLLBACK_LINES, None));
+    };
+    let scrollback = match raw.scrollback_lines {
+        None => crate::tuning::PANE_SCROLLBACK_LINES,
+        Some(lines) => match u32::try_from(*lines.get_ref()) {
+            Ok(value) if value <= MAX_SCROLLBACK_LINES => value,
+            _ => {
+                return Err(fail(
+                    Some(lines.span()),
+                    format!(
+                        "scrollback-lines {} is not from 0 to {MAX_SCROLLBACK_LINES}",
+                        lines.get_ref()
+                    ),
+                ));
+            }
+        },
+    };
+    let shell = match raw.shell {
+        None => None,
+        Some(shell) if shell.get_ref().trim().is_empty() => {
+            return Err(fail(
+                Some(shell.span()),
+                "shell is empty; leave it out for $SHELL".to_owned(),
+            ));
+        }
+        Some(shell) if shell.get_ref().chars().any(char::is_whitespace) => {
+            return Err(fail(
+                Some(shell.span()),
+                format!(
+                    "shell {:?} is not one program: write its path, without arguments",
+                    shell.get_ref()
+                ),
+            ));
+        }
+        Some(shell) => Some(shell.into_inner()),
+    };
+    Ok((scrollback, shell))
 }
 
 /// `[keys]` over the default keymap. A binding that cannot apply, for a
@@ -1034,6 +1113,65 @@ mod tests {
                 .expect_err("lines out of range");
             assert_eq!(error.line, 3);
         }
+    }
+
+    #[test]
+    fn agents_resume_after_a_restart_only_when_the_config_says_so() {
+        assert!(!read("").expect("a config").resume_agents);
+        assert!(
+            !read("[agents]\nresume-after-restart = false\n")
+                .expect("a config")
+                .resume_agents
+        );
+        assert!(
+            read("[agents]\nresume-after-restart = true\n")
+                .expect("a config")
+                .resume_agents
+        );
+        assert!(read("[agents]\nresume-after-restart = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn new_panes_keep_ten_thousand_lines_unless_the_config_says_otherwise() {
+        assert_eq!(read("").expect("a config").scrollback_lines, 10_000);
+        let config = read("[terminal]\nscrollback-lines = 50000\n").expect("a config");
+        assert_eq!(config.scrollback_lines, 50_000);
+        assert_eq!(
+            read("[terminal]\nscrollback-lines = 0\n")
+                .expect("a config")
+                .scrollback_lines,
+            0
+        );
+        for wrong in ["-1", "100001", "\"many\""] {
+            let error = read(&format!("[terminal]\n\nscrollback-lines = {wrong}\n"))
+                .expect_err("lines out of range");
+            assert_eq!(error.line, 3, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_configured_shell_is_one_program() {
+        assert_eq!(read("").expect("a config").shell, None);
+        assert_eq!(
+            read("[terminal]\nshell = \"/usr/bin/fish\"\n")
+                .expect("a config")
+                .shell
+                .as_deref(),
+            Some("/usr/bin/fish")
+        );
+        assert_eq!(
+            read("[terminal]\nshell = \"zsh\"\n")
+                .expect("a config")
+                .shell
+                .as_deref(),
+            Some("zsh")
+        );
+        for wrong in ["\"\"", "\"  \"", "\"fish -l\""] {
+            let error =
+                read(&format!("[terminal]\nshell = {wrong}\n")).expect_err("not one program");
+            assert_eq!(error.line, 2, "{wrong}");
+        }
+        assert!(read("[terminal]\nshel = \"fish\"\n").is_err());
     }
 
     #[test]

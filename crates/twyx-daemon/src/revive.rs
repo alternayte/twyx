@@ -1,7 +1,8 @@
 //! Shells that come back: a shell pane whose holder is gone, after a reboot
 //! or a crash, starts again in its leaf, in the directory it was last seen
 //! in, with its old output above. A command pane waits for "run again", and
-//! a shell that ran an agent keeps its offer to resume the agent.
+//! a shell that ran an agent keeps its offer to resume the agent, which
+//! [`crate::resume`] takes by itself when the setting says so.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -20,7 +21,8 @@ pub(crate) type Revived = BTreeMap<LeafId, Instant>;
 
 impl Daemon {
     /// Starts again every shell pane that lost its holder while no daemon
-    /// ran, such as across a reboot.
+    /// ran, such as across a reboot, and then the agent panes that resume
+    /// by themselves.
     pub(crate) fn revive_shells(&mut self) {
         let lost: Vec<PaneId> = self
             .panes
@@ -32,9 +34,7 @@ impl Daemon {
             })
             .map(|(pane, _)| *pane)
             .collect();
-        for pane in lost {
-            self.revive(pane, true);
-        }
+        self.bring_back(lost);
     }
 
     /// Whether a lost pane is a shell that comes back by itself: it has a
@@ -59,7 +59,7 @@ impl Daemon {
 
     /// Whether a holder too old to adopt still runs the pane: its shell and
     /// jobs live on, and the user decides when it goes.
-    fn held_by_legacy(&self, pane: PaneId) -> bool {
+    pub(crate) fn held_by_legacy(&self, pane: PaneId) -> bool {
         self.legacy.iter().any(|holder| {
             Path::new(&holder.socket)
                 .file_stem()
@@ -129,9 +129,10 @@ impl Daemon {
         }
     }
 
-    /// The directory a lost shell starts again in: the one it was last seen
-    /// in, else the one it started in, else its workspace's, else home.
-    fn revive_directory(&self, pane: PaneId) -> String {
+    /// The directory a lost shell starts again in, and a lost agent
+    /// resumes in: the one it was last seen in, else the one it started
+    /// in, else its workspace's, else home.
+    pub(crate) fn revive_directory(&self, pane: PaneId) -> String {
         let entry = self.panes.get(&pane);
         let workspace = entry
             .and_then(|entry| self.workspaces.get(&entry.workspace))
@@ -185,13 +186,17 @@ impl Daemon {
             .unwrap_or_else(|| entry.cwd.clone())
     }
 
-    /// Reads where the foreground process of each shell pane is, where the
-    /// system says, for shells that do not report it.
+    /// Reads where the foreground process of each shell pane and each
+    /// agent pane is, where the system says, for those that do not report
+    /// it.
     pub(crate) fn look_for_directories(&mut self) {
         let seen: Vec<(PaneId, String)> = self
             .panes
             .iter()
-            .filter(|(_, entry)| entry.state == PaneState::Running && entry.launch == Launch::Shell)
+            .filter(|(_, entry)| {
+                entry.state == PaneState::Running
+                    && (entry.launch == Launch::Shell || entry.agent.session.is_some())
+            })
             .filter_map(|(pane, entry)| {
                 let (pid, _) = entry.agent.foreground()?;
                 Some((*pane, directory_of(pid)?))

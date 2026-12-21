@@ -2036,6 +2036,7 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::RecipeTrusted { .. }
         // The desktop app rings no bell of its own yet.
         | FromDaemon::Bell { .. }
+        | FromDaemon::PaneText { .. }
         | FromDaemon::Unsupported { .. } => {}
     }
     None

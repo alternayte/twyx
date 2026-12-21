@@ -354,6 +354,7 @@ impl Client {
             | FromDaemon::Selected { .. }
             | FromDaemon::LineAt { .. }
             | FromDaemon::ConfirmClose { .. }
+            | FromDaemon::PaneText { .. }
             | FromDaemon::Synced { .. } => {}
         }
     }

@@ -13,6 +13,7 @@ workspace = true
 anyhow = "1"
 ignore = "0.4"
 nix = { version = "0.29", features = ["user", "fs", "socket"] }
+regex = "1"
 rustix = { version = "1", features = ["process", "net", "fs", "stdio", "system"] }
 rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"] }
 serde = "1"

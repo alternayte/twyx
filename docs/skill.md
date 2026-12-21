@@ -1,6 +1,6 @@
 ---
 name: twyx
-description: Drive twyx, the terminal workspace this session may run in. Use it to open panes, start tasks and loops in new Git worktrees, report the end of a loop step, wait for other agents, and run checks and read their results.
+description: Drive twyx, the terminal workspace this session may run in. Use it to open panes, read a pane's output and wait for text in it, start tasks and loops in new Git worktrees, report the end of a loop step, wait for other agents, and run checks and read their results.
 ---
 
 # twyx
@@ -34,6 +34,19 @@ twyx pane send 12 --key ctrl-c
 ```
 
 `twyx pane kill <pane>` ends a pane's process. `twyx pane focus <pane>` shows it to the user.
+
+## Read a pane
+
+```sh
+twyx pane read 12                    # the screen
+twyx pane read 12 --lines 50         # the last 50 lines, history included
+twyx pane read 12 --scrollback       # the whole history and the screen
+twyx pane wait 12 --text 'test result: \w+' --timeout 600
+```
+
+`pane read` prints a pane's text as its terminal shows it, a wrapped line as one line. `--ansi` keeps colours. Name the pane: there is no default, and your own pane is rarely the one to read.
+
+`pane wait` waits until a line of the pane's last 100 lines matches a regular expression, then prints that line; `^` and `$` anchor to the line. Text already on the screen counts, so match something only the new output prints, such as a line you echo after the command: `twyx pane send 12 --text "cargo test; echo DONE-$?" --key enter`, then `twyx pane wait 12 --text '^DONE-[0-9]+$'`. It exits non-zero when `--timeout`, 30 seconds by default, passes first, or the pane ends first. A pane whose command ended can still be read, its last lines as plain text.
 
 ## Start a task
 
