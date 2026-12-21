@@ -511,7 +511,7 @@ impl<'a> Scene<'a> {
     /// history there are. Empty at the live screen, and for a pane that
     /// ended: no holder scrolls its history any more.
     fn scrolled(&self, placed: &Placed) -> String {
-        let Some(view) = placed
+        placed
             .leaf
             .terminal()
             .filter(|_| placed.content)
@@ -521,13 +521,8 @@ impl<'a> Scene<'a> {
                     .is_some_and(|info| info.state == PaneState::Running)
             })
             .and_then(|pane| self.views.get(&pane.raw()))
-        else {
-            return String::new();
-        };
-        if view.viewport.up == 0 {
-            return String::new();
-        }
-        format!("[{}/{}]", view.viewport.up, view.scrollback)
+            .map(View::scrolled)
+            .unwrap_or_default()
     }
 
     /// Copies a pane's screen into its place, cut to the panes area. A pane
