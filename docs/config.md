@@ -105,6 +105,18 @@ A program in a pane can set your clipboard with the OSC 52 escape sequence. No p
 osc52 = "deny"
 ```
 
+The TUI puts what you copy, a mouse selection, a copy-mode yank or a pane's OSC 52 request, on the clipboard through your terminal with OSC 52, which works over SSH. Some terminals ignore OSC 52, such as Terminal.app and those built on VTE, such as GNOME Terminal. So when the TUI runs on your own machine, with no `SSH_CONNECTION` or `SSH_TTY` in its environment, it also hands the text to the system's own tool: `pbcopy` on macOS, `wl-copy` when `WAYLAND_DISPLAY` is set, else `xclip` or `xsel` when `DISPLAY` is set. A tool that is not installed is skipped. The desktop app always uses the system clipboard.
+
+| `native` | Effect |
+|---|---|
+| `true` | A TUI on this machine also copies with the system's tool. This is the default. |
+| `false` | Only OSC 52. |
+
+```toml
+[clipboard]
+native = false
+```
+
 ## `[mouse]`
 
 The wheel scrolls the pane under the pointer. See [keys](keys.md#the-mouse).

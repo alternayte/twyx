@@ -6,7 +6,6 @@ use std::io::{BufWriter, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use base64::Engine;
 use crossterm::event::{Event, MouseButton, MouseEventKind};
 
 use twyx_core::config::{Config, ThemeConfig};
@@ -466,6 +465,8 @@ fn run(
     // Terminal events handled since the screen was last drawn.
     let mut batched = 0;
     let mut mouse = Mouse::new(config.scroll_lines, daemon.hello.minor >= 18);
+    // Whether a copy also goes to this machine's own clipboard tool.
+    let mut native_clipboard = config.native_clipboard;
     // Whether the focused pane's holder was told to open copy mode and not
     // yet to close it. A keymap that leaves copy mode any other way, as on
     // a reconnect or a config reload, closes it there too.
@@ -634,8 +635,7 @@ fn run(
                     }
                 }
                 FromDaemon::Clipboard { text, .. } => {
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-                    screen.write(&format!("\x1b]52;c;{encoded}\x1b\\"))?;
+                    copy(screen, &text, native_clipboard)?;
                 }
                 FromDaemon::Review(info) => reviews.answer(info),
                 FromDaemon::Document(text) => documents.answer(text),
@@ -853,6 +853,7 @@ fn run(
                     notice = config.notice();
                     keymap = config.keymap;
                     mouse.notch = config.scroll_lines;
+                    native_clipboard = config.native_clipboard;
                     screen.retheme(config.theme);
                     screen.emitter.invalidate();
                 }
@@ -1351,9 +1352,7 @@ fn run(
                             let _ = daemon.outgoing.send(request);
                         }
                         Action::Copy(text) => {
-                            let encoded =
-                                base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-                            screen.write(&format!("\x1b]52;c;{encoded}\x1b\\"))?;
+                            copy(screen, &text, native_clipboard)?;
                         }
                     }
                 }
@@ -1437,9 +1436,18 @@ fn browse(screen: &mut Screen, address: &str) -> Result<String> {
             return Ok(format!("opened {address}"));
         }
     }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(address.as_bytes());
-    screen.write(&format!("\x1b]52;c;{encoded}\x1b\\"))?;
+    screen.write(&crate::clipboard::osc52(address))?;
     Ok(format!("copied {address}"))
+}
+
+/// Puts text on the clipboard: through the outer terminal, and on this
+/// machine with its own tool too unless the config turned that off.
+fn copy(screen: &mut Screen, text: &str, native: bool) -> Result<()> {
+    screen.write(&crate::clipboard::osc52(text))?;
+    if native {
+        crate::clipboard::copy_natively(text);
+    }
+    Ok(())
 }
 
 /// The outer terminal, from raw mode to the restored screen.
