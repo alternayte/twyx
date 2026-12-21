@@ -223,8 +223,10 @@ fn undercurl_and_underline_colour_reach_the_screen_model() {
     // Neovim asks the terminal whether it draws undercurl as it starts, and
     // draws the match with what it knows by then. With eight Neovims
     // starting at once the answer can come after that draw, and Neovim does
-    // not draw again by itself, so a redraw shows what it learned. What this
-    // test checks is that the undercurl and its colour reach the screen.
+    // not draw again by itself. `:mode` sends every cell again, with what it
+    // learned; `:redraw!` sends only the cells that changed, which is none.
+    // What this test checks is that the undercurl and its colour reach the
+    // screen.
     let curly = || {
         nvim.any_cell(|cell| {
             cell.text == "c"
@@ -239,7 +241,7 @@ fn undercurl_and_underline_colour_reach_the_screen_model() {
             "no red undercurl under the match:\n{}",
             nvim.text().join("\n")
         );
-        let _ = nvim.try_eval("execute('redraw!')");
+        let _ = nvim.try_eval("execute('mode')");
         thread::sleep(Duration::from_millis(200));
     }
 }
