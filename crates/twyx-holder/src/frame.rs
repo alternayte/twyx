@@ -53,6 +53,7 @@ impl FrameBuilder {
             links,
             scrollback: view.scrollback,
             viewport: view.viewport,
+            selects: true,
         }
     }
 
@@ -95,6 +96,7 @@ impl FrameBuilder {
             links,
             scrollback: view.scrollback,
             viewport: view.viewport,
+            selects: true,
         }
     }
 }

@@ -637,6 +637,12 @@ fn run(
                 FromDaemon::Clipboard { text, .. } => {
                     copy(screen, &text, native_clipboard)?;
                 }
+                FromDaemon::Selected { text, .. } => {
+                    if !text.is_empty() {
+                        copy(screen, &text, native_clipboard)?;
+                        workspaces.message = Some(crate::clipboard::copied_note(&text));
+                    }
+                }
                 FromDaemon::Review(info) => reviews.answer(info),
                 FromDaemon::Document(text) => documents.answer(text),
                 FromDaemon::Notes { worktree, notes } => {

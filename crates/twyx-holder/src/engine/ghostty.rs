@@ -31,6 +31,8 @@ use twyx_core::tuning;
 use super::{EngineSignal, Geometry, Links, View};
 use crate::history::Entry;
 
+mod select;
+
 /// What [`Ghostty::forget_program`] resets: a held frame, an open link,
 /// kitty key flags, mouse and focus reports, bracketed paste, application
 /// keys, reverse video, colour scheme and resize reports, then a soft reset
@@ -56,6 +58,8 @@ pub struct Ghostty {
     reply: Rc<RefCell<Box<dyn Write + Send>>>,
     /// The paper's scheme, once a client gave the pane its colours.
     scheme: Rc<std::cell::Cell<Option<ColorScheme>>>,
+    /// The mouse selection, outside copy mode.
+    selection: select::MouseSelection,
 }
 
 /// Copy mode: a cursor over the screen and scrollback, the selection's
@@ -167,6 +171,7 @@ impl Ghostty {
             copy: None,
             reply: Rc::new(RefCell::new(Box::new(std::io::sink()))),
             scheme,
+            selection: select::MouseSelection::default(),
         };
         engine.answer_to(answerback).ok()?;
         Some(engine)
@@ -264,6 +269,7 @@ impl Ghostty {
             self.term
                 .scroll_viewport(ScrollViewport::Row(point.y as usize));
         }
+        self.mouse_settle();
         std::mem::take(&mut *self.signals.borrow_mut())
     }
 

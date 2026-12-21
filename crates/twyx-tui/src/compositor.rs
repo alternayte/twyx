@@ -785,6 +785,7 @@ mod tests {
             links: Vec::new(),
             scrollback: 0,
             viewport: twyx_protocol::grid::Viewport::default(),
+            selects: false,
         });
         view
     }
@@ -1062,6 +1063,7 @@ mod tests {
                 links: Vec::new(),
                 scrollback: 0,
                 viewport: twyx_protocol::grid::Viewport::default(),
+                selects: false,
             });
             view
         };

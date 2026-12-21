@@ -158,6 +158,11 @@ impl HolderLink {
         self.minor >= 7
     }
 
+    /// Whether the holder keeps a mouse selection.
+    pub(crate) fn selects(&self) -> bool {
+        self.minor >= 8
+    }
+
     /// Whether the holder reports the colours a client gives it.
     pub(crate) fn takes_colours(&self) -> bool {
         self.minor >= 5

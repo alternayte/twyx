@@ -258,8 +258,9 @@ impl Default for Viewport {
 /// fields comes the cursor's full shape, since holder protocol minor 6,
 /// then the [`Viewport`], since minor 7. A client from before reads the
 /// steady shape in the screen; a body from an older holder ends early and
-/// keeps that shape and a viewport at the bottom. Anything added later goes
-/// after the viewport and is read the same way.
+/// keeps that shape and a viewport at the bottom. After the viewport comes
+/// whether the holder selects, since minor 8. Anything added later goes
+/// after that and is read the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub seq: u64,
@@ -271,6 +272,10 @@ pub struct Frame {
     /// Lines of history kept above the live screen.
     pub scrollback: u32,
     pub viewport: Viewport,
+    /// Whether the pane's holder keeps the mouse selection, so a client
+    /// sends it [`crate::holder::SelectAction`]s. False in a body from a
+    /// holder before minor 8.
+    pub selects: bool,
 }
 
 /// A complete screen, for a consumer that fell behind. Its body grows at
@@ -283,6 +288,8 @@ pub struct Snapshot {
     pub links: Vec<(u32, String)>,
     pub scrollback: u32,
     pub viewport: Viewport,
+    /// As [`Frame::selects`].
+    pub selects: bool,
 }
 
 /// The fields of a frame body as protocol 1.0 has them.
@@ -296,6 +303,8 @@ struct FrameFields {
     scrollback: u32,
     #[serde(skip)]
     viewport: Viewport,
+    #[serde(skip)]
+    selects: bool,
 }
 
 /// The fields of a snapshot body as protocol 1.0 has them.
@@ -309,6 +318,8 @@ struct SnapshotFields {
     scrollback: u32,
     #[serde(skip)]
     viewport: Viewport,
+    #[serde(skip)]
+    selects: bool,
 }
 
 /// A body whose fields are followed by what later minors added.
@@ -317,6 +328,8 @@ trait Body: Sized {
     fn shape(&self) -> CursorShape;
     fn viewport(&self) -> Viewport;
     fn set_viewport(&mut self, viewport: Viewport);
+    fn selects(&self) -> bool;
+    fn set_selects(&mut self, selects: bool);
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
     fn deserialize_fields<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
 }
@@ -333,6 +346,12 @@ impl Body for Frame {
     }
     fn set_viewport(&mut self, viewport: Viewport) {
         self.viewport = viewport;
+    }
+    fn selects(&self) -> bool {
+        self.selects
+    }
+    fn set_selects(&mut self, selects: bool) {
+        self.selects = selects;
     }
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         FrameFields::serialize(self, serializer)
@@ -354,6 +373,12 @@ impl Body for Snapshot {
     }
     fn set_viewport(&mut self, viewport: Viewport) {
         self.viewport = viewport;
+    }
+    fn selects(&self) -> bool {
+        self.selects
+    }
+    fn set_selects(&mut self, selects: bool) {
+        self.selects = selects;
     }
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         SnapshotFields::serialize(self, serializer)
@@ -380,10 +405,11 @@ impl<'de, T: Body> Deserialize<'de> for Owned<T> {
 }
 
 fn serialize_body<T: Body, S: Serializer>(body: &T, serializer: S) -> Result<S::Ok, S::Error> {
-    let mut tuple = serializer.serialize_tuple(3)?;
+    let mut tuple = serializer.serialize_tuple(4)?;
     tuple.serialize_element(&Fields(body))?;
     tuple.serialize_element(&body.shape())?;
     tuple.serialize_element(&body.viewport())?;
+    tuple.serialize_element(&body.selects())?;
     tuple.end()
 }
 
@@ -410,6 +436,10 @@ impl<'de, T: Body> Visitor<'de> for BodyVisitor<T> {
                     scrolls: true,
                     ..viewport
                 });
+                // And one before minor 8, after the viewport.
+                if let Ok(Some(selects)) = seq.next_element::<bool>() {
+                    body.set_selects(selects);
+                }
             }
         }
         Ok(body)
@@ -417,7 +447,7 @@ impl<'de, T: Body> Visitor<'de> for BodyVisitor<T> {
 }
 
 fn deserialize_body<'de, T: Body, D: Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
-    deserializer.deserialize_tuple(3, BodyVisitor(PhantomData))
+    deserializer.deserialize_tuple(4, BodyVisitor(PhantomData))
 }
 
 impl Serialize for Frame {
@@ -524,6 +554,7 @@ mod tests {
             links: vec![(1, "https://example.com".to_owned())],
             scrollback: 9,
             viewport: Viewport::default(),
+            selects: false,
         }
     }
 
@@ -537,6 +568,7 @@ mod tests {
             links: Vec::new(),
             scrollback: 2,
             viewport: Viewport::default(),
+            selects: false,
         }
     }
 
@@ -690,5 +722,51 @@ mod tests {
             "on unless the pane turned it off"
         );
         assert_eq!(read.screen.cursor.shape, CursorShape::Beam);
+    }
+
+    /// A body as a holder of minor 7 writes it: up to the viewport.
+    #[derive(Serialize)]
+    struct Minor7<'a>(
+        #[serde(serialize_with = "fields")] &'a Frame,
+        CursorShape,
+        Viewport,
+    );
+
+    #[test]
+    fn a_body_says_its_holder_selects_and_one_from_before_minor_8_does_not() {
+        let selecting = Frame {
+            selects: true,
+            viewport: Viewport {
+                up: 4,
+                alternate_scroll: true,
+                scrolls: true,
+            },
+            ..frame(CursorShape::Block)
+        };
+        let body = wire::encode_body(&selecting).expect("encode");
+        let read = wire::decode_body::<Frame>(&body).expect("decode");
+        assert!(read.selects);
+        assert_eq!(read, selecting);
+        let snapshot = Snapshot {
+            selects: true,
+            ..snapshot(CursorShape::Block)
+        };
+        let body = wire::encode_body(&snapshot).expect("encode");
+        assert!(
+            wire::decode_body::<Snapshot>(&body)
+                .expect("decode")
+                .selects
+        );
+        // A client from before minor 8 reads the body up to the shape.
+        let body = wire::encode_body(&selecting).expect("encode");
+        let read: OldFrame = wire::decode_body(&body).expect("an old client reads it");
+        assert_eq!((read.seq, read.scrollback), (3, 9));
+
+        let body = wire::encode_body(&Minor7(&selecting, CursorShape::Block, selecting.viewport))
+            .expect("encode");
+        let read = wire::decode_body::<Frame>(&body).expect("decode");
+        assert!(!read.selects, "an older holder keeps no selection");
+        assert_eq!(read.viewport.up, 4);
+        assert!(read.viewport.scrolls);
     }
 }

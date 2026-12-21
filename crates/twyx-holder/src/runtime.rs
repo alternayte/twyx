@@ -693,6 +693,8 @@ impl Core<'_> {
                     .set_colours(rgb(colours.paper), rgb(colours.ink));
             }
             ToHolder::Copy(action) => {
+                // Copy mode takes the engine's selection.
+                self.engine.mouse_clear();
                 if let Some(text) = self.engine.copy(action) {
                     self.send(FromHolder::Copied(text));
                 }
@@ -703,6 +705,12 @@ impl Core<'_> {
                 if self.engine.scroll(lines) {
                     self.dirty = true;
                 }
+            }
+            ToHolder::Select { client, action } => {
+                if let Some(text) = self.engine.mouse_select(action) {
+                    self.send(FromHolder::Selected { client, text });
+                }
+                self.dirty = true;
             }
             ToHolder::Agent(rules) => self.agent(rules),
             ToHolder::Inject { id, text } => {
@@ -730,6 +738,11 @@ impl Core<'_> {
             InputEvent::Mouse(_) | InputEvent::Focus(_) => false,
         };
         if user && typed && self.engine.snap() {
+            self.dirty = true;
+        }
+        // What the user types or pastes ends the mouse selection, which
+        // has been copied already.
+        if user && typed && self.engine.mouse_clear() {
             self.dirty = true;
         }
         let mut bytes = Vec::new();
