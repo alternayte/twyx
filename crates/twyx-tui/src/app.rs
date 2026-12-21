@@ -714,7 +714,8 @@ fn run(
                 | FromDaemon::CheckEnded(_)
                 | FromDaemon::Files(_)
                 | FromDaemon::LoopStarted { .. }
-                | FromDaemon::Shipped(_)) => apply!(workspaces.answer(&answer)),
+                | FromDaemon::Shipped(_)
+                | FromDaemon::ConfirmClose { .. }) => apply!(workspaces.answer(&answer)),
             }
         }
 
@@ -1326,6 +1327,10 @@ fn run(
                         let focused = follow.shown.and_then(|pane| panes.get(&pane));
                         if let Some(request) = request(command, focused, daemon.hello.minor) {
                             let _ = daemon.outgoing.send(request);
+                        } else if let Some(note) =
+                            twyx_protocol::client::too_old(command, daemon.hello.minor)
+                        {
+                            workspaces.message = Some(note.to_owned());
                         }
                     }
                 }

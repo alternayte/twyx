@@ -352,6 +352,12 @@ pub enum Command {
     SetupWorktree,
     /// Ask for a directory and open it as a project.
     OpenProject,
+    /// Move the shown tab one place left in the tab bar, wrapping at the
+    /// ends.
+    MoveTabLeft,
+    /// Move the shown tab one place right in the tab bar, wrapping at the
+    /// ends.
+    MoveTabRight,
 }
 
 const SIDES: [(Side, &str); 4] = [
@@ -428,6 +434,8 @@ impl Command {
             Command::RemoveWorktree => "remove-worktree".to_owned(),
             Command::SetupWorktree => "setup-worktree".to_owned(),
             Command::OpenProject => "open-project".to_owned(),
+            Command::MoveTabLeft => "move-tab-left".to_owned(),
+            Command::MoveTabRight => "move-tab-right".to_owned(),
         }
     }
 
@@ -496,6 +504,7 @@ impl Command {
             Command::RemoveWorktree => "remove".to_owned(),
             Command::SetupWorktree => "set up".to_owned(),
             Command::OpenProject => "open project".to_owned(),
+            Command::MoveTabLeft | Command::MoveTabRight => "move".to_owned(),
         }
     }
 
@@ -588,6 +597,7 @@ impl Command {
             ]);
         }
         all.extend((1..=9).map(Command::GoToTab));
+        all.extend([Command::MoveTabLeft, Command::MoveTabRight]);
         all.extend(MOTIONS.iter().map(|(motion, _)| Command::CopyMove(*motion)));
         all.extend([
             Command::CopySelect,
@@ -713,6 +723,7 @@ impl Default for Keymap {
             (Chord::plain(Right), C::NextTab),
         ];
         tab.extend((1..=9).map(|n| key(char::from(b'0' + n), C::GoToTab(n))));
+        tab.extend([key('H', C::MoveTabLeft), key('L', C::MoveTabRight)]);
 
         let mut floating = vec![key('n', C::NewFloating), key('f', C::ToggleFloating)];
         floating.extend(arrows(C::MoveFloating));

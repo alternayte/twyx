@@ -11,7 +11,7 @@ use crate::holder::{CopyAction, SelectAction};
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 3;
-pub const MINOR: u16 = 20;
+pub const MINOR: u16 = 21;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -1000,6 +1000,38 @@ pub enum ToDaemon {
         path: String,
         line: Option<u32>,
     },
+    /// Moves a tab to a zero-based position among its workspace's tabs,
+    /// as a drag in the tab bar does; past the end is the end. Since
+    /// minor 21.
+    MoveTab {
+        tab: u64,
+        to: usize,
+    },
+    /// Moves the tab this client shows one place, wrapping at the ends.
+    /// Since minor 21.
+    ShiftTab {
+        forward: bool,
+    },
+    /// Closes a pane or a tab as `ClosePane`, `CloseTab` and
+    /// `CloseFocusedTab` do, unless `ask` is set and a pane in it runs a
+    /// program: then nothing closes, and the daemon answers this client
+    /// with `ConfirmClose`. Since minor 21.
+    Close {
+        what: Closing,
+        ask: bool,
+    },
+}
+
+/// What a `Close` closes. Since minor 21.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Closing {
+    /// The pane that has this client's focus.
+    FocusedPane,
+    /// The tab this client shows.
+    FocusedTab,
+    /// One leaf and its pane.
+    Leaf(LeafId),
+    Tab(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1172,6 +1204,13 @@ pub enum FromDaemon {
         text: String,
         at: u32,
     },
+    /// A `Close` with `ask` found programs running, for this client only:
+    /// `what` names the leaf or the tab, and `programs` what runs in its
+    /// panes, such as `nvim` or an agent kind. Since minor 21.
+    ConfirmClose {
+        what: Closing,
+        programs: Vec<String>,
+    },
 }
 
 /// A document leaf's file as the daemon read it.
@@ -1286,6 +1325,24 @@ pub struct CheckRun {
 /// The first minor that reads the copy actions of holder protocol minor 8.
 pub const COPY_MINOR: u16 = 20;
 
+/// The first minor that moves tabs: `MoveTab` and `ShiftTab`.
+pub const TABS_MINOR: u16 = 21;
+
+/// The first minor that asks before it closes a busy pane: `Close`.
+pub const CLOSE_MINOR: u16 = 21;
+
+/// What the client tells the user when a daemon of client protocol minor
+/// `minor` cannot do `command`, which [`request`] then leaves unsent.
+pub fn too_old(command: Command, minor: u16) -> Option<&'static str> {
+    match command {
+        Command::MoveTabLeft | Command::MoveTabRight if minor < TABS_MINOR => Some(TOO_OLD_TO_MOVE),
+        _ => None,
+    }
+}
+
+/// The note for a tab move the daemon cannot make.
+pub const TOO_OLD_TO_MOVE: &str = "this daemon is too old to move tabs; `twyx daemon stop` ends it and the next twyx starts the new one";
+
 /// The request a keymap command makes of the daemon, for a client whose
 /// focused pane is `focused`, of a daemon that speaks client protocol
 /// minor `minor`. `None` for a command the client handles alone.
@@ -1313,6 +1370,12 @@ pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Opti
         Command::NewStacked => new_pane(Place::Stack),
         Command::NewFloating => new_pane(Place::Floating),
         Command::NewTab => new_pane(Place::NewTab),
+        // Since minor 21 the daemon asks first when the pane runs a
+        // program.
+        Command::ClosePane if minor >= CLOSE_MINOR => ToDaemon::Close {
+            what: Closing::FocusedPane,
+            ask: true,
+        },
         Command::ClosePane => ToDaemon::ClosePane,
         Command::RunAgain => ToDaemon::RunAgain {
             pane: focused?.pane,
@@ -1329,7 +1392,15 @@ pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Opti
         Command::GoToTab(number) => ToDaemon::SelectTabAt {
             index: usize::from(number.saturating_sub(1)),
         },
+        Command::CloseTab if minor >= CLOSE_MINOR => ToDaemon::Close {
+            what: Closing::FocusedTab,
+            ask: true,
+        },
         Command::CloseTab => ToDaemon::CloseFocusedTab,
+        Command::MoveTabLeft | Command::MoveTabRight if minor < TABS_MINOR => return None,
+        Command::MoveTabLeft | Command::MoveTabRight => ToDaemon::ShiftTab {
+            forward: command == Command::MoveTabRight,
+        },
         // A daemon before minor 20 cannot read the motions added since.
         Command::CopyMove(motion) if minor < COPY_MINOR && motion.holder_minor() > 1 => {
             return None;
@@ -1391,6 +1462,48 @@ mod tests {
             Some(ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
         );
         const { assert!(COPY_MINOR <= MINOR) };
+    }
+
+    #[test]
+    fn a_daemon_before_minor_21_is_never_asked_to_move_a_tab_or_to_ask_before_closing() {
+        for command in [Command::MoveTabLeft, Command::MoveTabRight] {
+            assert_eq!(request(command, None, 20), None);
+            assert_eq!(too_old(command, 20), Some(TOO_OLD_TO_MOVE));
+            assert_eq!(too_old(command, TABS_MINOR), None);
+        }
+        assert_eq!(
+            request(Command::MoveTabRight, None, TABS_MINOR),
+            Some(ToDaemon::ShiftTab { forward: true })
+        );
+        assert_eq!(
+            request(Command::MoveTabLeft, None, TABS_MINOR),
+            Some(ToDaemon::ShiftTab { forward: false })
+        );
+        // An older daemon closes at once, as it always did.
+        assert_eq!(
+            request(Command::ClosePane, None, 20),
+            Some(ToDaemon::ClosePane)
+        );
+        assert_eq!(
+            request(Command::CloseTab, None, 20),
+            Some(ToDaemon::CloseFocusedTab)
+        );
+        assert_eq!(
+            request(Command::ClosePane, None, CLOSE_MINOR),
+            Some(ToDaemon::Close {
+                what: Closing::FocusedPane,
+                ask: true
+            })
+        );
+        assert_eq!(
+            request(Command::CloseTab, None, CLOSE_MINOR),
+            Some(ToDaemon::Close {
+                what: Closing::FocusedTab,
+                ask: true
+            })
+        );
+        assert_eq!(too_old(Command::ClosePane, 20), None);
+        const { assert!(TABS_MINOR <= MINOR && CLOSE_MINOR <= MINOR) };
     }
 
     fn shell_in(cwd: &str) -> PaneInfo {

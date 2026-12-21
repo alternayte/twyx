@@ -177,6 +177,8 @@ A binding with a wrong key or command, or one twyx cannot make, is skipped: that
 | `7` | `go-to-tab-7` |
 | `8` | `go-to-tab-8` |
 | `9` | `go-to-tab-9` |
+| `H` | `move-tab-left` |
+| `L` | `move-tab-right` |
 
 ### resize
 

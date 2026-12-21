@@ -1128,6 +1128,12 @@ impl Terminal {
                 };
                 if let Some(request) = request {
                     self.request(request);
+                } else {
+                    let mut shared = self.shared();
+                    if let Some(note) = twyx_protocol::client::too_old(command, shared.minor) {
+                        shared.workspaces.message = Some(note.to_owned());
+                        cx.notify();
+                    }
                 }
             }
         }
@@ -1975,7 +1981,8 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::CheckEnded(_)
         | FromDaemon::Files(_)
         | FromDaemon::LoopStarted { .. }
-        | FromDaemon::Shipped(_)) => return Some(state.workspaces.answer(&answer)),
+        | FromDaemon::Shipped(_)
+        | FromDaemon::ConfirmClose { .. }) => return Some(state.workspaces.answer(&answer)),
         FromDaemon::Found(found) => state.found.push(found),
         FromDaemon::Notify {
             title,

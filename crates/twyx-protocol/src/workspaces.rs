@@ -355,6 +355,11 @@ impl Workspaces {
                     .requests
                     .push(ToDaemon::TrustChecks { worktree, hash });
             }
+            Purpose::Close { what } => {
+                if key == 'y' {
+                    effect.requests.push(ToDaemon::Close { what, ask: false });
+                }
+            }
             Purpose::NewWorktree { .. }
             | Purpose::Commit { .. }
             | Purpose::PullRequest { .. }
@@ -415,6 +420,9 @@ impl Workspaces {
                 }
             }
             FromDaemon::RemovalPlan(plan) => effect.dialog = Some(removal(plan)),
+            FromDaemon::ConfirmClose { what, programs } => {
+                effect.dialog = Some(Dialog::confirm_close(*what, programs));
+            }
             FromDaemon::WorktreeRemoved { branch, .. } => {
                 self.message = Some(match branch {
                     Some(Ok(branch)) => format!("removed the worktree and the branch {branch}"),
@@ -1075,6 +1083,54 @@ mod tests {
                 plan: 4,
                 delete_branch: true
             }]
+        );
+    }
+
+    #[test]
+    fn closing_a_busy_pane_asks_and_only_y_closes_it() {
+        use crate::client::Closing;
+        use twyx_core::keys::{Chord, Key};
+        let mut workspaces = Workspaces::default();
+        let what = Closing::Leaf(LeafId(4));
+        let effect = workspaces.answer(&FromDaemon::ConfirmClose {
+            what,
+            programs: vec!["nvim".to_owned()],
+        });
+        let mut dialog = effect.dialog.expect("a question");
+        let Dialog::Confirm { title, lines, .. } = &dialog else {
+            panic!("a confirmation")
+        };
+        assert_eq!(title, "close pane");
+        assert_eq!(lines, &["Close the pane running nvim?".to_owned()]);
+        let answer = |dialog: &mut Dialog, ch: char| dialog.key(Chord::plain(Key::Char(ch)));
+        // `n` keeps it, and so does esc.
+        let crate::dialog::Answer::Confirmed { purpose, key } = answer(&mut dialog, 'n') else {
+            panic!("n answers")
+        };
+        assert_eq!(workspaces.confirmed(purpose, key).requests, []);
+        assert_eq!(
+            dialog.key(Chord::plain(Key::Escape)),
+            crate::dialog::Answer::Close
+        );
+        let crate::dialog::Answer::Confirmed { purpose, key } = answer(&mut dialog, 'y') else {
+            panic!("y answers")
+        };
+        assert_eq!(
+            workspaces.confirmed(purpose, key).requests,
+            [ToDaemon::Close { what, ask: false }]
+        );
+        // A tab names every program its panes run.
+        let effect = workspaces.answer(&FromDaemon::ConfirmClose {
+            what: Closing::Tab(3),
+            programs: vec!["nvim".to_owned(), "cargo".to_owned(), "claude".to_owned()],
+        });
+        let Some(Dialog::Confirm { title, lines, .. }) = effect.dialog else {
+            panic!("a confirmation")
+        };
+        assert_eq!(title, "close tab");
+        assert_eq!(
+            lines,
+            ["Close the tab running nvim, cargo and claude?".to_owned()]
         );
     }
 }
