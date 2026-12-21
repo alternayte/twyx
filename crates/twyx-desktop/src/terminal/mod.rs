@@ -31,13 +31,13 @@ use twyx_core::layout::{
 use twyx_core::paths::Paths;
 use twyx_core::theme::DESKTOP;
 use twyx_protocol::client::{
-    FromDaemon, Launch, PaneInfo, Place, TabInfo, ToDaemon, WorkspaceInfo, request,
+    FromDaemon, Launch, PaneInfo, PaneState, Place, TabInfo, ToDaemon, WorkspaceInfo, request,
 };
 use twyx_protocol::connection;
 use twyx_protocol::dialog::{Answer, Dialog, Purpose};
 use twyx_protocol::files::Finder;
 use twyx_protocol::grid::{Frame, MouseMode, Snapshot};
-use twyx_protocol::holder::CopyAction;
+use twyx_protocol::holder::{CopyAction, SelectAction, SelectUnit};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers, MouseAction, MouseEvent};
 use twyx_protocol::palette::{Choice, Entry, Pick, Picker, Scope, entries};
 use twyx_protocol::review::{Action as ReviewAction, Reviews};
@@ -168,6 +168,17 @@ enum Drag {
     /// Text being selected in a pane whose program did not ask for the
     /// mouse, or with shift held.
     Select,
+    /// Text being selected so, in the pane's holder, which keeps the
+    /// selection on the engine's own: since holder protocol minor 8.
+    Held {
+        pane: u64,
+        anchor: (u16, u16),
+        unit: SelectUnit,
+        /// Whether the holder was told to start, which a plain press
+        /// waits for until the pointer moves off its cell.
+        started: bool,
+        head: (u16, u16),
+    },
     /// The pane took the press; its moves and release go to it too.
     Pane,
 }
@@ -228,8 +239,11 @@ pub struct Terminal {
     files_focus: bool,
     /// The workspace whose files this window last asked for, and when.
     files_asked: Option<(u64, std::time::Instant)>,
-    /// Text selected with the mouse, for copy.
+    /// Text selected with the mouse, for copy, where this client selects
+    /// the cells it shows.
     selection: Option<Selection>,
+    /// The pane whose holder shows the selection this window made last.
+    held: Option<u64>,
     /// The link from pane output under the mouse: its pane and link id.
     hover_link: Option<(u64, u32)>,
     /// The repository the app started in has had its workspace opened.
@@ -347,6 +361,7 @@ impl Terminal {
             files_focus: false,
             files_asked: None,
             selection: None,
+            held: None,
             hover_link: None,
             opened_here: false,
             review_leaves: Vec::new(),
@@ -689,6 +704,15 @@ impl Terminal {
     fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         match keys::shortcut(&event.keystroke) {
             Some(Shortcut::Paste) => self.paste(cx),
+            // The holder's selection: its text comes back as `Selected`.
+            Some(Shortcut::Copy) if self.held.is_some() => {
+                if let Some(pane) = self.held {
+                    self.request(ToDaemon::Select {
+                        pane,
+                        action: SelectAction::Copy,
+                    });
+                }
+            }
             Some(Shortcut::Copy) => {
                 let text = self.selection.and_then(|selection| {
                     let shared = self.shared();
@@ -1200,6 +1224,12 @@ impl Terminal {
             return;
         };
         self.selection = None;
+        if let Some(held) = self.held.take() {
+            self.request(ToDaemon::Select {
+                pane: held,
+                action: SelectAction::Clear,
+            });
+        }
         // Cmd-click (Ctrl-click on Linux) asks to open a link, also in a
         // pane that takes the mouse.
         let link_click = if cfg!(target_os = "macos") {
@@ -1226,6 +1256,24 @@ impl Terminal {
         if self.placement.mouse.contains(&pane) && !event.modifiers.shift {
             self.drag = Some(Drag::Pane);
             self.to_pane(&target, col, row, event.button, MouseAction::Press);
+        } else if self.holder_selects(pane) {
+            // A double click selects a word, a triple click the line.
+            let unit = match event.click_count {
+                0 | 1 => SelectUnit::Cell,
+                2 => SelectUnit::Word,
+                _ => SelectUnit::Line,
+            };
+            let started = unit != SelectUnit::Cell;
+            if started {
+                self.select_start(pane, local, unit);
+            }
+            self.drag = Some(Drag::Held {
+                pane,
+                anchor: local,
+                unit,
+                started,
+                head: local,
+            });
         } else {
             self.drag = Some(Drag::Select);
             self.selection = Some(Selection {
@@ -1235,6 +1283,28 @@ impl Terminal {
             });
         }
         cx.notify();
+    }
+
+    /// Whether the pane's holder keeps the selection: a daemon of client
+    /// protocol minor 20 and a running holder of minor 8 or later, outside
+    /// copy mode, which has the holder's selection.
+    fn holder_selects(&self, pane: u64) -> bool {
+        let shared = self.shared();
+        shared.minor >= 20
+            && self.keymap.mode() != Mode::Copy
+            && shared
+                .panes
+                .get(&pane)
+                .is_some_and(|info| info.state == PaneState::Running)
+            && shared.views.get(&pane).is_some_and(|view| view.selects)
+    }
+
+    fn select_start(&mut self, pane: u64, (col, row): (u16, u16), unit: SelectUnit) {
+        self.held = Some(pane);
+        self.request(ToDaemon::Select {
+            pane,
+            action: SelectAction::Start { col, row, unit },
+        });
     }
 
     /// The pane and link id of the link from pane output at a point.
@@ -1315,6 +1385,48 @@ impl Terminal {
                     self.drop = drop;
                     cx.notify();
                 }
+            }
+            Drag::Held {
+                pane,
+                anchor,
+                unit,
+                started,
+                head,
+            } => {
+                let Some(target) = self
+                    .placement
+                    .placed
+                    .iter()
+                    .find(|p| p.leaf.terminal().map(|each| each.raw()) == Some(pane))
+                else {
+                    return;
+                };
+                let inner = target.inner;
+                let at = (
+                    col.clamp(inner.x, inner.right().saturating_sub(1)) - inner.x,
+                    row.clamp(inner.y, inner.bottom().saturating_sub(1)) - inner.y,
+                );
+                if at == head && (started || at == anchor) {
+                    return;
+                }
+                if !started {
+                    self.select_start(pane, anchor, unit);
+                }
+                self.drag = Some(Drag::Held {
+                    pane,
+                    anchor,
+                    unit,
+                    started: true,
+                    head: at,
+                });
+                self.request(ToDaemon::Select {
+                    pane,
+                    action: SelectAction::Extend {
+                        col: at.0,
+                        row: at.1,
+                        scroll: 0,
+                    },
+                });
             }
             Drag::Select => {
                 let Some(selection) = self.selection else {
