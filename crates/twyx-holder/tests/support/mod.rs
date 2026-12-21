@@ -32,6 +32,8 @@ pub struct Seen {
     pub clipboard: Vec<String>,
     /// The text of each mouse selection copied, with the client it was for.
     pub selected: Vec<(u64, String)>,
+    /// Each line a `LineAt` asked for: the client, the text and the index.
+    pub lines: Vec<(u64, String, u32)>,
     pub exited: bool,
 }
 
@@ -273,6 +275,7 @@ fn follow(mut reader: BufReader<UnixStream>, seen: &Mutex<Seen>) {
             }
             FromHolder::Signal(Signal::ClipboardWrite(text)) => seen.clipboard.push(text),
             FromHolder::Selected { client, text } => seen.selected.push((client, text)),
+            FromHolder::LineAt { client, text, at } => seen.lines.push((client, text, at)),
             FromHolder::Exited(_) => seen.exited = true,
             _ => {}
         }

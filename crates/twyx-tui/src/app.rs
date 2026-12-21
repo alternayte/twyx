@@ -675,6 +675,7 @@ fn run(
                     views.remove(&pane);
                 }
                 FromDaemon::Welcome(_)
+                | FromDaemon::LineAt { .. }
                 | FromDaemon::Opened { .. }
                 | FromDaemon::Switched { .. }
                 | FromDaemon::Recipes(_)

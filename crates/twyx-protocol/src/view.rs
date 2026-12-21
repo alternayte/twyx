@@ -177,6 +177,30 @@ impl View {
         (fresh, dirty)
     }
 
+    /// The text of a row the client shows, without the blanks at its end,
+    /// and the index in chars of the character on a column of it: what a
+    /// modifier-click reads when the pane's holder cannot give the whole
+    /// line (before holder protocol minor 8), so a soft-wrapped URL is
+    /// only its row's part.
+    pub fn line_at(&self, col: u16, row: u16) -> Option<(String, usize)> {
+        let cells = self.cells.get(usize::from(row))?;
+        let mut text = String::new();
+        let mut at = None;
+        for (index, cell) in cells.iter().enumerate() {
+            if index == usize::from(col) {
+                // The spacer after a wide character is that character.
+                let count = text.chars().count();
+                at = Some(if cell.text.is_empty() {
+                    count.saturating_sub(1)
+                } else {
+                    count
+                });
+            }
+            text.push_str(&cell.text);
+        }
+        Some((text.trim_end().to_owned(), at?))
+    }
+
     /// The cell at a grid position.
     pub fn cell(&self, col: u16, row: u16) -> Option<&Cell> {
         self.cells
@@ -364,5 +388,28 @@ mod tests {
         });
         assert_eq!(view.cells[0].len(), 4);
         assert_eq!(view.cells[0][3].text, " ");
+    }
+
+    #[test]
+    fn a_row_reads_as_text_with_the_index_of_a_column() {
+        let mut view = View::new(8, 2);
+        let mut wide = row("a日 b   ");
+        // A wide character takes two cells: the second is its spacer.
+        wide.cells.insert(
+            2,
+            Cell {
+                text: String::new(),
+                ..Cell::blank()
+            },
+        );
+        wide.cells.truncate(8);
+        view.cells = vec![wide.cells, row("        ").cells];
+        assert_eq!(view.line_at(0, 0), Some(("a日 b".to_owned(), 0)));
+        assert_eq!(view.line_at(1, 0), Some(("a日 b".to_owned(), 1)));
+        assert_eq!(view.line_at(2, 0), Some(("a日 b".to_owned(), 1)));
+        assert_eq!(view.line_at(4, 0), Some(("a日 b".to_owned(), 3)));
+        assert_eq!(view.line_at(7, 0), Some(("a日 b".to_owned(), 6)));
+        assert_eq!(view.line_at(8, 0), None);
+        assert_eq!(view.line_at(0, 2), None);
     }
 }

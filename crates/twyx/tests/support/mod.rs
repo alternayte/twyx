@@ -344,6 +344,7 @@ impl Client {
             | FromDaemon::LoopSteps { .. }
             | FromDaemon::Loop(_)
             | FromDaemon::Selected { .. }
+            | FromDaemon::LineAt { .. }
             | FromDaemon::Synced { .. } => {}
         }
     }

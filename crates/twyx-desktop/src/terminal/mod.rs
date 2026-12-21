@@ -1842,7 +1842,7 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         }
         FromDaemon::Clipboard { text, .. } => state.clipboard = Some(text),
         FromDaemon::Selected { text, .. } if !text.is_empty() => state.clipboard = Some(text),
-        FromDaemon::Selected { .. } => {}
+        FromDaemon::Selected { .. } | FromDaemon::LineAt { .. } => {}
         answer @ (FromDaemon::Refused { .. }
         | FromDaemon::Overview(_)
         | FromDaemon::Inbox(_)
