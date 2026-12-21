@@ -307,20 +307,26 @@ enum DaemonCommand {
 
 #[derive(Debug, Subcommand)]
 enum PaneCommand {
-    /// Start a pane.
+    /// Start a pane. Run inside a pane, it goes beside that pane, in its
+    /// tab; elsewhere, beside the focused pane of the tab the user last
+    /// looked at.
     New {
         /// Directory the command starts in.
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Where the pane goes, next to the tab's focused pane.
+        /// Where the pane goes, next to the pane it goes beside.
         #[arg(long, value_enum, default_value_t = PanePlace::Right)]
         place: PanePlace,
+        /// The pane it goes beside, in that pane's tab. No client changes
+        /// tab or focus for it. Inside a pane, the default is that pane.
+        #[arg(long, value_name = "PANE")]
+        beside: Option<u64>,
         /// Keep no history of this pane on disk.
         #[arg(long)]
         no_history: bool,
-        /// The command and its arguments. The login shell when empty.
         #[arg(long)]
         json: bool,
+        /// The command and its arguments. The login shell when empty.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
@@ -665,6 +671,7 @@ fn pane(command: PaneCommand) -> Result<()> {
         PaneCommand::New {
             cwd,
             place,
+            beside,
             no_history,
             json,
             argv,
@@ -672,6 +679,13 @@ fn pane(command: PaneCommand) -> Result<()> {
             let cwd = match cwd {
                 Some(cwd) => cwd,
                 None => std::env::current_dir().context("current directory")?,
+            };
+            let beside = match beside {
+                Some(_) if connection.welcome.minor < 1 => bail!(
+                    "this daemon is too old for --beside; `twyx daemon stop` ends it and the next command starts the new one"
+                ),
+                Some(pane) => Some(pane),
+                None => calling_pane(&mut connection)?,
             };
             let info: PaneInfo = connection.call(
                 "pane.new",
@@ -686,6 +700,7 @@ fn pane(command: PaneCommand) -> Result<()> {
                         PanePlace::Tab => api::PanePlace::Tab,
                     },
                     history: !no_history,
+                    beside,
                 },
             )?;
             if json {
@@ -742,6 +757,25 @@ fn pane(command: PaneCommand) -> Result<()> {
             done(json, &format!("sent to pane {pane}"))
         }
     }
+}
+
+/// The pane this command runs in, when this daemon has it and can place a
+/// new pane beside it.
+fn calling_pane(connection: &mut Connection) -> Result<Option<u64>> {
+    let Some(pane) = std::env::var("TWYX_PANE_ID")
+        .ok()
+        .and_then(|pane| pane.parse::<PaneId>().ok())
+    else {
+        return Ok(None);
+    };
+    if connection.welcome.minor < 1 {
+        return Ok(None);
+    }
+    let panes: Vec<PaneInfo> = connection.call("pane.list", &Value::Null)?;
+    Ok(panes
+        .iter()
+        .any(|info| info.pane == pane.raw())
+        .then_some(pane.raw()))
 }
 
 /// Sends an integration's event to the daemon of the pane this runs in. It

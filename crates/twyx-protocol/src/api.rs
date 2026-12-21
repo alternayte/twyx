@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::client::{AgentEvent, LoopSpec, Place};
 
 pub const VERSION: u16 = 1;
-pub const MINOR: u16 = 0;
+pub const MINOR: u16 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -156,19 +156,28 @@ impl PanePlace {
     }
 }
 
-/// `pane.new`: in the workspace the interactive client that last had
-/// input shows, beside its focused pane.
+/// `pane.new`: beside pane `beside`, in its tab; without it, in the
+/// workspace the interactive client that last had input shows, beside its
+/// focused pane.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewPane {
     /// The command and its arguments; the user's shell when empty.
     #[serde(default)]
     pub argv: Vec<String>,
+    /// Empty: the directory `beside` is in now, or without `beside`, the
+    /// workspace's directory.
+    #[serde(default)]
     pub cwd: String,
     #[serde(default)]
     pub place: PanePlace,
     #[serde(default = "yes")]
     pub history: bool,
+    /// The pane the new pane goes beside. No client changes tab or focus
+    /// for it, unless the client asked for it from that pane's tab. Since
+    /// API minor 1; leave it out for an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<u64>,
 }
 
 fn yes() -> bool {

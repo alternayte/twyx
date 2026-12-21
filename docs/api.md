@@ -60,8 +60,8 @@ IDs come from earlier results: `open` and `overview` give workspace, project and
 | `workspace.switch` | `workspace` | `workspace`, `client` |
 | `tab.list` | `workspace` | the workspace's tabs |
 | `tab.select` | `tab` | `null`; the client that last had input shows the tab |
-| `pane.list` | | every pane, with its state and agent session |
-| `pane.new` | `cwd`, `argv` (empty: your shell), `place` (`right`, `down`, `stack`, `float`, `tab`), `history` (bool) | the new pane |
+| `pane.list` | | every pane, with its state and agent session; `cwd` is the directory the pane started in |
+| `pane.new` | `cwd`, `argv` (empty: your shell), `place` (`right`, `down`, `stack`, `float`, `tab`), `history` (bool), `beside` (a pane; since minor 1) | the new pane, see below |
 | `pane.send` | `pane`, `text`, `paste` (bool: the text as one paste, whose control characters but tab and line ends become spaces), `keys` (names such as `enter`, `ctrl-c`) | `null` |
 | `pane.focus` | `pane` | `null`; a pane without a leaf gets a tab |
 | `pane.kill` | `pane` | `null` |
@@ -104,6 +104,14 @@ IDs come from earlier results: `open` and `overview` give workspace, project and
 | `events.subscribe` | `kinds` (empty: all) | `null`; events follow |
 
 twyx never commits, pushes or opens a pull request unless a client calls the method for it.
+
+### pane.new
+
+With `beside`, the new pane goes into that pane's tab: `place` is taken from that pane, and `tab` opens a new tab in that pane's workspace. No client changes tab or focus for it, and the tab keeps its focus and zoom, so the person goes on where they were; `pane.focus` shows the new pane. Without `cwd`, the pane starts in the directory the `beside` pane is in now. A `beside` pane that is not in a tab is an error.
+
+Without `beside`, the new pane goes into the workspace that the interactive client that last had input shows, beside the focused pane of its tab, and takes that tab's focus. Without `cwd`, it starts in the workspace's directory.
+
+`twyx pane new` run inside a pane sends the pane it runs in as `beside`. `minor` in the `hello` result says whether a daemon takes `beside`; a daemon before minor 1 refuses it as an unknown field.
 
 ## Events
 

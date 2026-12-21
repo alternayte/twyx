@@ -20,11 +20,11 @@ Add `--json` to any command to get its result as JSON. Use it when you read resu
 ## Create a pane
 
 ```sh
-twyx pane new -- npm run dev        # a command, beside the focused pane
-twyx pane new --place tab           # a shell in a new tab
+twyx pane new -- npm run dev        # a command, beside your own pane
+twyx pane new --place tab           # a shell in a new tab of your workspace
 ```
 
-The command prints the new pane's ID. `--cwd <dir>` sets its directory; the default is the current directory.
+The command prints the new pane's ID. Run inside twyx, the new pane goes beside the pane you run in, in its tab, even when the user is looking at another tab. It does not take the user's focus or change the tab they see; `twyx pane focus <pane>` shows it to them. `--beside <pane>` puts it beside another pane. `--cwd <dir>` sets its directory; the default is the current directory.
 
 Send text or keys to a pane:
 

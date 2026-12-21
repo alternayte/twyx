@@ -1868,3 +1868,78 @@ fn a_split_and_a_new_tab_start_where_the_focused_shell_is_now() {
         client.wait_until("the shell's tab", |c| c.tab == tab_of(c, shell));
     }
 }
+
+/// Types text into a pane through `pane.send`'s path, not the focus.
+fn type_into(client: &mut Client, pane: u64, text: &str) {
+    let input = text
+        .chars()
+        .map(|ch| match ch {
+            '\r' => InputEvent::Key(KeyEvent::press(KeyCode::Enter, Modifiers::empty())),
+            ch => key(ch),
+        })
+        .collect();
+    client
+        .send(&ToDaemon::SendToPane { pane, input })
+        .expect("type into the pane");
+}
+
+#[test]
+fn pane_new_inside_a_pane_goes_beside_it_and_moves_no_client() {
+    let mut sandbox = Sandbox::new("beside");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let caller = new_pane_at(&mut client, &cwd, Launch::Shell, Place::Split(Axis::Row));
+    client.wait_until("the caller's tab", |c| tab_of(c, caller).is_some());
+    let caller_tab = tab_of(&client, caller).expect("the caller's tab");
+    let shown = new_pane_at(&mut client, &cwd, sh("exec cat"), Place::NewTab);
+    client.wait_until("the new tab shown", |c| {
+        c.tab.is_some() && c.tab == tab_of(c, shown)
+    });
+    let shown_tab = client.tab.expect("a tab");
+    assert_ne!(shown_tab, caller_tab);
+    let shown_leaf = client.leaf.expect("a focused leaf");
+
+    let known: Vec<u64> = client.panes.keys().copied().collect();
+    type_into(
+        &mut client,
+        caller,
+        &format!(
+            "'{}' pane new -- sh -c 'echo beside-it; exec cat'\r",
+            env!("CARGO_BIN_EXE_twyx")
+        ),
+    );
+    let new = wait_for_new_pane(&mut client, &known);
+    client.wait_until("the new pane in a tab", |c| tab_of(c, new).is_some());
+    assert_eq!(tab_of(&client, new), Some(caller_tab), "beside its caller");
+    let caller_leaf = client
+        .workspace
+        .as_ref()
+        .unwrap()
+        .tabs
+        .iter()
+        .find(|tab| tab.tab == caller_tab)
+        .map(|tab| tab.layout.leaves().len());
+    assert_eq!(caller_leaf, Some(2), "the caller's tab has both panes");
+    settle(&mut client);
+    assert_eq!(client.tab, Some(shown_tab), "the client stays on its tab");
+    assert_eq!(client.leaf, Some(shown_leaf), "and on its pane");
+
+    // The new pane runs; the user sees it when they go to that tab, and
+    // their focus there stays on the pane they left.
+    client
+        .send(&ToDaemon::SelectTab { tab: caller_tab })
+        .expect("select the caller's tab");
+    client.wait_until("the caller's tab shown", |c| c.tab == Some(caller_tab));
+    client.wait_for_text(new, "beside-it");
+    let focused = client.leaf.and_then(|leaf| {
+        client
+            .workspace
+            .as_ref()?
+            .tabs
+            .iter()
+            .find_map(|tab| tab.layout.leaf(leaf))
+            .and_then(|leaf| leaf.terminal())
+    });
+    assert_eq!(focused.map(|pane| pane.raw()), Some(caller));
+}
