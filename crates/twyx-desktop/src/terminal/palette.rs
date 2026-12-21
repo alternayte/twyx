@@ -120,13 +120,7 @@ impl Terminal {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .child(picker.query.as_str().to_owned())
-                            .child(
-                                div()
-                                    .w(px(DESKTOP.rule * 2.0))
-                                    .h(px(DESKTOP.size.body + 2.0))
-                                    .bg(tones.accent),
-                            ),
+                            .child(super::dialog::field(&picker.query, tones, true)),
                     )
                     .child(
                         div()
