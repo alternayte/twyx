@@ -1879,3 +1879,26 @@ fn daemon_stop_returns_once_the_daemon_is_gone_so_the_next_start_is_a_new_one() 
         String::from_utf8_lossy(&stopped.stderr)
     );
 }
+
+#[test]
+fn a_command_whose_reader_went_away_exits_quietly() {
+    let sandbox = Sandbox::new("epipe");
+    let logs = sandbox.log_dir();
+    std::fs::create_dir_all(&logs).expect("create the log directory");
+    let log: String = (0..2000).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(logs.join("daemon.log"), log).expect("write a daemon log");
+    for arguments in [&["daemon", "log"][..], &["skill"][..]] {
+        // A pipe whose reader is gone, as `| head -1` leaves it.
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        drop(reader);
+        let output = sandbox
+            .command(arguments)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run the command");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("panicked"), "{arguments:?}: {stderr}");
+        assert!(output.status.success(), "{arguments:?}: {stderr}");
+    }
+}

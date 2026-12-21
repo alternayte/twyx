@@ -442,13 +442,10 @@ pub fn run() -> Result<()> {
         Command::Check { command } => crate::checks::check(command),
         Command::Doctor => twyx_tui::app::doctor(),
         Command::Skill { which } => {
-            print!(
-                "{}",
-                match which {
-                    None => twyx_core::integration::SKILL,
-                    Some(Skill::Setup) => twyx_core::integration::SETUP_SKILL,
-                }
-            );
+            crate::put(match which {
+                None => twyx_core::integration::SKILL,
+                Some(Skill::Setup) => twyx_core::integration::SETUP_SKILL,
+            });
             Ok(())
         }
         Command::Specimen { paper } => twyx_tui::specimen::run(paper.map(|paper| match paper {
