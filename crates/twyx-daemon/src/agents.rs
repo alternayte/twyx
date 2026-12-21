@@ -51,6 +51,9 @@ pub(crate) struct PaneAgent {
     /// A task's prompt for an agent that takes none at start, and the
     /// client to tell: sent at the agent's first prompt.
     pub prompt: Option<(String, u64)>,
+    /// The directory on this machine the pane's foreground process last
+    /// reported with OSC 7.
+    pub reported_directory: Option<String>,
 }
 
 #[derive(Debug)]

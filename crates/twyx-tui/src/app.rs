@@ -1286,7 +1286,7 @@ fn run(
                     }
                     Some(command) => {
                         let focused = follow.shown.and_then(|pane| panes.get(&pane));
-                        if let Some(request) = request(command, focused) {
+                        if let Some(request) = request(command, focused, daemon.hello.minor) {
                             let _ = daemon.outgoing.send(request);
                         }
                     }

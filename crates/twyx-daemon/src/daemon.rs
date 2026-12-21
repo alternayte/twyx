@@ -977,6 +977,13 @@ impl Daemon {
                 place,
                 history,
             } => self.new_pane(id, launch, cwd, place, history),
+            ToDaemon::NewPaneBeside {
+                pane,
+                launch,
+                cwd,
+                place,
+                history,
+            } => self.new_pane_beside(id, PaneId::from_raw(pane), launch, cwd, place, history),
             ToDaemon::PurgeHistory => {
                 // Running holders write a new history from their next
                 // checkpoint.

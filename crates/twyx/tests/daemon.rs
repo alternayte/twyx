@@ -1806,3 +1806,65 @@ fn the_wheel_and_keys_for_a_pane_in_another_tab_reach_nothing() {
     first.wait_for_text(hidden, "z");
     assert!(!first.text(hidden).contains('y'), "{}", first.text(hidden));
 }
+
+/// The tab whose layout shows a pane, as the client last heard.
+fn tab_of(client: &Client, pane: u64) -> Option<u64> {
+    client.workspace.as_ref()?.tabs.iter().find_map(|tab| {
+        tab.layout
+            .leaves()
+            .iter()
+            .any(|leaf| leaf.terminal().map(|shown| shown.raw()) == Some(pane))
+            .then_some(tab.tab)
+    })
+}
+
+/// Waits for a pane the client did not know of, and gives it.
+fn wait_for_new_pane(client: &mut Client, known: &[u64]) -> u64 {
+    let mut created = None;
+    client.wait_until("a new pane", |c| {
+        created = c.panes.keys().copied().find(|pane| !known.contains(pane));
+        created.is_some()
+    });
+    created.expect("a pane")
+}
+
+#[test]
+fn a_split_and_a_new_tab_start_where_the_focused_shell_is_now() {
+    let mut sandbox = Sandbox::new("splitdir");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("went-deeper");
+    std::fs::create_dir_all(&dir).expect("create the directory");
+    let shell = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        Launch::Shell,
+        Place::Split(Axis::Row),
+    );
+    client.type_text(&format!("cd '{}'; echo moved-on\r", dir.display()));
+    client.wait_for_text(shell, "\nmoved-on");
+    let focused = client.panes[&shell].clone();
+    assert_eq!(focused.cwd, sandbox.cwd(), "the pane started at the root");
+
+    for command in [
+        twyx_core::keys::Command::SplitDown,
+        twyx_core::keys::Command::NewTab,
+    ] {
+        let known: Vec<u64> = client.panes.keys().copied().collect();
+        let request = twyx_protocol::client::request(command, Some(&focused), client.hello.minor)
+            .expect("a request");
+        assert!(
+            matches!(request, ToDaemon::NewPaneBeside { .. }),
+            "{request:?}"
+        );
+        client.send(&request).expect("ask for a pane");
+        let new = wait_for_new_pane(&mut client, &known);
+        client.wait_until("the new pane's focus", |c| {
+            c.tab == tab_of(c, new) && c.tab.is_some()
+        });
+        client.type_text("basename \"$(pwd)\" | tr a-z A-Z\r");
+        client.wait_for_text(new, "WENT-DEEPER");
+        focus_pane(&mut client, shell);
+        client.wait_until("the shell's tab", |c| c.tab == tab_of(c, shell));
+    }
+}
