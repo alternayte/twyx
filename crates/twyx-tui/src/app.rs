@@ -644,6 +644,15 @@ fn run(
                         workspaces.message = Some(crate::clipboard::copied_note(&text));
                     }
                 }
+                // What a modifier-click found in the line the holder gave.
+                FromDaemon::LineAt { pane, text, at } => {
+                    if let Some(target) = twyx_core::links::find(&text, at as usize)
+                        && let Some(note) =
+                            open_target(screen, &daemon, pane, target, native_clipboard)?
+                    {
+                        workspaces.message = Some(note);
+                    }
+                }
                 FromDaemon::Review(info) => reviews.answer(info),
                 FromDaemon::Document(text) => documents.answer(text),
                 FromDaemon::Notes { worktree, notes } => {
@@ -675,7 +684,6 @@ fn run(
                     views.remove(&pane);
                 }
                 FromDaemon::Welcome(_)
-                | FromDaemon::LineAt { .. }
                 | FromDaemon::Opened { .. }
                 | FromDaemon::Switched { .. }
                 | FromDaemon::Recipes(_)
@@ -1379,6 +1387,13 @@ fn run(
                             copy(screen, &text, native_clipboard)?;
                             workspaces.message = Some(crate::clipboard::copied_note(&text));
                         }
+                        Action::Open { pane, target } => {
+                            if let Some(note) =
+                                open_target(screen, &daemon, pane, target, native_clipboard)?
+                            {
+                                workspaces.message = Some(note);
+                            }
+                        }
                     }
                 }
             }
@@ -1444,25 +1459,56 @@ fn working_directory() -> String {
 /// Opens an address the reader agreed to in this machine's browser; over
 /// SSH, or without an opener, puts it on the outer terminal's clipboard.
 fn browse(screen: &mut Screen, address: &str) -> Result<String> {
-    if std::env::var_os("SSH_CONNECTION").is_none() {
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        if let Ok(mut child) = std::process::Command::new(opener)
-            .arg(address)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            std::thread::spawn(move || child.wait());
+    if !crate::clipboard::over_ssh(|name| std::env::var_os(name)) {
+        let program = crate::opener::program(cfg!(target_os = "macos"));
+        if crate::opener::spawn(program, address) {
             return Ok(format!("opened {address}"));
         }
     }
     screen.write(&crate::clipboard::osc52(address))?;
     Ok(format!("copied {address}"))
+}
+
+/// Opens what a modifier-click found: a URL with this machine's opener,
+/// or on the clipboard over SSH; a path in the editor of the pane's
+/// workspace, through the daemon, found from where the pane is (client
+/// protocol minor 20), or from the workspace's directory with an older
+/// daemon. Returns what the status bar says.
+fn open_target(
+    screen: &mut Screen,
+    daemon: &client::Parts,
+    pane: u64,
+    target: twyx_core::links::Target,
+    native: bool,
+) -> Result<Option<String>> {
+    use crate::opener::UrlAction;
+    use twyx_core::links::Target;
+    let url = match target {
+        Target::Path { path, line, .. } => {
+            let request = if daemon.hello.minor >= 20 {
+                ToDaemon::OpenPathFrom { pane, path, line }
+            } else {
+                ToDaemon::OpenInEditor { path, line }
+            };
+            let _ = daemon.outgoing.send(request);
+            return Ok(None);
+        }
+        Target::Url(url) => url,
+    };
+    let action = crate::opener::url_action(
+        &url,
+        |name| std::env::var_os(name),
+        cfg!(target_os = "macos"),
+    );
+    let why = match action {
+        UrlAction::Open(program) if crate::opener::spawn(program, &url) => {
+            return Ok(Some(format!("opened {url}")));
+        }
+        UrlAction::Open(program) => format!("no {program} to open it with"),
+        UrlAction::Copy(why) => why.to_owned(),
+    };
+    copy(screen, &url, native)?;
+    Ok(Some(format!("copied {url}: {why}")))
 }
 
 /// Puts text on the clipboard: through the outer terminal, and on this

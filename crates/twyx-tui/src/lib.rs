@@ -12,6 +12,7 @@ pub mod emitter;
 pub mod input;
 pub mod mouse;
 pub mod notify;
+pub mod opener;
 pub mod overlay;
 pub mod probe;
 pub mod reader;

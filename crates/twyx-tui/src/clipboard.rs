@@ -18,6 +18,13 @@ pub fn osc52(text: &str) -> String {
     format!("\x1b]52;c;{encoded}\x1b\\")
 }
 
+/// Whether the client runs over SSH, so the display, the clipboard and
+/// the browser the user sees are another machine's.
+pub fn over_ssh(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    let set = |name: &str| var(name).is_some_and(|value| !value.is_empty());
+    set("SSH_CONNECTION") || set("SSH_TTY")
+}
+
 /// The tools that copy on this machine, in the order to try them, from
 /// the client's environment; none over SSH, where the display is another
 /// machine's.
@@ -26,7 +33,7 @@ pub fn tools(
     macos: bool,
 ) -> Vec<(&'static str, &'static [&'static str])> {
     let set = |name: &str| var(name).is_some_and(|value| !value.is_empty());
-    if set("SSH_CONNECTION") || set("SSH_TTY") {
+    if over_ssh(&var) {
         return Vec::new();
     }
     if macos {
