@@ -18,6 +18,7 @@ pub mod markdown;
 pub mod palette;
 pub mod pane;
 pub mod paths;
+pub mod quote;
 pub mod recipe;
 pub mod runs;
 pub mod select;
