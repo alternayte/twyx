@@ -2,8 +2,9 @@
 //! key sheet.
 //!
 //! Every colour and glyph comes from the theme tokens in `twyx_core::theme`.
-//! Only the active tab chip and the sidebar's selection bar fill a
-//! background, besides a sheet twyx paints itself.
+//! Only the active tab chip, the sidebar's selection bar and a value
+//! selected in a text field fill a background, besides a sheet twyx paints
+//! itself.
 
 pub mod bars;
 pub mod dialog;

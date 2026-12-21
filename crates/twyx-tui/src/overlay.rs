@@ -2,7 +2,7 @@
 //! the workspace switcher, the key sheet, the prompts and the confirmations.
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::widgets::Widget;
 use twyx_core::keys::{Chord, Key};
 
@@ -13,9 +13,9 @@ use twyx_protocol::lists::{self, CheckKey, InboxKey};
 pub use twyx_protocol::palette::Choice;
 use twyx_protocol::palette::{self, Pick, Picker};
 
-use crate::chrome::dialog::Dialog as DialogBox;
+use crate::chrome::dialog::{Dialog as DialogBox, FieldLine};
 use crate::chrome::keys::KeySheet;
-use crate::chrome::palette::{Entry, Palette};
+use crate::chrome::palette::{Entry, Palette, Query};
 use crate::compositor::Scene;
 
 /// What one key in an overlay comes to.
@@ -168,7 +168,9 @@ impl Overlay {
         }
     }
 
-    pub fn render(&self, scene: &Scene<'_>, area: Rect, buf: &mut Buffer) {
+    /// Draws the overlay, and says where the cursor of the text field
+    /// being typed in is, if there is one.
+    pub fn render(&self, scene: &Scene<'_>, area: Rect, buf: &mut Buffer) -> Option<Position> {
         match self {
             Overlay::Picker(picker) => {
                 let entries = entries(scene, picker.scope);
@@ -202,11 +204,11 @@ impl Overlay {
                 Palette {
                     pen: scene.pen,
                     title: picker.scope.title(),
-                    query: picker.query.as_str(),
+                    query: Query::Field(&picker.query),
                     entries: &shown[skip.min(shown.len())..],
                     selected: selected - skip.min(selected),
                 }
-                .render(area, buf);
+                .draw(area, buf)
             }
             Overlay::Find(finder) => {
                 let lines: Vec<(String, String)> = finder
@@ -246,11 +248,11 @@ impl Overlay {
                 Palette {
                     pen: scene.pen,
                     title: "find in files",
-                    query: finder.query.as_str(),
+                    query: Query::Field(&finder.query),
                     entries: &entries[skip.min(entries.len())..],
                     selected: selected - skip.min(selected),
                 }
-                .render(area, buf);
+                .draw(area, buf)
             }
             Overlay::Inbox { selected } => {
                 let now = lists::now_ms();
@@ -285,11 +287,11 @@ impl Overlay {
                 Palette {
                     pen: scene.pen,
                     title: "inbox",
-                    query: lists::INBOX_KEYS,
+                    query: Query::Hint(lists::INBOX_KEYS),
                     entries: &entries[skip.min(entries.len())..],
                     selected: selected - skip.min(selected),
                 }
-                .render(area, buf);
+                .draw(area, buf)
             }
             Overlay::Checks { worktree, selected } => {
                 let now = lists::now_ms();
@@ -329,26 +331,29 @@ impl Overlay {
                 Palette {
                     pen: scene.pen,
                     title: "checks",
-                    query,
+                    query: Query::Hint(query),
                     entries: &entries[skip.min(entries.len())..],
                     selected: selected - skip.min(selected),
                 }
+                .draw(area, buf)
+            }
+            Overlay::Keys { scroll } => {
+                KeySheet {
+                    pen: scene.pen,
+                    sections: &scene.keymap.sheet(),
+                    scroll: *scroll,
+                }
                 .render(area, buf);
+                None
             }
-            Overlay::Keys { scroll } => KeySheet {
-                pen: scene.pen,
-                sections: &scene.keymap.sheet(),
-                scroll: *scroll,
-            }
-            .render(area, buf),
             Overlay::Dialog(Dialog::Prompt { title, text, .. }) => Palette {
                 pen: scene.pen,
                 title,
-                query: text.as_str(),
+                query: Query::Field(text),
                 entries: &[],
                 selected: 0,
             }
-            .render(area, buf),
+            .draw(area, buf),
             Overlay::Dialog(Dialog::Form {
                 title,
                 fields,
@@ -362,13 +367,17 @@ impl Overlay {
                     .unwrap_or(0);
                 let mut lines: Vec<String> =
                     purpose.hint().into_iter().map(str::to_owned).collect();
+                let field = fields.get(*at).map(|(_, value)| FieldLine {
+                    line: lines.len() + *at,
+                    field: value,
+                });
+                // The field being typed in draws itself after its label.
                 lines.extend(fields.iter().enumerate().map(|(number, (label, value))| {
-                    let (marker, cursor) = if number == *at {
-                        ("›", "▏")
+                    if number == *at {
+                        format!("› {label:width$}  ")
                     } else {
-                        (" ", "")
-                    };
-                    format!("{marker} {label:width$}  {}{cursor}", value.as_str())
+                        format!("  {label:width$}  {}", value.as_str())
+                    }
                 }));
                 let keys = vec![
                     ("tab".to_owned(), "next".to_owned()),
@@ -380,8 +389,9 @@ impl Overlay {
                     title,
                     lines: &lines,
                     keys: &keys,
+                    field,
                 }
-                .render(area, buf);
+                .draw(area, buf)
             }
             Overlay::Dialog(Dialog::Confirm {
                 title, lines, keys, ..
@@ -396,8 +406,10 @@ impl Overlay {
                     title,
                     lines,
                     keys: &keys,
+                    field: None,
                 }
                 .render(area, buf);
+                None
             }
         }
     }

@@ -2,9 +2,10 @@
 //! one rule, and the entries.
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::widgets::Widget;
 use twyx_core::theme::{Face, RULES, SPACE};
+use twyx_protocol::field::Field;
 
 use super::Pen;
 use super::bars::put;
@@ -19,12 +20,21 @@ pub struct Entry<'a> {
     pub matched: &'a [usize],
 }
 
+/// What the top line of the palette shows.
+#[derive(Debug, Clone, Copy)]
+pub enum Query<'a> {
+    /// A text field, with the cursor in it.
+    Field(&'a Field),
+    /// Text to read, such as a list's keys.
+    Hint(&'a str),
+}
+
 #[derive(Debug)]
 pub struct Palette<'a> {
     pub pen: &'a Pen,
     /// The name on the top rule: what the palette is for.
     pub title: &'a str,
-    pub query: &'a str,
+    pub query: Query<'a>,
     pub entries: &'a [Entry<'a>],
     pub selected: usize,
 }
@@ -54,9 +64,16 @@ impl Palette<'_> {
 
 impl Widget for Palette<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.draw(area, buf);
+    }
+}
+
+impl Palette<'_> {
+    /// Draws the palette, and says where the cursor of its text field is.
+    pub fn draw(self, area: Rect, buf: &mut Buffer) -> Option<Position> {
         let outer = self.place(area);
         if outer.width < 8 || outer.height < 3 {
-            return;
+            return None;
         }
         let pen = self.pen;
         let kind = pen.theme.type_;
@@ -81,10 +98,23 @@ impl Widget for Palette<'_> {
         let right = outer.right() - 1 - SPACE.pad;
         let y = outer.y + 1;
         let x = put(buf, left, y, right, "› ", pen.accent());
-        put(buf, x, y, right, self.query, pen.face(kind.label));
+        let cursor = match self.query {
+            Query::Hint(text) => {
+                put(buf, x, y, right, text, pen.face(kind.label));
+                None
+            }
+            Query::Field(field) => draw_field(
+                pen,
+                buf,
+                Position::new(x, y),
+                right,
+                field,
+                pen.face(kind.label),
+            ),
+        };
 
         if self.entries.is_empty() || outer.height < 4 {
-            return;
+            return cursor;
         }
         let rule = outer.y + 2;
         buf[(outer.x, rule)]
@@ -130,5 +160,30 @@ impl Widget for Palette<'_> {
                 );
             }
         }
+        cursor
     }
+}
+
+/// Draws the part of `field` that fits from `at` to `limit`, a selected
+/// value on the selection's colour, and gives the cell of its cursor.
+pub(crate) fn draw_field(
+    pen: &Pen,
+    buf: &mut Buffer,
+    at: Position,
+    limit: u16,
+    field: &Field,
+    style: ratatui::style::Style,
+) -> Option<Position> {
+    let room = limit.checked_sub(at.x).filter(|room| *room > 0)?;
+    let view = field.view(usize::from(room), |text| {
+        ratatui::text::Span::raw(text).width()
+    });
+    let style = if view.selected {
+        style.bg(pen.rgb(pen.theme.selection))
+    } else {
+        style
+    };
+    put(buf, at.x, at.y, limit, view.shown, style);
+    let col = at.x.saturating_add(u16::try_from(view.cursor).ok()?);
+    (col < limit).then_some(Position::new(col, at.y))
 }

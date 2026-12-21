@@ -177,14 +177,24 @@ impl Field {
 
     /// What shows in `room` cells, as `width` measures text: from the
     /// start, unless the cursor would fall past the last cell; then from
-    /// as far on as keeps the cursor on the last cell.
+    /// as far on as keeps the cursor on the last cell. What is past the
+    /// room is cut, never half a character.
     pub fn view(&self, room: usize, width: impl Fn(&str) -> usize) -> FieldView<'_> {
+        let room = room.max(1);
         let mut start = 0;
-        while start < self.cursor && width(&self.text[start..self.cursor]) >= room.max(1) {
+        while start < self.cursor && width(&self.text[start..self.cursor]) >= room {
             start = self.next(start);
         }
+        let mut end = self.cursor;
+        while end < self.text.len() {
+            let next = self.next(end);
+            if width(&self.text[start..next]) > room {
+                break;
+            }
+            end = next;
+        }
         FieldView {
-            shown: &self.text[start..],
+            shown: &self.text[start..end],
             cursor: width(&self.text[start..self.cursor]),
             selected: self.selected,
         }
@@ -543,11 +553,17 @@ mod tests {
         );
         let view = field.view(10, cells);
         assert_eq!((view.shown, view.cursor), ("abcdef", 6));
+        let start = at("|abcdef");
+        let view = start.view(4, cells);
+        assert_eq!((view.shown, view.cursor), ("abcd", 0), "the rest is cut");
+        let wide = at("|a漢字");
+        let view = wide.view(4, cells);
+        assert_eq!(view.shown, "a漢", "never half a wide character");
         let middle = at("ab|cdef");
         let view = middle.view(4, cells);
         assert_eq!(
             (view.shown, view.cursor),
-            ("abcdef", 2),
+            ("abcd", 2),
             "from the start while it fits"
         );
         let wide = Field::with("漢字漢字");

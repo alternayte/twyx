@@ -18,7 +18,7 @@ use twyx_core::theme::{AgentState, SPACE};
 use twyx_protocol::client::{
     InboxItem, Launch, Overview, PaneInfo, PaneState, TabInfo, WorkspaceInfo,
 };
-use twyx_protocol::grid::{Attrs, Cell, Colour, Cursor, Underline};
+use twyx_protocol::grid::{Attrs, Cell, Colour, Cursor, CursorShape, Underline};
 use twyx_protocol::sidebar::Row;
 use twyx_protocol::view::View;
 
@@ -345,9 +345,17 @@ impl<'a> Scene<'a> {
         let mut cursor = self.cursor(&placed, panes_area);
         if let Some(overlay) = self.overlay {
             let mut layer = sentinel(screen);
-            overlay.render(self, panes_area, &mut layer);
+            // The cursor shows in the text field being typed in, where an
+            // input method puts its window.
+            cursor = overlay
+                .render(self, panes_area, &mut layer)
+                .map(|at| Cursor {
+                    col: at.x,
+                    row: at.y,
+                    shape: CursorShape::Beam,
+                    visible: true,
+                });
             overlay_cells(&mut grid, &layer);
-            cursor = None;
         }
 
         grid.links = links.targets;
@@ -828,6 +836,7 @@ mod tests {
         titles: [&'static str; 2],
         views: [View; 2],
         mode: Mode,
+        overlay: Option<Overlay>,
     }
 
     impl Default for Two {
@@ -838,6 +847,7 @@ mod tests {
                 titles: ["", ""],
                 views: [view(&["left", "wide"], 8, 2), view(&["right"], 8, 2)],
                 mode: Mode::Normal,
+                overlay: None,
             }
         }
     }
@@ -887,7 +897,7 @@ mod tests {
                 views: &views,
                 keymap: &keymap,
                 selection: None,
-                overlay: None,
+                overlay: self.overlay.as_ref(),
                 notice: None,
                 overview: None,
                 inbox: &[],
@@ -1055,6 +1065,93 @@ mod tests {
             "{:?}",
             rows[4]
         );
+    }
+
+    #[test]
+    fn the_cursor_shows_in_the_text_field_of_an_overlay() {
+        use twyx_core::keys::{Chord, Key};
+        use twyx_protocol::dialog::{Dialog, Purpose};
+        use twyx_protocol::field::Field;
+        let compose = |overlay: &Overlay| {
+            Two {
+                overlay: Some(overlay.clone()),
+                ..Two::default()
+            }
+            .compose(60, 12, 60, 1)
+        };
+        // The cell before the cursor, and the cursor.
+        let at = |grid: &Grid| {
+            let cursor = grid.cursor.expect("a cursor in the field");
+            let row = &grid.cells[usize::from(cursor.row)];
+            (row[usize::from(cursor.col) - 1].clone(), cursor)
+        };
+        let paper = compose(&Overlay::palette()).cells[0][0].bg;
+
+        let mut rename = Overlay::Dialog(Dialog::Prompt {
+            title: "rename tab".to_owned(),
+            text: Field::filled("名前 x"),
+            purpose: Purpose::RenameTab { tab: 7 },
+        });
+        let grid = compose(&rename);
+        let (before, cursor) = at(&grid);
+        assert_eq!(before.text, "x");
+        assert_eq!(cursor.shape, CursorShape::Beam);
+        assert!(cursor.visible);
+        assert_ne!(before.bg, paper, "the name filled in shows selected");
+        let end = cursor.col;
+
+        if let Overlay::Dialog(dialog) = &mut rename {
+            dialog.key(Chord::plain(Key::Left));
+            dialog.key(Chord::plain(Key::Left));
+        }
+        let grid = compose(&rename);
+        let (before, cursor) = at(&grid);
+        assert_eq!(
+            (before.text.as_str(), cursor.col),
+            ("", end - 2),
+            "after the spacer of a wide character"
+        );
+        let row = &grid.cells[usize::from(cursor.row)];
+        assert_eq!(row[usize::from(cursor.col) - 2].text, "前");
+        assert_eq!(before.bg, paper, "a cursor key keeps the name, unselected");
+
+        // A line longer than the palette keeps the cursor in it.
+        let long = Overlay::Dialog(Dialog::Prompt {
+            title: "commit message".to_owned(),
+            text: Field::with("y".repeat(200)),
+            purpose: Purpose::Commit { worktree: 1 },
+        });
+        let grid = compose(&long);
+        let (before, cursor) = at(&grid);
+        assert_eq!(before.text, "y");
+        assert!(cursor.col < 58, "inside the frame: {}", cursor.col);
+
+        // The palette's query, and the field of a form being typed in.
+        let mut palette = Overlay::palette();
+        if let Overlay::Picker(picker) = &mut palette {
+            picker.query = Field::with("spl");
+        }
+        assert_eq!(at(&compose(&palette)).0.text, "l");
+        let form = Overlay::Dialog(Dialog::Form {
+            title: "pull request".to_owned(),
+            fields: vec![
+                ("title".to_owned(), Field::with("fix")),
+                ("body".to_owned(), Field::with("more")),
+            ],
+            at: 1,
+            purpose: Purpose::PullRequest { worktree: 1 },
+        });
+        let grid = compose(&form);
+        let (before, cursor) = at(&grid);
+        assert_eq!(before.text, "e");
+        let row: String = grid.cells[usize::from(cursor.row)]
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert!(row.contains("› body   more"), "{row:?}");
+
+        // A list with no text field shows no cursor, nor does the pane's.
+        assert_eq!(compose(&Overlay::Inbox { selected: 0 }).cursor, None);
     }
 
     #[test]
