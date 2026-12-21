@@ -98,7 +98,7 @@ impl Daemon {
     ) {
         self.reload_config();
         let history = history && self.config.history;
-        if argv(&launch).is_none() {
+        if argv(&launch, None).is_none() {
             self.refuse(id, "a pane needs a command".to_owned());
             return;
         }
@@ -264,7 +264,16 @@ impl Daemon {
         record: Pane,
         after: Option<PathBuf>,
     ) -> anyhow::Result<()> {
-        let argv = argv(&record.launch).context("a pane needs a command")?;
+        let shell = self.config.shell.clone();
+        let argv = argv(&record.launch, shell.as_deref()).context("a pane needs a command")?;
+        // A configured shell is the pane's `SHELL` too, for the programs
+        // that start a shell of their own.
+        let mut env = record.env.clone();
+        if record.launch == Launch::Shell
+            && let Some(shell) = shell
+        {
+            env.push(("SHELL".to_owned(), shell));
+        }
         let (link, welcome) = holders::start(
             holders::Start {
                 binary: &self.holder_binary,
@@ -272,9 +281,10 @@ impl Daemon {
                 pane,
                 argv: &argv,
                 cwd: &record.cwd,
-                env: &record.env,
+                env: &env,
                 cols: record.cols,
                 rows: record.rows,
+                scrollback: self.config.scrollback_lines,
                 history: record.history.then(|| self.paths.pane_history(pane)),
                 after,
                 colours: self.colours_for(pane),
@@ -480,7 +490,7 @@ impl Daemon {
         let Some(entry) = self.panes.get(&old) else {
             return;
         };
-        if argv(&entry.launch).is_none() {
+        if argv(&entry.launch, None).is_none() {
             return;
         }
         let launch = entry.launch.clone();
@@ -524,6 +534,8 @@ impl Daemon {
         agent: crate::agents::PaneAgent,
         cwd: Option<String>,
     ) -> Option<(PaneId, u64, LeafId)> {
+        // A new shell or scrollback in the config applies to this pane.
+        self.reload_config();
         let entry = self.panes.get(&old)?;
         if entry.state == PaneState::Running {
             return None;
@@ -720,12 +732,14 @@ struct Target {
     focus: bool,
 }
 
-/// The command a pane runs. An adopted pane with no record cannot run again.
-pub(crate) fn argv(launch: &Launch) -> Option<Vec<String>> {
+/// The command a pane runs: a shell runs `shell`, the configured one, else
+/// `$SHELL`. An adopted pane with no record cannot run again.
+pub(crate) fn argv(launch: &Launch, shell: Option<&str>) -> Option<Vec<String>> {
     match launch {
-        Launch::Shell => Some(vec![
-            std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned()),
-        ]),
+        Launch::Shell => Some(vec![shell.map_or_else(
+            || std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned()),
+            str::to_owned,
+        )]),
         Launch::Command(argv) if !argv.is_empty() => Some(argv.clone()),
         Launch::Command(_) | Launch::Unknown => None,
     }
@@ -744,6 +758,23 @@ pub(crate) fn login_shell(launch: &Launch) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_pane_runs_the_configured_shell_else_the_users() {
+        assert_eq!(
+            argv(&Launch::Shell, Some("/usr/bin/fish")),
+            Some(vec!["/usr/bin/fish".to_owned()])
+        );
+        let users = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+        assert_eq!(argv(&Launch::Shell, None), Some(vec![users]));
+        // A command is not a shell.
+        let command = Launch::Command(vec!["htop".to_owned()]);
+        assert_eq!(
+            argv(&command, Some("/usr/bin/fish")),
+            Some(vec!["htop".to_owned()])
+        );
+        assert_eq!(argv(&Launch::Unknown, Some("/usr/bin/fish")), None);
+    }
 
     #[test]
     fn only_a_shell_on_macos_is_a_login_shell() {

@@ -132,6 +132,23 @@ A program on the alternate screen gets that many arrow keys a notch. A program t
 scroll-lines = 5
 ```
 
+## `[terminal]`
+
+Settings for new panes. A change applies to the next pane that starts, a pane that runs again included; a pane that runs keeps what it started with.
+
+| Key | Values | Default |
+|---|---|---|
+| `scrollback-lines` | the lines of history a pane keeps above its screen, from 0 to 100000 | `10000` |
+| `shell` | the shell a shell pane runs: a path, or a name on `PATH`, without arguments | `$SHELL` of the daemon |
+
+A pane needs about a kilobyte of memory for each line of scrollback, so 100000 lines take about 120 MiB a pane. A pane wider than about 150 columns keeps fewer lines than `scrollback-lines`, within the same memory. On macOS the shell starts as a login shell, the configured one too. A configured shell is the pane's `SHELL` as well.
+
+```toml
+[terminal]
+scrollback-lines = 50000
+shell = "/opt/homebrew/bin/fish"
+```
+
 ## A pane's environment
 
 A pane's process starts with the environment of the daemon, which has the environment of the `twyx` that started it, and these variables over it:
@@ -147,7 +164,7 @@ A pane's process starts with the environment of the daemon, which has the enviro
 
 A program in a pane runs in twyx, not in the terminal that started the daemon, so a pane does not inherit the variables by which a terminal, a multiplexer or an agent CLI names itself: `TERM_SESSION_ID`, `COLORFGBG`, `ITERM_SESSION_ID`, `ITERM_PROFILE`, `LC_TERMINAL`, `LC_TERMINAL_VERSION`, `KITTY_WINDOW_ID`, `KITTY_PID`, `KITTY_PUBLIC_KEY`, `KITTY_LISTEN_ON`, `KITTY_INSTALLATION_DIR`, `VTE_VERSION`, `GNOME_TERMINAL_SCREEN`, `GNOME_TERMINAL_SERVICE`, `TILIX_ID`, `TERMINATOR_UUID`, `WT_SESSION`, `WT_PROFILE_ID`, `TERMINAL_EMULATOR`, `XTERM_VERSION`, `TMUX`, `TMUX_PANE`, `STY`, `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_CHILD_SESSION`, `CODEX_THREAD_ID`, and every variable that starts with `GHOSTTY_`, `WEZTERM_`, `ALACRITTY_` or `KONSOLE_`. A recipe pane's `env` can still set any of them.
 
-On macOS, a shell pane starts your shell as a login shell, as Terminal.app, iTerm2 and Ghostty do, so `~/.zprofile` and `~/.bash_profile` run in each pane. On Linux it starts an interactive shell that is not a login shell, as most Linux terminals do.
+On macOS, a shell pane starts your shell, or the one [`[terminal] shell`](#terminal) names, as a login shell, as Terminal.app, iTerm2 and Ghostty do, so `~/.zprofile` and `~/.bash_profile` run in each pane. On Linux it starts an interactive shell that is not a login shell, as most Linux terminals do.
 
 On Linux with a systemd user manager, the daemon runs as a systemd unit, which starts with the user manager's environment. Of the `twyx` that started it, the daemon keeps `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, every `LC_` variable, `TZ`, `TMPDIR`, the `XDG_` directories, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`, `BROWSER`, `EDITOR`, `VISUAL`, `PAGER`, `TERMINFO_DIRS`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and the proxy variables, such as `https_proxy`. A proxy URL with a password in it stays out, as the values pass on a command line that other users can read. Set any other variable in your shell's startup file. The daemon keeps these values until it stops, so after you log in again, a new pane still has the `SSH_AUTH_SOCK` of the session that started the daemon; see [Over SSH](ssh.md#the-ssh-agent).
 
