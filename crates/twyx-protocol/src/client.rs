@@ -89,6 +89,11 @@ pub enum AgentEvent {
     Error,
     /// Only the native session reference, with no change of state.
     Session,
+    /// A tool ran, as a post-tool hook says. It means an approval the
+    /// agent waited for was granted, so it moves only a pane awaiting
+    /// approval to working; a late one, such as from a subagent or after
+    /// the turn ended, changes nothing. Since minor 19.
+    ToolFinished,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -69,6 +69,9 @@ pub(crate) struct Session {
     /// Whether the terminal source's last observation was a prompt mark,
     /// not a notification or the bell.
     prompt_mark: bool,
+    /// The state the integration last reported, which a key does not
+    /// clear.
+    reported: Option<AgentState>,
 }
 
 impl PaneAgent {
@@ -97,6 +100,7 @@ impl Session {
             reference: None,
             turn: Turn::default(),
             prompt_mark: false,
+            reported: None,
         };
         session.observe(Source::Process, AgentState::Unknown);
         session
@@ -123,6 +127,15 @@ impl Session {
         };
         self.info().state == AgentState::AwaitingPrompt
             && (at_prompt(Source::Integration) || (at_prompt(Source::Terminal) && self.prompt_mark))
+    }
+
+    /// Whether the agent waits for an approval: the pane shows it, or the
+    /// integration last reported it and a key, the answer, has since
+    /// cleared that report. A tool that ran after it was granted.
+    pub fn awaits_approval(&self) -> bool {
+        self.info().state == AgentState::AwaitingApproval
+            || (!self.observed.contains_key(&Source::Integration)
+                && self.reported == Some(AgentState::AwaitingApproval))
     }
 
     /// The row to write, if the session has one.
@@ -414,6 +427,21 @@ impl Daemon {
         let Some(entry) = self.panes.get_mut(&pane) else {
             return Err(format!("no pane {pane}"));
         };
+        // A tool that ran says nothing new of a session but that an
+        // approval was granted; it starts none and names none.
+        if event == AgentEvent::ToolFinished {
+            let granted = match entry.agent.session.as_mut() {
+                Some(session) if session.awaits_approval() => {
+                    session.reported = Some(AgentState::Working);
+                    true
+                }
+                _ => false,
+            };
+            if granted {
+                self.observe(pane, Source::Integration, Some(AgentState::Working));
+            }
+            return Ok(());
+        }
         let current = entry
             .agent
             .session
@@ -456,10 +484,11 @@ impl Daemon {
             AgentEvent::AwaitingPrompt | AgentEvent::TurnFinished | AgentEvent::Error => {
                 Some(AgentState::AwaitingPrompt)
             }
-            AgentEvent::Session => None,
+            AgentEvent::Session | AgentEvent::ToolFinished => None,
         };
         let before = session.info().state;
         if let Some(state) = state {
+            session.reported = Some(state);
             session.observe(Source::Integration, state);
         }
         let after = session.info().state;
@@ -512,5 +541,37 @@ mod tests {
 
         session.observed.remove(&Source::Integration);
         assert_eq!(session.info().state, AgentState::AwaitingApproval);
+    }
+
+    /// The integration reports a state as `notify` does, and a key clears
+    /// its report as `user_input` does.
+    fn report(session: &mut Session, state: AgentState) {
+        session.reported = Some(state);
+        session.observe(Source::Integration, state);
+    }
+
+    #[test]
+    fn only_an_approval_lets_a_tool_that_ran_mean_working() {
+        let mut session = Session::new("claude".to_owned(), None);
+        assert!(!session.awaits_approval(), "no session state yet");
+
+        report(&mut session, AgentState::AwaitingApproval);
+        assert!(session.awaits_approval());
+        // The user answers in the pane: the key clears the report.
+        session.observed.remove(&Source::Integration);
+        assert!(session.awaits_approval(), "the answer was the key");
+
+        for idle in [AgentState::AwaitingPrompt, AgentState::Working] {
+            report(&mut session, idle);
+            assert!(!session.awaits_approval(), "{idle:?}");
+            session.observed.remove(&Source::Integration);
+            assert!(!session.awaits_approval(), "{idle:?}, then a key");
+        }
+
+        // The screen alone can show the approval.
+        session.observe(Source::Screen, AgentState::AwaitingApproval);
+        assert!(session.awaits_approval());
+        session.observe(Source::Screen, AgentState::AwaitingPrompt);
+        assert!(!session.awaits_approval());
     }
 }

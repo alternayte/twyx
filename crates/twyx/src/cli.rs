@@ -232,6 +232,8 @@ enum NotifyEvent {
     Error,
     /// Only the session reference.
     Session,
+    /// A tool ran: working, if the agent waited for an approval.
+    ToolFinished,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -408,9 +410,18 @@ pub fn run() -> Result<()> {
             session,
             session_from_stdin,
         } => {
-            let session = match session_from_stdin {
+            let (session, hook) = match session_from_stdin {
                 Some(field) => from_stdin(&field)?,
-                None => session,
+                None => (session, None),
+            };
+            // Claude Code's post-tool hooks of integration version 2 and
+            // earlier report `working`; the hook's own event says what it
+            // means.
+            let event = match (event, hook.as_deref()) {
+                (NotifyEvent::Working, Some("PostToolUse" | "PostToolUseFailure")) => {
+                    NotifyEvent::ToolFinished
+                }
+                (event, _) => event,
             };
             notify(event, agent, session)
         }
@@ -786,8 +797,9 @@ fn notify(event: NotifyEvent, agent: Option<String>, session: Option<String>) ->
     let pane: PaneId = pane.parse().context("TWYX_PANE_ID")?;
     let socket =
         std::env::var_os("TWYX_SOCKET").context("not in a twyx pane: TWYX_SOCKET is not set")?;
+    let agents = Paths::discover()?.config.join("agents");
     if let Some(kind) = &agent {
-        let known = twyx_core::agent::names_in(&Paths::discover()?.config.join("agents"));
+        let known = twyx_core::agent::names_in(&agents);
         if !known.contains(kind) {
             bail!(
                 "{kind:?} is not an agent kind; the kinds are {}",
@@ -795,6 +807,7 @@ fn notify(event: NotifyEvent, agent: Option<String>, session: Option<String>) ->
             );
         }
     }
+    let mut connection = api::Client::connect(std::path::Path::new(&socket))?;
     let event = match event {
         NotifyEvent::Working => AgentEvent::Working,
         NotifyEvent::AwaitingApproval => AgentEvent::AwaitingApproval,
@@ -802,8 +815,10 @@ fn notify(event: NotifyEvent, agent: Option<String>, session: Option<String>) ->
         NotifyEvent::TurnFinished => AgentEvent::TurnFinished,
         NotifyEvent::Error => AgentEvent::Error,
         NotifyEvent::Session => AgentEvent::Session,
+        NotifyEvent::ToolFinished if connection.welcome.minor >= 1 => AgentEvent::ToolFinished,
+        // A daemon before API minor 1 knows only working.
+        NotifyEvent::ToolFinished => AgentEvent::Working,
     };
-    let mut connection = api::Client::connect(std::path::Path::new(&socket))?;
     connection.call(
         "notify",
         &api::Notify {
@@ -849,15 +864,19 @@ fn inbox(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// A string field of the JSON object on stdin.
-fn from_stdin(field: &str) -> Result<Option<String>> {
+/// A string field of the JSON object on stdin, and the hook event it is
+/// for, when a Claude Code hook names it.
+fn from_stdin(field: &str) -> Result<(Option<String>, Option<String>)> {
     let value: Value =
         serde_json::from_reader(std::io::stdin().lock()).context("read JSON from stdin")?;
-    Ok(value
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|reference| !reference.is_empty())
-        .map(str::to_owned))
+    let text = |field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    Ok((text(field), text("hook_event_name")))
 }
 
 fn agent(agent: Option<&AgentInfo>) -> String {

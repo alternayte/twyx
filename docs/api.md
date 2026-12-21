@@ -99,7 +99,7 @@ IDs come from earlier results: `open` and `overview` give workspace, project and
 | `check.run` | `worktree`, `name`, `wait` (bool) | `pane`; with `wait`, the finished run |
 | `check.cancel` | `worktree`, `name` | `null` |
 | `check.trust` | `worktree`, `hash` | the checks |
-| `notify` | `pane`, `agent`, `event` (`Working`, `AwaitingApproval`, `AwaitingPrompt`, `TurnFinished`, `Error`, `Session`), `session` | `null` |
+| `notify` | `pane`, `agent`, `event` (`Working`, `AwaitingApproval`, `AwaitingPrompt`, `TurnFinished`, `Error`, `Session`, and since minor 1 `ToolFinished`: working only if the agent awaited approval), `session` | `null` |
 | `history.purge` | | `null` |
 | `events.subscribe` | `kinds` (empty: all) | `null`; events follow |
 

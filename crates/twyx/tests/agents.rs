@@ -22,7 +22,8 @@ use support::{Client, Sandbox, new_pane_at, sh};
 
 /// A fake agent that answers each line it reads. `TWYX` is the binary its
 /// `notify` lines run. `hook-` lines report as a hook does, with the
-/// session on stdin.
+/// session on stdin. `posttool-` lines report an event, then a tool that
+/// ran, as Claude Code's post-tool hook of integration version 2 does.
 const FAKE_AGENT: &str = r#"#!/bin/sh
 [ "$1" = --resume ] && printf 'resumed %s\n' "$2"
 printf 'fake agent ready\n> '
@@ -34,6 +35,10 @@ while IFS= read -r line; do
     notify-*) "TWYX" notify "${line#notify-}" --agent fakeagent ;;
     hook-*) printf '{"session_id":"s-42"}' |
       "TWYX" notify "${line#hook-}" --agent fakeagent --session-from-stdin session_id ;;
+    posttool-*) "TWYX" notify "${line#posttool-}" --agent fakeagent
+      printf '{"session_id":"s-42","hook_event_name":"PostToolUse"}' |
+        "TWYX" notify working --agent fakeagent --session-from-stdin session_id
+      printf 'TOOL RAN\n' ;;
     quit) exit 0 ;;
   esac
   printf '> '
@@ -427,4 +432,49 @@ fn invariant_23_a_notification_never_fires_for_a_pane_in_view_in_a_focused_clien
         client.notices,
         vec![("fakeagent needs approval · default".to_owned(), true)]
     );
+}
+
+/// The pane's agent's state, source and session reference.
+fn reported(client: &Client, pane: u64) -> (AgentState, Source, Option<String>) {
+    let agent = client.panes[&pane]
+        .agent
+        .as_ref()
+        .expect("an agent session");
+    (agent.state, agent.source, agent.session.clone())
+}
+
+#[test]
+fn a_tool_that_ran_means_working_only_after_an_approval() {
+    let mut sandbox = Sandbox::new("aposttool");
+    let agent = install(&sandbox, "fakeagent", FAKE_RULES, FAKE_AGENT);
+    sandbox.start();
+    let mut client = sandbox.connect(60, 10);
+    let pane = start(&sandbox, &mut client, &agent);
+    wait_for_state(
+        &mut client,
+        pane,
+        AgentState::AwaitingPrompt,
+        Source::Screen,
+    );
+    client.type_text("hook-session\r");
+    client.wait_until("the session reference", |c| {
+        reported(c, pane).2.as_deref() == Some("s-42")
+    });
+
+    // A late post-tool hook after the turn ended, as from a subagent.
+    client.type_text("posttool-turn-finished\r");
+    client.wait_for_text(pane, "TOOL RAN");
+    assert_eq!(
+        reported(&client, pane),
+        (
+            AgentState::AwaitingPrompt,
+            Source::Integration,
+            Some("s-42".to_owned())
+        ),
+        "the finished turn stays finished"
+    );
+
+    // The tool ran because the user granted the approval.
+    client.type_text("posttool-awaiting-approval\r");
+    wait_for_state(&mut client, pane, AgentState::Working, Source::Integration);
 }
