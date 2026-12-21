@@ -62,7 +62,7 @@ IDs come from earlier results: `open` and `overview` give workspace, project and
 | `tab.select` | `tab` | `null`; the client that last had input shows the tab |
 | `pane.list` | | every pane, with its state and agent session |
 | `pane.new` | `cwd`, `argv` (empty: your shell), `place` (`right`, `down`, `stack`, `float`, `tab`), `history` (bool) | the new pane |
-| `pane.send` | `pane`, `text`, `paste` (bool), `keys` (names such as `enter`, `ctrl-c`) | `null` |
+| `pane.send` | `pane`, `text`, `paste` (bool: the text as one paste, whose control characters but tab and line ends become spaces), `keys` (names such as `enter`, `ctrl-c`) | `null` |
 | `pane.focus` | `pane` | `null`; a pane without a leaf gets a tab |
 | `pane.kill` | `pane` | `null` |
 | `worktree.new` | `project`, `branch`, `start` | `worktree`, `workspace`, `setup` |

@@ -87,6 +87,22 @@ impl Mouse {
         }
     }
 
+    /// Takes one event, as [`Mouse::handle`] does, and says too whether it
+    /// changed what the client draws itself. A press, a release or the
+    /// wheel always may. Motion, with a button held or none, changes only a
+    /// selection: what it sends to a pane or the daemon is drawn when their
+    /// answer comes, so the pointer crossing the screen draws nothing.
+    pub fn take(&mut self, scene: &Scene<'_>, mouse: MouseEvent) -> (Vec<Action>, bool) {
+        let before = self.selection();
+        let actions = self.handle(scene, mouse);
+        let changed = !is_motion(mouse.kind)
+            || self.selection() != before
+            || actions
+                .iter()
+                .any(|action| matches!(action, Action::OpenCopy));
+        (actions, changed)
+    }
+
     pub fn handle(&mut self, scene: &Scene<'_>, mouse: MouseEvent) -> Vec<Action> {
         let at = (mouse.column, mouse.row);
         match mouse.kind {
@@ -369,6 +385,11 @@ impl Mouse {
     }
 }
 
+/// Whether the pointer moved, with a button held or none.
+pub fn is_motion(kind: MouseEventKind) -> bool {
+    matches!(kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+}
+
 fn wants_mouse(scene: &Scene<'_>, pane: u64) -> bool {
     scene
         .views
@@ -466,6 +487,17 @@ mod tests {
         }
 
         fn mouse(&self, mouse: &Mouse, kind: MouseEventKind, column: u16) -> Vec<Action> {
+            let mut mouse_state = Mouse::new(mouse.notch, mouse.targets);
+            self.take(&mut mouse_state, kind, column).0
+        }
+
+        /// One event to `mouse`, which keeps its drag, on row 2.
+        fn take(
+            &self,
+            mouse: &mut Mouse,
+            kind: MouseEventKind,
+            column: u16,
+        ) -> (Vec<Action>, bool) {
             let leaf = |n: u64| Leaf::pane(LeafId(n), PaneId::from_raw(n));
             let mut layout = Layout::default();
             layout.split(None, leaf(1), Axis::Row);
@@ -526,8 +558,7 @@ mod tests {
                 files_error: None,
                 sidebar: None,
             };
-            let mut mouse_state = Mouse::new(mouse.notch, mouse.targets);
-            mouse_state.handle(
+            mouse.take(
                 &scene,
                 MouseEvent {
                     kind,
@@ -724,6 +755,57 @@ mod tests {
             ]
         );
         assert_eq!(two.wheel(&old, false, RIGHT), []);
+    }
+
+    #[test]
+    fn motion_draws_nothing_unless_it_moves_a_selection() {
+        let mut two = Two::new(shell());
+        let mut mouse = Mouse::default();
+        // The pointer crossing panes that did not ask for the mouse: sent
+        // to the focused pane, whose holder drops it, and nothing to draw.
+        let (_, changed) = two.take(&mut mouse, MouseEventKind::Moved, LEFT);
+        assert!(!changed);
+        let (_, changed) = two.take(&mut mouse, MouseEventKind::Moved, RIGHT);
+        assert!(!changed);
+
+        // A program that asked for every motion still gets it, and that
+        // alone draws nothing: its answer arrives as a frame.
+        two.views[1].modes.mouse = MouseMode::Motion;
+        let (sent, changed) = two.take(&mut mouse, MouseEventKind::Moved, RIGHT);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Action::Send(ToDaemon::Input(InputEvent::Mouse(
+                    twyx_protocol::input::MouseEvent {
+                        action: MouseAction::Motion,
+                        button: Button::None,
+                        col: 2,
+                        ..
+                    }
+                )))]
+            ),
+            "{sent:?}"
+        );
+        assert!(!changed);
+        // So does a drag the program took.
+        let (_, changed) = two.take(&mut mouse, MouseEventKind::Down(MouseButton::Left), RIGHT);
+        assert!(changed, "a press may change what is drawn");
+        let (sent, changed) = two.take(&mut mouse, MouseEventKind::Drag(MouseButton::Left), 15);
+        assert!(matches!(
+            sent.as_slice(),
+            [Action::Send(ToDaemon::Input(_))]
+        ));
+        assert!(!changed);
+        two.take(&mut mouse, MouseEventKind::Up(MouseButton::Left), 15);
+
+        // A drag that selects text draws the selection as it grows, and
+        // not again while it stays the same.
+        two.views[1].modes.mouse = MouseMode::Off;
+        two.take(&mut mouse, MouseEventKind::Down(MouseButton::Left), RIGHT);
+        let (_, changed) = two.take(&mut mouse, MouseEventKind::Drag(MouseButton::Left), 16);
+        assert!(changed);
+        let (_, changed) = two.take(&mut mouse, MouseEventKind::Drag(MouseButton::Left), 16);
+        assert!(!changed);
     }
 
     #[test]

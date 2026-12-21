@@ -67,19 +67,35 @@ pub struct KeyEvent {
 impl KeyEvent {
     /// The key as the keymap sees it. A shifted character becomes its own
     /// key: on a US layout, shift with `\` is `|`. Releases have none.
+    ///
+    /// A Ctrl or Alt chord on a key outside ASCII is the key the base
+    /// layout has there, when the terminal said: ctrl with `ф` on a Russian
+    /// layout is `ctrl-a`, the control byte a legacy terminal sends for it,
+    /// so the prefix and the modes work on any layout. And `ctrl-[` is
+    /// Escape, as it is in a legacy terminal, so it leaves a mode or a
+    /// dialog in every terminal. The pane still gets the key as it came.
     pub fn chord(&self) -> Option<Chord> {
         if self.kind == KeyKind::Release {
             return None;
         }
+        let ctrl = self.mods.contains(Modifiers::CTRL);
+        let alt = self.mods.contains(Modifiers::ALT);
         let mut shift = self.mods.contains(Modifiers::SHIFT);
         let key = match self.code {
             KeyCode::Char(ch) => {
-                let ch = match (shift, self.shifted) {
-                    (true, Some(shifted)) => shifted,
-                    (true, None) if ch.is_ascii_lowercase() => ch.to_ascii_uppercase(),
+                let base = self
+                    .base
+                    .filter(|base| (ctrl || alt) && !ch.is_ascii() && base.is_ascii_graphic());
+                let ch = match (shift, self.shifted, base) {
+                    // The base layout's shifted keys are not known past its
+                    // letters: shift stays on any other base key.
+                    (true, _, Some(base)) if base.is_ascii_lowercase() => base.to_ascii_uppercase(),
+                    (_, _, Some(base)) => base,
+                    (true, Some(shifted), None) => shifted,
+                    (true, None, None) if ch.is_ascii_lowercase() => ch.to_ascii_uppercase(),
                     _ => ch,
                 };
-                if ch != ' ' {
+                if ch != ' ' && (base.is_none() || ch.is_ascii_alphabetic()) {
                     shift = false;
                 }
                 Key::Char(ch)
@@ -101,12 +117,13 @@ impl KeyEvent {
             KeyCode::F(number) => Key::F(number),
             KeyCode::Unidentified => return None,
         };
-        Some(Chord {
+        let chord = Chord {
             key,
-            ctrl: self.mods.contains(Modifiers::CTRL),
-            alt: self.mods.contains(Modifiers::ALT),
+            ctrl,
+            alt,
             shift,
-        })
+        };
+        Some(chord.as_taken())
     }
 
     pub fn press(code: KeyCode, mods: Modifiers) -> Self {
@@ -164,4 +181,77 @@ pub enum InputEvent {
     /// Text pasted as one unit.
     Paste(String),
     Focus(bool),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode, mods: Modifiers, base: Option<char>) -> KeyEvent {
+        KeyEvent {
+            base,
+            ..KeyEvent::press(code, mods)
+        }
+    }
+
+    #[test]
+    fn a_chord_on_another_layout_is_its_base_layout_key() {
+        let ef = KeyCode::Char('ф');
+        assert_eq!(
+            key(ef, Modifiers::CTRL, Some('a')).chord(),
+            Some(Chord::ctrl(Key::Char('a')))
+        );
+        assert_eq!(
+            key(ef, Modifiers::ALT, Some('a')).chord(),
+            Some(Chord {
+                alt: true,
+                ..Chord::plain(Key::Char('a'))
+            })
+        );
+        // With shift, a letter's capital, as on the base layout.
+        assert_eq!(
+            key(
+                KeyCode::Char('Ф'),
+                Modifiers::CTRL | Modifiers::SHIFT,
+                Some('a')
+            )
+            .chord(),
+            Some(Chord::ctrl(Key::Char('A')))
+        );
+        // Typing with no Ctrl or Alt is the layout's own character.
+        assert_eq!(
+            key(ef, Modifiers::empty(), Some('a')).chord(),
+            Some(Chord::plain(Key::Char('ф')))
+        );
+        // A terminal that does not say the base key: the key as it came.
+        assert_eq!(
+            key(ef, Modifiers::CTRL, None).chord(),
+            Some(Chord::ctrl(Key::Char('ф')))
+        );
+    }
+
+    #[test]
+    fn ctrl_bracket_is_escape_to_twyx() {
+        let bracket = KeyCode::Char('[');
+        assert_eq!(
+            key(bracket, Modifiers::CTRL, None).chord(),
+            Some(Chord::plain(Key::Escape))
+        );
+        assert_eq!(
+            key(bracket, Modifiers::CTRL | Modifiers::ALT, None).chord(),
+            Some(Chord {
+                alt: true,
+                ..Chord::plain(Key::Escape)
+            })
+        );
+        // On a Russian layout, the `х` key is the base layout's `[`.
+        assert_eq!(
+            key(KeyCode::Char('х'), Modifiers::CTRL, Some('[')).chord(),
+            Some(Chord::plain(Key::Escape))
+        );
+        assert_eq!(
+            key(bracket, Modifiers::empty(), None).chord(),
+            Some(Chord::plain(Key::Char('[')))
+        );
+    }
 }

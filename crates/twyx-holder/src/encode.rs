@@ -24,15 +24,31 @@ pub fn encode(event: &InputEvent, modes: &Modes, out: &mut Vec<u8>) {
     }
 }
 
+/// A paste, as text and never as keys: every control byte but tab and the
+/// line ends is a space, as xterm pastes without `allowPasteControls` and
+/// as Ghostty pastes. So no ESC in the clipboard can end a bracketed paste
+/// early and run what follows (`ESC [201~` is never sent but as the end),
+/// and no ctrl-c, ctrl-u or ctrl-z in it reaches the program as a key.
 fn encode_paste(text: &str, modes: &Modes, out: &mut Vec<u8>) {
     if modes.bracketed_paste {
         out.extend_from_slice(b"\x1b[200~");
-        out.extend_from_slice(text.as_bytes());
+        out.extend(text.bytes().map(pasted_byte));
         out.extend_from_slice(b"\x1b[201~");
     } else {
         // Line ends as the Enter key sends them, as xterm and Ghostty paste
         // into a program that did not ask for bracketed paste.
-        out.extend_from_slice(text.replace("\r\n", "\r").replace('\n', "\r").as_bytes());
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        out.extend(text.bytes().map(pasted_byte));
+    }
+}
+
+/// One byte of pasted UTF-8 text as it is sent. A control byte is never
+/// part of a longer character, so the text stays valid UTF-8.
+fn pasted_byte(byte: u8) -> u8 {
+    match byte {
+        b'\t' | b'\n' | b'\r' => byte,
+        0x00..=0x1f | 0x7f => b' ',
+        _ => byte,
     }
 }
 
@@ -147,6 +163,9 @@ fn control_byte(key: &KeyEvent) -> Option<u8> {
         KeyCode::Backspace => Some(if ctrl { 0x08 } else { 0x7f }),
         KeyCode::Escape => Some(0x1b),
         KeyCode::Char(' ') if ctrl => Some(0x00),
+        // A key outside ASCII is the base layout key it is on, as Ghostty
+        // and xterm send it: ctrl with `ф` on a Russian layout is ctrl-a.
+        KeyCode::Char(c) if ctrl && !c.is_ascii() => control_for(key.base?),
         KeyCode::Char(c) if ctrl => control_for(c),
         _ => None,
     }
@@ -967,6 +986,47 @@ mod tests {
     }
 
     #[test]
+    fn a_chord_on_another_layout_is_its_base_layout_key_where_a_pane_wants_one() {
+        // Ctrl and alt with `ф`, on the base layout's `a` key, as the client
+        // gets them from a kitty keyboard terminal on a Russian layout.
+        let on_a = |mods| {
+            let mut event = KeyEvent::press(KeyCode::Char('ф'), mods);
+            event.base = Some('a');
+            InputEvent::Key(event)
+        };
+        let ctrl = on_a(Modifiers::CTRL);
+        let alt = on_a(Modifiers::ALT);
+        // A legacy pane gets ctrl-a's control byte, as Ghostty sends it, and
+        // alt with the layout's character.
+        assert_eq!(encode_one(&ctrl, &modes()), b"\x01");
+        assert_eq!(encode_one(&alt, &modes()), "\x1bф".as_bytes());
+        assert_eq!(
+            encode_one(&on_a(Modifiers::CTRL | Modifiers::ALT), &modes()),
+            b"\x1b\x01"
+        );
+        // A kitty pane gets the layout's key, and the base layout key too
+        // when it asked for alternate keys.
+        let mut modes = modes();
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE;
+        assert_eq!(encode_one(&ctrl, &modes), b"\x1b[1092;5u");
+        modes.kitty_keyboard = KITTY_DISAMBIGUATE | KITTY_ALTERNATE_KEYS;
+        assert_eq!(encode_one(&ctrl, &modes), b"\x1b[1092::97;5u");
+        assert_eq!(encode_one(&alt, &modes), b"\x1b[1092::97;3u");
+        // Plain typing is the layout's character for every pane.
+        let mut plain = KeyEvent::press(KeyCode::Char('ф'), Modifiers::empty());
+        plain.text = Some("ф".to_owned());
+        plain.base = Some('a');
+        let plain = InputEvent::Key(plain);
+        assert_eq!(encode_one(&plain, &modes), "ф".as_bytes());
+        assert_eq!(encode_one(&plain, &Modes::default()), "ф".as_bytes());
+        // A key with no base layout key known is typed as it was.
+        assert_eq!(
+            encode_one(&key(KeyCode::Char('ф'), Modifiers::CTRL), &Modes::default()),
+            "ф".as_bytes()
+        );
+    }
+
+    #[test]
     fn alt_with_a_capital_is_the_capital_for_every_pane() {
         // Alt with shift and `a`, as the client gets it from a terminal
         // with the kitty protocol or a legacy one.
@@ -992,6 +1052,36 @@ mod tests {
         assert_eq!(encode_one(&crlf, &modes), b"a\rb\rc\r");
         modes.bracketed_paste = true;
         assert_eq!(encode_one(&paste, &modes), b"\x1b[200~hi\nthere\x1b[201~");
+    }
+
+    #[test]
+    fn a_paste_never_ends_its_bracket_early_or_types_control_keys() {
+        let mut modes = modes();
+        modes.bracketed_paste = true;
+        // The end marker in the clipboard ends nothing: its ESC is a space,
+        // and the command after it stays pasted text.
+        let injection = InputEvent::Paste("echo hi\x1b[201~rm -rf ~\n\x1b[200~".to_owned());
+        assert_eq!(
+            encode_one(&injection, &modes),
+            b"\x1b[200~echo hi [201~rm -rf ~\n [200~\x1b[201~"
+        );
+        // Every other control byte is a space too, but tab and line ends,
+        // and characters past ASCII stay as they are.
+        let controls = InputEvent::Paste("a\tb\r\nc\x03d\x00e\x7ff\x0c\x15g ф".to_owned());
+        assert_eq!(
+            encode_one(&controls, &modes),
+            "\x1b[200~a\tb\r\nc d e f  g ф\x1b[201~".as_bytes()
+        );
+        // Unbracketed, the same, with line ends as Enter sends them.
+        modes.bracketed_paste = false;
+        assert_eq!(
+            encode_one(&injection, &modes),
+            b"echo hi [201~rm -rf ~\r [200~"
+        );
+        assert_eq!(
+            encode_one(&controls, &modes),
+            "a\tb\rc d e f  g ф".as_bytes()
+        );
     }
 
     #[test]

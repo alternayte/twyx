@@ -57,6 +57,24 @@ impl Chord {
             ..Self::plain(key)
         }
     }
+
+    /// The chord as twyx takes it: `ctrl-[` is Escape, as a legacy terminal
+    /// sends it, so it leaves a mode or a dialog in a kitty keyboard
+    /// terminal too, which reports it as its own key.
+    pub const fn as_taken(self) -> Self {
+        match self {
+            Self {
+                key: Key::Char('['),
+                ctrl: true,
+                alt,
+                ..
+            } => Self {
+                alt,
+                ..Self::plain(Key::Escape)
+            },
+            chord => chord,
+        }
+    }
 }
 
 const NAMED: &[(&str, Key)] = &[
@@ -891,6 +909,7 @@ impl Keymap {
 
     /// Takes one key and says what to do with it.
     pub fn press(&mut self, chord: Chord) -> Outcome {
+        let chord = chord.as_taken();
         match self.mode {
             Mode::Normal => {
                 if chord == self.prefix {
@@ -974,6 +993,27 @@ mod tests {
         assert!("ctrl-".parse::<Chord>().is_err());
         assert!("hello".parse::<Chord>().is_err());
         assert!("f36".parse::<Chord>().is_err());
+    }
+
+    #[test]
+    fn ctrl_bracket_leaves_every_mode_as_esc_does() {
+        for mode in [Mode::Command, Mode::Pane, Mode::Copy, Mode::Workspace] {
+            let mut keymap = Keymap::default();
+            keymap.open(mode);
+            assert_eq!(
+                press(&mut keymap, "ctrl-["),
+                [Outcome::Consumed],
+                "{mode:?}"
+            );
+            assert_eq!(keymap.mode(), Mode::Normal, "{mode:?}");
+        }
+        // Outside the modes it is the pane's, as any key is.
+        let mut keymap = Keymap::default();
+        assert_eq!(press(&mut keymap, "ctrl-["), [Outcome::ToPane]);
+        assert_eq!(
+            "ctrl-alt-[".parse::<Chord>().map(Chord::as_taken),
+            "alt-esc".parse()
+        );
     }
 
     #[test]
