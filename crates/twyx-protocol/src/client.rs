@@ -5,6 +5,7 @@ use twyx_core::agent::{AgentState, Source};
 use twyx_core::inbox::Reason;
 use twyx_core::keys::Command;
 use twyx_core::layout::{Axis, Drop, Fractions, Layout, Leaf, LeafId, Side};
+use twyx_core::runs::{Run, RunDir, RunPlace};
 use twyx_core::theme::AgentState as Mark;
 
 use crate::holder::{CopyAction, SelectAction};
@@ -1369,7 +1370,47 @@ pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Opti
         | Command::CopySearchBack => {
             return None;
         }
+        // The program a key runs is in the client's keymap: see
+        // [`run_request`].
+        Command::Run(_) => return None,
     })
+}
+
+/// The request that runs a key's program in a new pane, for a client whose
+/// focused pane is `focused`, of a daemon that speaks client protocol minor
+/// `minor`.
+pub fn run_request(run: &Run, focused: Option<&PaneInfo>, minor: u16) -> ToDaemon {
+    let launch = Launch::Command(run.argv.clone());
+    let place = match run.place {
+        RunPlace::Float => Place::Floating,
+        RunPlace::Right => Place::Split(Axis::Row),
+        RunPlace::Down => Place::Split(Axis::Column),
+        RunPlace::Tab => Place::NewTab,
+    };
+    match (run.dir, focused) {
+        // Where the focused pane's shell is now; a daemon before minor 19
+        // knows only where it started.
+        (RunDir::Pane, Some(pane)) if minor >= 19 => ToDaemon::NewPaneBeside {
+            pane: pane.pane,
+            launch,
+            cwd: None,
+            place,
+            history: true,
+        },
+        (RunDir::Pane, Some(pane)) => ToDaemon::NewPane {
+            launch,
+            cwd: pane.cwd.clone(),
+            place,
+            history: true,
+        },
+        // With no directory the daemon starts it in the workspace's.
+        (RunDir::Workspace, _) | (RunDir::Pane, None) => ToDaemon::NewPane {
+            launch,
+            cwd: String::new(),
+            place,
+            history: true,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1440,5 +1481,48 @@ mod tests {
                 history: true,
             })
         );
+    }
+
+    #[test]
+    fn a_keys_program_starts_beside_the_focused_pane_or_in_the_workspace() {
+        let focused = shell_in("/src");
+        let mut run = Run {
+            argv: vec!["lazygit".to_owned()],
+            place: RunPlace::Float,
+            dir: RunDir::Pane,
+        };
+        let launch = Launch::Command(vec!["lazygit".to_owned()]);
+        assert_eq!(
+            run_request(&run, Some(&focused), 19),
+            ToDaemon::NewPaneBeside {
+                pane: 7,
+                launch: launch.clone(),
+                cwd: None,
+                place: Place::Floating,
+                history: true,
+            }
+        );
+        run.place = RunPlace::Down;
+        assert_eq!(
+            run_request(&run, Some(&focused), 18),
+            ToDaemon::NewPane {
+                launch: launch.clone(),
+                cwd: "/src".to_owned(),
+                place: Place::Split(Axis::Column),
+                history: true,
+            }
+        );
+        run.place = RunPlace::Tab;
+        run.dir = RunDir::Workspace;
+        assert_eq!(
+            run_request(&run, Some(&focused), MINOR),
+            ToDaemon::NewPane {
+                launch,
+                cwd: String::new(),
+                place: Place::NewTab,
+                history: true,
+            }
+        );
+        assert_eq!(request(Command::Run(0), Some(&focused), MINOR), None);
     }
 }

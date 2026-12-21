@@ -8,7 +8,7 @@ A wrong binding in `[keys]` is not such an error: twyx skips that one binding, t
 
 ## `[keys]`
 
-The prefix and the bindings of each mode. See [keys](keys.md).
+The prefix and the bindings of each mode. `[keys.normal]` binds keys that work without the prefix; it is empty by default, because `alt` and `ctrl` chords are keys that shells and Neovim use. A binding can run a program in a new pane, as `g = { run = "lazygit", place = "float" }`. See [keys](keys.md#change-a-key).
 
 ## `[theme]`
 

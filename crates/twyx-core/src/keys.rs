@@ -1,7 +1,8 @@
 //! The keymap both clients share: the prefix, command mode, the sticky
 //! modes, and what each key does in each.
 //!
-//! Every key goes to the focused pane except the prefix. The prefix opens
+//! Every key goes to the focused pane except the prefix and the keys the
+//! user binds without it, which are none by default. The prefix opens
 //! command mode for one key; a mode key there opens a sticky mode, which
 //! stays until Esc or a key that makes, closes or names something. The
 //! prefix twice sends the prefix to the pane.
@@ -74,6 +75,12 @@ impl Chord {
             },
             chord => chord,
         }
+    }
+
+    /// Whether the chord can be a key without the prefix: one with `ctrl` or
+    /// `alt`, or a function key, so typed text still reaches the pane.
+    pub const fn fits_without_prefix(self) -> bool {
+        self.ctrl || self.alt || matches!(self.key, Key::F(_))
     }
 }
 
@@ -162,7 +169,8 @@ impl fmt::Display for Chord {
 /// Where the keys go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mode {
-    /// Keys go to the focused pane.
+    /// Keys go to the focused pane, but the prefix and the keys bound
+    /// without it (`[keys.normal]`).
     Normal,
     /// One key after the prefix.
     Command,
@@ -352,6 +360,9 @@ pub enum Command {
     SetupWorktree,
     /// Ask for a directory and open it as a project.
     OpenProject,
+    /// Run the keymap's program at this index in a new pane; see
+    /// [`Keymap::run`].
+    Run(u16),
 }
 
 const SIDES: [(Side, &str); 4] = [
@@ -428,6 +439,8 @@ impl Command {
             Command::RemoveWorktree => "remove-worktree".to_owned(),
             Command::SetupWorktree => "setup-worktree".to_owned(),
             Command::OpenProject => "open-project".to_owned(),
+            // A program has no name of its own; the key sheet shows it.
+            Command::Run(_) => "run".to_owned(),
         }
     }
 
@@ -496,6 +509,7 @@ impl Command {
             Command::RemoveWorktree => "remove".to_owned(),
             Command::SetupWorktree => "set up".to_owned(),
             Command::OpenProject => "open project".to_owned(),
+            Command::Run(_) => "run".to_owned(),
         }
     }
 
@@ -519,6 +533,7 @@ impl Command {
                 | Command::ToggleFloating
                 | Command::ToggleZoom
                 | Command::GoToTab(_)
+                | Command::Run(_)
         )
     }
 
@@ -538,7 +553,8 @@ impl Command {
         )
     }
 
-    /// Every command, in the order the palette lists them.
+    /// Every command, in the order the palette lists them. A program a
+    /// key runs is the user's, not one of these.
     pub fn every() -> Vec<Command> {
         let mut all = vec![
             Command::SplitRight,
@@ -645,6 +661,8 @@ pub struct Keymap {
     pub prefix: Chord,
     /// Per mode, the bindings in the order the hint bar shows them.
     bindings: Vec<(Mode, Vec<(Chord, Command)>)>,
+    /// The programs that [`Command::Run`] runs, by index.
+    runs: Vec<crate::runs::Run>,
     mode: Mode,
 }
 
@@ -786,6 +804,8 @@ impl Default for Keymap {
         Self {
             prefix: Chord::ctrl(Char('g')),
             bindings: vec![
+                // Keys without the prefix: none until the user binds some.
+                (Mode::Normal, Vec::new()),
                 (Mode::Command, command),
                 (Mode::Pane, pane),
                 (Mode::Tab, tab),
@@ -795,6 +815,7 @@ impl Default for Keymap {
                 (Mode::Copy, copy),
                 (Mode::Workspace, workspace),
             ],
+            runs: Vec::new(),
             mode: Mode::Normal,
         }
     }
@@ -815,9 +836,17 @@ impl Keymap {
         self.mode = mode;
     }
 
-    /// The keys that run a command: the prefix and its key, or the prefix,
-    /// a mode's key and the key in that mode.
+    /// The keys that run a command: its key without the prefix, the prefix
+    /// and its key, or the prefix, a mode's key and the key in that mode.
     pub fn keys_for(&self, command: Command) -> Option<String> {
+        // A key without the prefix is the shortest way.
+        if let Some((chord, _)) = self
+            .bindings(Mode::Normal)
+            .iter()
+            .find(|(_, bound)| *bound == command)
+        {
+            return Some(chord.to_string());
+        }
         let prefix = self.prefix.to_string();
         let direct = self
             .bindings(Mode::Command)
@@ -907,6 +936,9 @@ impl Keymap {
                     hints.push(("1-9".to_owned(), "tab".to_owned()));
                     continue;
                 }
+                Command::Run(index) => self
+                    .run(*index)
+                    .map_or_else(|| command.hint(), crate::runs::Run::hint),
                 command => command.hint(),
             };
             // A second key for a command already shown adds nothing, nor
@@ -924,71 +956,118 @@ impl Keymap {
         hints
     }
 
-    /// Every bound key, one section per mode, for the key sheet. The keys of
-    /// one command share a row, and the nine tab digits share one.
+    /// Every bound key, one section per mode, for the key sheet: the keys
+    /// without the prefix first, when there are any. The keys of one command
+    /// share a row, and the nine tab digits share one.
     pub fn sheet(&self) -> Vec<SheetSection> {
         let prefix = self.prefix.to_string();
-        Mode::BOUND
-            .iter()
-            .map(|(mode, name)| {
-                let bindings = self.bindings(*mode);
-                let opens = if *mode == Mode::Command {
-                    Some(prefix.clone())
-                } else {
-                    self.bindings(Mode::Command)
-                        .iter()
-                        .find(|(_, command)| *command == Command::Enter(*mode))
-                        .map(|(chord, _)| format!("{prefix} {chord}"))
-                };
-                let digit = |chord: &Chord, command: &Command| match command {
-                    Command::GoToTab(n) => *chord == Chord::plain(Key::Char(char::from(b'0' + n))),
-                    _ => false,
-                };
-                let digits = bindings
+        let mut sections = Vec::new();
+        if !self.bindings(Mode::Normal).is_empty() {
+            sections.push(SheetSection {
+                mode: Mode::Normal.name(),
+                opens: Some("without the prefix".to_owned()),
+                rows: self.rows(Mode::Normal),
+            });
+        }
+        for (mode, name) in Mode::BOUND {
+            let opens = if mode == Mode::Command {
+                Some(prefix.clone())
+            } else {
+                self.bindings(Mode::Command)
                     .iter()
-                    .filter(|(chord, command)| digit(chord, command))
-                    .count()
-                    == 9;
-                let mut rows: Vec<(String, String)> = Vec::new();
-                let mut commands: Vec<Command> = Vec::new();
-                for (chord, command) in bindings {
-                    if digits && digit(chord, command) {
-                        if !commands
-                            .iter()
-                            .any(|seen| matches!(seen, Command::GoToTab(_)))
-                        {
-                            commands.push(*command);
-                            rows.push(("1-9".to_owned(), "go to tab".to_owned()));
-                        }
-                        continue;
-                    }
-                    match commands.iter().position(|seen| seen == command) {
-                        Some(at) => {
-                            rows[at].0.push(' ');
-                            rows[at].0.push_str(&chord.to_string());
-                        }
-                        None => {
-                            commands.push(*command);
-                            let label = match command {
-                                Command::Enter(mode) => format!("{} mode", mode.name()),
-                                command => command.name().replace('-', " "),
-                            };
-                            rows.push((chord.to_string(), label));
-                        }
-                    }
+                    .find(|(_, command)| *command == Command::Enter(mode))
+                    .map(|(chord, _)| format!("{prefix} {chord}"))
+            };
+            let mut rows = self.rows(mode);
+            if mode == Mode::Command {
+                rows.push((prefix.clone(), "send the prefix to the pane".to_owned()));
+            } else {
+                rows.push(("esc".to_owned(), "leave the mode".to_owned()));
+            }
+            sections.push(SheetSection {
+                mode: name,
+                opens,
+                rows,
+            });
+        }
+        sections
+    }
+
+    /// The key sheet's rows for one mode's bindings.
+    fn rows(&self, mode: Mode) -> Vec<(String, String)> {
+        let bindings = self.bindings(mode);
+        let digit = |chord: &Chord, command: &Command| match command {
+            Command::GoToTab(n) => *chord == Chord::plain(Key::Char(char::from(b'0' + n))),
+            _ => false,
+        };
+        let digits = bindings
+            .iter()
+            .filter(|(chord, command)| digit(chord, command))
+            .count()
+            == 9;
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let mut commands: Vec<Command> = Vec::new();
+        for (chord, command) in bindings {
+            if digits && digit(chord, command) {
+                if !commands
+                    .iter()
+                    .any(|seen| matches!(seen, Command::GoToTab(_)))
+                {
+                    commands.push(*command);
+                    rows.push(("1-9".to_owned(), "go to tab".to_owned()));
                 }
-                if *mode == Mode::Command {
-                    rows.push((prefix.clone(), "send the prefix to the pane".to_owned()));
-                } else {
-                    rows.push(("esc".to_owned(), "leave the mode".to_owned()));
+                continue;
+            }
+            match commands.iter().position(|seen| seen == command) {
+                Some(at) => {
+                    rows[at].0.push(' ');
+                    rows[at].0.push_str(&chord.to_string());
                 }
-                SheetSection {
-                    mode: name,
-                    opens,
-                    rows,
+                None => {
+                    commands.push(*command);
+                    rows.push((chord.to_string(), self.label(*command)));
                 }
-            })
-            .collect()
+            }
+        }
+        rows
+    }
+
+    /// What the key sheet says a command does.
+    fn label(&self, command: Command) -> String {
+        match command {
+            Command::Enter(mode) => format!("{} mode", mode.name()),
+            Command::Run(index) => match self.run(index) {
+                Some(run) => {
+                    let place = match run.place {
+                        crate::runs::RunPlace::Float => "",
+                        crate::runs::RunPlace::Right => " on the right",
+                        crate::runs::RunPlace::Down => " below",
+                        crate::runs::RunPlace::Tab => " in a new tab",
+                    };
+                    format!("run {run}{place}")
+                }
+                None => "run".to_owned(),
+            },
+            command => command.name().replace('-', " "),
+        }
+    }
+
+    /// Keeps a program for a key to run, and gives the command that runs
+    /// it; bind that command to the key.
+    pub fn add_run(&mut self, run: crate::runs::Run) -> Command {
+        let index = match self.runs.iter().position(|kept| *kept == run) {
+            Some(index) => index,
+            None => {
+                self.runs.push(run);
+                self.runs.len() - 1
+            }
+        };
+        Command::Run(u16::try_from(index).unwrap_or(u16::MAX))
+    }
+
+    /// The program [`Command::Run`] with this index runs.
+    pub fn run(&self, index: u16) -> Option<&crate::runs::Run> {
+        self.runs.get(usize::from(index))
     }
 
     /// Takes one key and says what to do with it.
@@ -998,9 +1077,22 @@ impl Keymap {
             Mode::Normal => {
                 if chord == self.prefix {
                     self.mode = Mode::Command;
-                    Outcome::Consumed
-                } else {
-                    Outcome::ToPane
+                    return Outcome::Consumed;
+                }
+                // A key bound without the prefix is twyx's; every other key
+                // is the pane's.
+                let command = self
+                    .bindings(Mode::Normal)
+                    .iter()
+                    .find(|(bound, _)| *bound == chord)
+                    .map(|(_, command)| *command);
+                match command {
+                    Some(Command::Enter(next)) => {
+                        self.mode = next;
+                        Outcome::Consumed
+                    }
+                    Some(command) => Outcome::Run(command),
+                    None => Outcome::ToPane,
                 }
             }
             Mode::Command if chord == self.prefix => {
@@ -1199,6 +1291,131 @@ mod tests {
             [Outcome::Consumed, Outcome::Consumed]
         );
         assert_eq!(keymap.mode(), Mode::Tab);
+    }
+
+    #[test]
+    fn a_key_bound_without_the_prefix_runs_its_command_and_others_reach_the_pane() {
+        let mut keymap = Keymap::default();
+        let alt = |ch| Chord {
+            alt: true,
+            ..Chord::plain(Key::Char(ch))
+        };
+        keymap.bind(Mode::Normal, alt('h'), Some(Command::Focus(Side::Left)));
+        keymap.bind(Mode::Normal, alt('p'), Some(Command::Enter(Mode::Pane)));
+        assert_eq!(
+            press(&mut keymap, "alt-h alt-h alt-x h ctrl-h"),
+            [
+                Outcome::Run(Command::Focus(Side::Left)),
+                Outcome::Run(Command::Focus(Side::Left)),
+                Outcome::ToPane,
+                Outcome::ToPane,
+                Outcome::ToPane
+            ]
+        );
+        assert_eq!(keymap.mode(), Mode::Normal);
+        // The prefix still opens command mode, and twice reaches the pane.
+        assert_eq!(
+            press(&mut keymap, "ctrl-g n"),
+            [Outcome::Consumed, Outcome::Run(Command::SplitRight)]
+        );
+        assert_eq!(
+            press(&mut keymap, "ctrl-g ctrl-g"),
+            [Outcome::Consumed, Outcome::ToPane]
+        );
+        // A mode key without the prefix opens the mode.
+        assert_eq!(
+            press(&mut keymap, "alt-p l esc"),
+            [
+                Outcome::Consumed,
+                Outcome::Run(Command::Focus(Side::Right)),
+                Outcome::Consumed
+            ]
+        );
+        assert_eq!(keymap.mode(), Mode::Normal);
+        // In a mode, the key is that mode's, not the one without the prefix.
+        press(&mut keymap, "ctrl-g r");
+        assert_eq!(press(&mut keymap, "alt-h"), [Outcome::Consumed]);
+        // None are bound by default.
+        assert!(Keymap::default().bindings(Mode::Normal).is_empty());
+        let mut keymap = Keymap::default();
+        assert_eq!(press(&mut keymap, "alt-h"), [Outcome::ToPane]);
+    }
+
+    #[test]
+    fn only_ctrl_alt_and_function_keys_fit_without_the_prefix() {
+        for (key, fits) in [
+            ("alt-h", true),
+            ("ctrl-alt-x", true),
+            ("ctrl-t", true),
+            ("f5", true),
+            ("shift-f5", true),
+            ("h", false),
+            ("H", false),
+            ("enter", false),
+            ("shift-left", false),
+            ("space", false),
+        ] {
+            let chord: Chord = key.parse().expect("a key");
+            assert_eq!(chord.fits_without_prefix(), fits, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_program_bound_to_a_key_runs_by_its_index_and_shows_on_the_sheet() {
+        use crate::runs::{Run, RunDir, RunPlace};
+        let mut keymap = Keymap::default();
+        let lazygit = Run {
+            argv: vec!["lazygit".to_owned()],
+            place: RunPlace::Float,
+            dir: RunDir::Pane,
+        };
+        let htop = Run {
+            argv: vec!["/usr/bin/htop".to_owned(), "-d".to_owned(), "10".to_owned()],
+            place: RunPlace::Tab,
+            dir: RunDir::Workspace,
+        };
+        let first = keymap.add_run(lazygit.clone());
+        let second = keymap.add_run(htop.clone());
+        // The same program twice is kept once.
+        assert_eq!(keymap.add_run(lazygit.clone()), first);
+        assert_eq!((first, second), (Command::Run(0), Command::Run(1)));
+        assert_eq!(keymap.run(0), Some(&lazygit));
+        assert_eq!(keymap.run(1), Some(&htop));
+        keymap.bind(Mode::Command, Chord::plain(Key::Char('g')), Some(first));
+        keymap.bind(Mode::Normal, "alt-t".parse().expect("a key"), Some(second));
+        assert_eq!(
+            press(&mut keymap, "ctrl-g g"),
+            [Outcome::Consumed, Outcome::Run(first)]
+        );
+        assert_eq!(press(&mut keymap, "alt-t"), [Outcome::Run(second)]);
+        assert_eq!(keymap.keys_for(second).as_deref(), Some("alt-t"));
+        let sheet = keymap.sheet();
+        assert_eq!(sheet[0].mode, "normal");
+        assert_eq!(sheet[0].opens.as_deref(), Some("without the prefix"));
+        assert_eq!(
+            sheet[0].rows,
+            [(
+                "alt-t".to_owned(),
+                "run /usr/bin/htop -d 10 in a new tab".to_owned()
+            )]
+        );
+        assert!(
+            sheet[1]
+                .rows
+                .contains(&("g".to_owned(), "run lazygit".to_owned()))
+        );
+        // A program in a sticky mode closes it, and the hint names it.
+        keymap.bind(Mode::Pane, Chord::plain(Key::Char('t')), Some(second));
+        press(&mut keymap, "ctrl-g p");
+        assert!(
+            keymap
+                .hints()
+                .contains(&("t".to_owned(), "htop".to_owned()))
+        );
+        assert_eq!(press(&mut keymap, "t"), [Outcome::Run(second)]);
+        assert_eq!(keymap.mode(), Mode::Normal);
+        // With no keys without the prefix, the sheet starts at command mode.
+        assert_eq!(Keymap::default().sheet()[0].mode, "command");
     }
 
     #[test]
