@@ -208,6 +208,10 @@ impl Mode {
 }
 
 /// Where a copy mode key moves the copy cursor.
+///
+/// The holder protocol carries it, so it only grows at its end, and a
+/// motion from a later holder minor goes only to a holder that has it; see
+/// [`CopyMotion::holder_minor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CopyMotion {
     Left,
@@ -224,9 +228,38 @@ pub enum CopyMotion {
     PageDown,
     HalfPageUp,
     HalfPageDown,
+    /// To the last character of this word or the next. Since holder minor 8.
+    WordEnd,
+    /// To the start of the next run of characters that are not blank: a
+    /// WORD, as vim calls it. Since holder minor 8.
+    BigWordForward,
+    /// To the start of this WORD or the one before. Since holder minor 8.
+    BigWordBack,
+    /// To the last character of this WORD or the next. Since holder minor 8.
+    BigWordEnd,
+    /// To the shell prompt above the copy cursor, by the prompt marks
+    /// (OSC 133) the shell sends. Since holder minor 8.
+    PreviousPrompt,
+    /// To the shell prompt below the copy cursor. Since holder minor 8.
+    NextPrompt,
 }
 
-const MOTIONS: [(CopyMotion, &str); 14] = [
+impl CopyMotion {
+    /// The first holder protocol minor that reads this motion.
+    pub fn holder_minor(self) -> u16 {
+        match self {
+            CopyMotion::WordEnd
+            | CopyMotion::BigWordForward
+            | CopyMotion::BigWordBack
+            | CopyMotion::BigWordEnd
+            | CopyMotion::PreviousPrompt
+            | CopyMotion::NextPrompt => 8,
+            _ => 1,
+        }
+    }
+}
+
+const MOTIONS: [(CopyMotion, &str); 20] = [
     (CopyMotion::Left, "left"),
     (CopyMotion::Right, "right"),
     (CopyMotion::Up, "up"),
@@ -241,6 +274,12 @@ const MOTIONS: [(CopyMotion, &str); 14] = [
     (CopyMotion::PageDown, "page-down"),
     (CopyMotion::HalfPageUp, "half-page-up"),
     (CopyMotion::HalfPageDown, "half-page-down"),
+    (CopyMotion::WordEnd, "word-end"),
+    (CopyMotion::BigWordForward, "big-word-forward"),
+    (CopyMotion::BigWordBack, "big-word-back"),
+    (CopyMotion::BigWordEnd, "big-word-end"),
+    (CopyMotion::PreviousPrompt, "previous-prompt"),
+    (CopyMotion::NextPrompt, "next-prompt"),
 ];
 
 /// What a key can do.
@@ -293,8 +332,13 @@ pub enum Command {
     CopySelect,
     CopySelectLine,
     CopyYank,
+    /// Search down, toward newer output.
     CopySearch,
+    /// Search up, toward older output.
+    CopySearchBack,
+    /// The next match in the direction of the last search.
     CopyNext,
+    /// The next match against the direction of the last search.
     CopyPrevious,
     ToggleSidebar,
     Switcher,
@@ -370,6 +414,7 @@ impl Command {
             Command::CopySelectLine => "copy-select-line".to_owned(),
             Command::CopyYank => "copy-yank".to_owned(),
             Command::CopySearch => "copy-search".to_owned(),
+            Command::CopySearchBack => "copy-search-back".to_owned(),
             Command::CopyNext => "copy-next".to_owned(),
             Command::CopyPrevious => "copy-previous".to_owned(),
             Command::ToggleSidebar => "toggle-sidebar".to_owned(),
@@ -420,7 +465,17 @@ impl Command {
             Command::Help => "keys".to_owned(),
             Command::Detach => "detach".to_owned(),
             Command::Enter(mode) => mode.name().to_owned(),
-            Command::CopyMove(CopyMotion::WordForward | CopyMotion::WordBack) => "word".to_owned(),
+            Command::CopyMove(
+                CopyMotion::WordForward
+                | CopyMotion::WordBack
+                | CopyMotion::WordEnd
+                | CopyMotion::BigWordForward
+                | CopyMotion::BigWordBack
+                | CopyMotion::BigWordEnd,
+            ) => "word".to_owned(),
+            Command::CopyMove(CopyMotion::PreviousPrompt | CopyMotion::NextPrompt) => {
+                "prompt".to_owned()
+            }
             Command::CopyMove(CopyMotion::LineStart | CopyMotion::LineEnd) => "line".to_owned(),
             Command::CopyMove(CopyMotion::Top | CopyMotion::Bottom) => "top/end".to_owned(),
             Command::CopyMove(_) => "move".to_owned(),
@@ -428,6 +483,7 @@ impl Command {
             Command::CopySelectLine => "line".to_owned(),
             Command::CopyYank => "copy".to_owned(),
             Command::CopySearch => "search".to_owned(),
+            Command::CopySearchBack => "search up".to_owned(),
             Command::CopyNext => "next".to_owned(),
             Command::CopyPrevious => "previous".to_owned(),
             Command::ToggleSidebar => "sidebar".to_owned(),
@@ -476,6 +532,7 @@ impl Command {
                 | Command::CopySelectLine
                 | Command::CopyYank
                 | Command::CopySearch
+                | Command::CopySearchBack
                 | Command::CopyNext
                 | Command::CopyPrevious
         )
@@ -537,6 +594,7 @@ impl Command {
             Command::CopySelectLine,
             Command::CopyYank,
             Command::CopySearch,
+            Command::CopySearchBack,
             Command::CopyNext,
             Command::CopyPrevious,
         ]);
@@ -666,6 +724,7 @@ impl Default for Keymap {
             key('y', C::CopyYank),
             (Chord::plain(Key::Enter), C::CopyYank),
             key('/', C::CopySearch),
+            key('?', C::CopySearchBack),
             key('n', C::CopyNext),
             key('N', C::CopyPrevious),
         ];
@@ -680,6 +739,10 @@ impl Default for Keymap {
         copy.extend([
             key('w', C::CopyMove(CopyMotion::WordForward)),
             key('b', C::CopyMove(CopyMotion::WordBack)),
+            key('e', C::CopyMove(CopyMotion::WordEnd)),
+            key('W', C::CopyMove(CopyMotion::BigWordForward)),
+            key('B', C::CopyMove(CopyMotion::BigWordBack)),
+            key('E', C::CopyMove(CopyMotion::BigWordEnd)),
             key('0', C::CopyMove(CopyMotion::LineStart)),
             key('$', C::CopyMove(CopyMotion::LineEnd)),
             key('g', C::CopyMove(CopyMotion::Top)),
@@ -689,11 +752,15 @@ impl Default for Keymap {
                 Chord::ctrl(Char('d')),
                 C::CopyMove(CopyMotion::HalfPageDown),
             ),
+            (Chord::ctrl(Char('b')), C::CopyMove(CopyMotion::PageUp)),
+            (Chord::ctrl(Char('f')), C::CopyMove(CopyMotion::PageDown)),
             (Chord::plain(Key::PageUp), C::CopyMove(CopyMotion::PageUp)),
             (
                 Chord::plain(Key::PageDown),
                 C::CopyMove(CopyMotion::PageDown),
             ),
+            key('[', C::CopyMove(CopyMotion::PreviousPrompt)),
+            key(']', C::CopyMove(CopyMotion::NextPrompt)),
         ]);
 
         // The actions come first, so a narrow hint bar keeps them.
@@ -842,8 +909,10 @@ impl Keymap {
                 }
                 command => command.hint(),
             };
-            // A second key for a command already shown adds nothing.
-            if hints.iter().any(|(_, shown)| *shown == word) && matches!(command, Command::CopyYank)
+            // A second key for a command already shown adds nothing, nor
+            // does a second copy motion of the same kind.
+            if hints.iter().any(|(_, shown)| *shown == word)
+                && matches!(command, Command::CopyYank | Command::CopyMove(_))
             {
                 continue;
             }
@@ -1137,6 +1206,49 @@ mod tests {
         for command in Command::every() {
             assert_eq!(command.name().parse::<Command>(), Ok(command));
         }
+    }
+
+    #[test]
+    fn copy_mode_binds_the_vim_motions_searches_and_prompt_jumps() {
+        let keymap = Keymap::default();
+        let copy = keymap.bindings(Mode::Copy);
+        let bound = |key: &str| {
+            let chord: Chord = key.parse().expect("a key");
+            copy.iter()
+                .find(|(bound, _)| *bound == chord)
+                .map(|(_, command)| *command)
+        };
+        for (key, command) in [
+            ("?", Command::CopySearchBack),
+            ("/", Command::CopySearch),
+            ("e", Command::CopyMove(CopyMotion::WordEnd)),
+            ("W", Command::CopyMove(CopyMotion::BigWordForward)),
+            ("B", Command::CopyMove(CopyMotion::BigWordBack)),
+            ("E", Command::CopyMove(CopyMotion::BigWordEnd)),
+            ("ctrl-b", Command::CopyMove(CopyMotion::PageUp)),
+            ("ctrl-f", Command::CopyMove(CopyMotion::PageDown)),
+            ("[", Command::CopyMove(CopyMotion::PreviousPrompt)),
+            ("]", Command::CopyMove(CopyMotion::NextPrompt)),
+            // The keys copy mode had keep what they did.
+            ("w", Command::CopyMove(CopyMotion::WordForward)),
+            ("b", Command::CopyMove(CopyMotion::WordBack)),
+            ("pageup", Command::CopyMove(CopyMotion::PageUp)),
+            ("V", Command::CopySelectLine),
+        ] {
+            assert_eq!(bound(key), Some(command), "{key}");
+        }
+        // No key is bound twice, and none takes the prefix or esc.
+        for (at, (chord, _)) in copy.iter().enumerate() {
+            assert!(
+                !copy[at + 1..].iter().any(|(other, _)| other == chord),
+                "{chord} twice"
+            );
+            assert_ne!(*chord, keymap.prefix);
+            assert_ne!(*chord, Chord::plain(Key::Escape));
+        }
+        // The motions a holder reads since minor 8 say so.
+        assert_eq!(CopyMotion::NextPrompt.holder_minor(), 8);
+        assert_eq!(CopyMotion::WordForward.holder_minor(), 1);
     }
 
     #[test]

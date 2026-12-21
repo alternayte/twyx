@@ -14,7 +14,7 @@ use twyx_core::pane::PaneId;
 use twyx_holder::engine::{self, Geometry};
 use twyx_holder::pty::Spawn;
 use twyx_holder::runtime::{self, Config};
-use twyx_protocol::grid::{Cell, Frame, Row, Screen, Snapshot, Viewport};
+use twyx_protocol::grid::{Cell, CopyStatus, Frame, Row, Screen, Snapshot, Viewport};
 use twyx_protocol::holder::{FromHolder, Hello, MAJOR, MINOR, Signal, ToHolder, Welcome};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 use twyx_protocol::wire;
@@ -26,7 +26,14 @@ pub struct Seen {
     pub screen: Option<Screen>,
     pub rows: Vec<Row>,
     pub viewport: Viewport,
+    pub copy: CopyStatus,
+    /// Whether the last frame or snapshot said the holder selects.
+    pub selects: bool,
     pub clipboard: Vec<String>,
+    /// The text of each mouse selection copied, with the client it was for.
+    pub selected: Vec<(u64, String)>,
+    /// Each line a `LineAt` asked for: the client, the text and the index.
+    pub lines: Vec<(u64, String, u32)>,
     pub exited: bool,
 }
 
@@ -102,6 +109,11 @@ impl Pane {
 
     pub fn viewport(&self) -> Viewport {
         self.seen.lock().unwrap().viewport
+    }
+
+    /// What copy mode says in the last frame.
+    pub fn copy_status(&self) -> CopyStatus {
+        self.seen.lock().unwrap().copy.clone()
     }
 
     pub fn send(&mut self, event: InputEvent) {
@@ -244,6 +256,8 @@ fn follow(mut reader: BufReader<UnixStream>, seen: &Mutex<Seen>) {
                 seen.screen = Some(snapshot.screen);
                 seen.rows = snapshot.rows;
                 seen.viewport = snapshot.viewport;
+                seen.copy = snapshot.copy;
+                seen.selects = snapshot.selects;
             }
             FromHolder::Frame { body, .. } => {
                 let frame: Frame = wire::decode_body(&body).expect("decode a frame");
@@ -256,8 +270,12 @@ fn follow(mut reader: BufReader<UnixStream>, seen: &Mutex<Seen>) {
                 }
                 seen.screen = Some(frame.screen);
                 seen.viewport = frame.viewport;
+                seen.copy = frame.copy;
+                seen.selects = frame.selects;
             }
             FromHolder::Signal(Signal::ClipboardWrite(text)) => seen.clipboard.push(text),
+            FromHolder::Selected { client, text } => seen.selected.push((client, text)),
+            FromHolder::LineAt { client, text, at } => seen.lines.push((client, text, at)),
             FromHolder::Exited(_) => seen.exited = true,
             _ => {}
         }

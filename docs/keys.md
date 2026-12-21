@@ -12,7 +12,11 @@ Every key goes to the focused pane, except the prefix. The prefix is `ctrl-g`.
 - A split, a new tab and a new floating pane start in the directory the focused pane is in now: the one its shell last reported with OSC 7, else, on Linux and macOS, the one the system reports for its foreground process, else the one the pane started in.
 - `ctrl-[` is `esc` wherever twyx takes the key, as in a terminal without the kitty keyboard protocol: it leaves a mode, copy mode, a dialog or a list. A pane still gets `ctrl-[` as your terminal sent it.
 
-Copy mode (`ctrl-g c`) moves a cursor over the pane and its scrollback, up to 10,000 lines at usual widths. `v` starts a selection, and `y` or `enter` copies it to the clipboard and leaves copy mode. `/` searches the whole scrollback from the newest output toward the oldest, and `n` and `N` move between the matches. Output that arrives while copy mode is open does not move the view, so what you select stays where it is. Every client of the pane sees the same copy cursor. Copy mode opened in a pane the wheel scrolled back starts on the last row it shows. In copy mode the wheel moves the copy cursor's view. Copy mode stays in the pane it opened in when the focus moves, as with `twyx pane focus`, so `esc` still closes it there. Copy mode closes when the last client that opened it in the pane goes away, so a pane never waits in copy mode for a client that cannot leave it.
+Copy mode (`ctrl-g c`) moves a cursor over the pane and its scrollback, up to 10,000 lines at usual widths, with vim's keys. `v` starts a selection, and `V` selects whole lines, from the line it starts on to the cursor's line whichever way the cursor goes; a line the pane wrapped is copied as one line. `v` and `V` switch a selection between the two, and pressed again drop it. `y` or `enter` copies the selection to the clipboard and leaves copy mode. `w`, `b` and `e` move by words, where letters, digits and `_` make a word and other characters one of their own; `W`, `B` and `E` move by runs of anything but blanks. `ctrl-b` and `ctrl-f` move by a page, `ctrl-u` and `ctrl-d` by half a page. `[` and `]` move to the shell prompt above and below, in a shell that marks its prompts with OSC 133, as a shell set up with a terminal's shell integration does; in a shell that does not, they stay where they are and say so.
+
+`/` searches down from the copy cursor toward newer output, and `?` searches up toward older output, the whole scrollback, and both go on from the other end when they reach the end. `n` goes on the way the last search went, and `N` the other way. A search with a capital letter matches its case, and one without matches either case; letters outside ASCII always match their exact case. The bar at the bottom shows which match the cursor is on and how many there are, as `3/17`, or `no match`, and the other matches on the screen are marked. In a pane started before twyx 0.3.0, `/` searches up as `?` does, and the motions new in 0.3.0 only say that the pane is too old for them.
+
+Output that arrives while copy mode is open does not move the view, so what you select stays where it is. Every client of the pane sees the same copy cursor. Copy mode opened in a pane the wheel scrolled back starts on the last row it shows, and leaving it goes back to that view; copy mode opened at the bottom leaves to the bottom. In copy mode the wheel moves the copy cursor's view. Copy mode stays in the pane it opened in when the focus moves, as with `twyx pane focus`, so `esc` still closes it there. Copy mode closes when the last client that opened it in the pane goes away, so a pane never waits in copy mode for a client that cannot leave it.
 
 Workspace mode (`ctrl-g w`) shows the sidebar while it is open and moves a cursor over it: `j` and `k` move, `enter` shows the workspace, worktree or pane under the cursor, `h` and `l` go to the previous and next workspace, `n` makes a worktree of the project under the cursor, `x` removes the worktree under the cursor after a prompt, and `u` sets it up again, and `o` opens a project: type its directory, `tab` completes it, and `enter` opens it. The desktop sidebar has an `open project` row that does the same. `ctrl-g b` keeps the sidebar open beside the panes, and `ctrl-g s` opens the workspace switcher.
 
@@ -40,6 +44,26 @@ The wheel goes to the pane under the pointer, whether it has the focus or not, a
 
 A program on the alternate screen, such as `less` or Neovim, gets arrow keys from the wheel, three a notch, as most terminals send them, unless it turned that off (alternate scroll, `CSI ? 1007 l`). A program that asked for the mouse gets the wheel itself.
 
+A drag over the focused pane selects text, unless the program in it asked for the mouse; with `shift` held it always selects. A double click selects a word and a triple click the whole line, and a drag after either goes on by words or lines. A word is letters, digits and `_-./~:@%+#?=&`, so a double click takes all of a path such as `src/main.rs:12` or a URL. The terminal engine in the pane's holder keeps the selection, so a line that wrapped because it was too long for the pane copies as one line, and wide characters copy as they are. A drag past the pane's top or bottom scrolls its history, faster the further past it the pointer is, for as long as the button is held. The selection stays on its text while output arrives or the pane scrolls.
+
+The TUI copies the selection when you let go of the button, and the status bar says how many characters it copied. The selection stays shown until the next click, a key typed or a paste into the pane, or until its text is gone: erased, written over, or dropped off the top of the history. The desktop app copies it with `cmd-c` (`ctrl-shift-c` on Linux). Every client of the pane sees the same selection. In copy mode, and in a pane whose holder is from twyx 0.2 or earlier, a selection covers only the cells on screen, and a wrapped line copies as several. See [the config](config.md#clipboard) for how the copy reaches the clipboard.
+
+#### Open a URL or a path
+
+A click with `ctrl` held on a URL or a file path in a pane opens it; `alt` does the same, for terminals that keep `ctrl`-click for themselves. In the desktop app it is `cmd`-click on macOS and `ctrl`-click on Linux. The click works on any pane, focused or not, and a drag with the modifier held still selects.
+
+- A URL is one that starts with `http://`, `https://`, `file://`, `ssh://`, `git://` or `www.`. Punctuation after it, such as `.,;:!?` and quotes, is left off, and so is a closing bracket with no opening one in the URL, so `(see https://example.com/a_(b)).` opens `https://example.com/a_(b)`.
+- A path is relative, such as `src/main.rs`, `./a` or `../b`, absolute, or under `~/`, with a line and a column after it if there are: `src/main.rs:12`, `src/main.rs:12:5`, grep's `src/main.rs:12:text`, `main.cs(12,5)`, and Python's `File "main.py", line 12` and Perl's `at main.pl line 12`. A word with no `/`, no `.` and no line number is no path.
+- The holder gives the whole line under the pointer, so a URL or a path that wrapped onto the next row opens whole from either row. In a pane whose holder is from twyx 0.2 or earlier, only the row on screen counts.
+
+A URL opens with `open` on macOS and `xdg-open` elsewhere. When the TUI runs over SSH (`SSH_CONNECTION` or `SSH_TTY` is set), the browser you see is on another machine, so the TUI copies the URL instead and the status bar says so. Only `http`, `https` and `file` URLs open; another scheme, such as `ssh://`, is copied.
+
+A path opens in the Neovim of the pane's workspace at its line, or in a new Neovim beside the pane when none runs, as "open a file" does. The daemon looks for it in the directory the pane is in now, the one its shell went to with `cd`, then in the workspace's directory; a path from a Git diff, as `a/src/main.rs`, is found without its `a/` or `b/`. A path that names no file says so in the status bar.
+
+A program that asked for the mouse, such as Neovim with `mouse` set, gets its own `ctrl`-click and `alt`-click: Neovim jumps to a tag on `ctrl`-click. Hold `shift` too to open what is under the pointer instead, as `shift` makes a drag select. In the desktop app on macOS `cmd`-click is always twyx's, since a program never sees `cmd`.
+
+The TUI cannot see `cmd`: mouse reports carry no `cmd`, and most terminals keep `cmd`-click and open URLs themselves, but they see only the part of a URL on one row of a pane. A link a program printed with OSC 8 goes to your terminal, which opens it in its own way; the desktop app shows its target first. Nothing is underlined while the modifier is held, except an OSC 8 link under the pointer in the desktop app.
+
 ## Change a key
 
 Put bindings in `~/.config/twyx/config.toml`. A binding replaces the default for the same key in the same mode, and `none` removes it.
@@ -59,7 +83,7 @@ The tables are `[keys.command]`, `[keys.pane]`, `[keys.tab]`, `[keys.resize]`, `
 
 ```toml
 [keys.copy]
-e = "copy-word-forward"
+Y = "copy-yank"
 N = "none"
 ```
 
@@ -204,6 +228,7 @@ A binding with a wrong key or command, or one twyx cannot make, is skipped: that
 | `y` | `copy-yank` |
 | `enter` | `copy-yank` |
 | `/` | `copy-search` |
+| `?` | `copy-search-back` |
 | `n` | `copy-next` |
 | `N` | `copy-previous` |
 | `h` | `copy-left` |
@@ -216,14 +241,22 @@ A binding with a wrong key or command, or one twyx cannot make, is skipped: that
 | `right` | `copy-right` |
 | `w` | `copy-word-forward` |
 | `b` | `copy-word-back` |
+| `e` | `copy-word-end` |
+| `W` | `copy-big-word-forward` |
+| `B` | `copy-big-word-back` |
+| `E` | `copy-big-word-end` |
 | `0` | `copy-line-start` |
 | `$` | `copy-line-end` |
 | `g` | `copy-top` |
 | `G` | `copy-bottom` |
 | `ctrl-u` | `copy-half-page-up` |
 | `ctrl-d` | `copy-half-page-down` |
+| `ctrl-b` | `copy-page-up` |
+| `ctrl-f` | `copy-page-down` |
 | `pageup` | `copy-page-up` |
 | `pagedown` | `copy-page-down` |
+| `[` | `copy-previous-prompt` |
+| `]` | `copy-next-prompt` |
 
 ### workspace
 
@@ -267,6 +300,8 @@ The desktop client also takes these keys from the panes. They are fixed.
 A mouse drag in a pane selects text, unless the pane's program asked for the mouse. Hold `shift` to select in such a pane.
 
 A program in a pane can print a link (OSC 8). In the desktop client, the link is underlined while the mouse is over it. `cmd`-click on the link (`ctrl`-click on Linux) shows its target, and `y` opens it. Only `http`, `https` and `file` links open. The TUI passes links to your terminal, which opens them in its own way.
+
+The same click on a plain URL or a file path in pane output opens the URL in your browser at once, since what the pane shows is the address, and the path in Neovim at its line. See [Open a URL or a path](#open-a-url-or-a-path).
 
 ## Review view
 

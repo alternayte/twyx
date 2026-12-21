@@ -148,6 +148,8 @@ pub struct Client {
     pub screens: HashMap<u64, Vec<Vec<String>>>,
     /// Where each pane's viewport is, as its last frame said.
     pub viewports: HashMap<u64, Viewport>,
+    /// Whether each pane's holder keeps the mouse selection.
+    pub selects: HashMap<u64, bool>,
     pub panes: HashMap<u64, PaneInfo>,
     pub workspace: Option<WorkspaceInfo>,
     pub tab: Option<u64>,
@@ -198,6 +200,7 @@ impl Client {
             },
             screens: HashMap::new(),
             viewports: HashMap::new(),
+            selects: HashMap::new(),
             panes: HashMap::new(),
             workspace: None,
             tab: None,
@@ -274,10 +277,12 @@ impl Client {
                     .collect();
                 self.screens.insert(*pane, rows);
                 self.viewports.insert(*pane, snapshot.viewport);
+                self.selects.insert(*pane, snapshot.selects);
             }
             FromDaemon::Frame { pane, body, .. } => {
                 let frame: Frame = wire::decode_body(body).expect("decode a frame");
                 self.viewports.insert(*pane, frame.viewport);
+                self.selects.insert(*pane, frame.selects);
                 let cols = frame.screen.cols as usize;
                 let rows = frame.screen.rows as usize;
                 let screen = self
@@ -338,6 +343,8 @@ impl Client {
             | FromDaemon::Loops(_)
             | FromDaemon::LoopSteps { .. }
             | FromDaemon::Loop(_)
+            | FromDaemon::Selected { .. }
+            | FromDaemon::LineAt { .. }
             | FromDaemon::Synced { .. } => {}
         }
     }

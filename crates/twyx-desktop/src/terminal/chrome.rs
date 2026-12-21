@@ -149,19 +149,26 @@ impl Terminal {
                 .child(div().text_color(tones.graphite).child(word))
         };
 
-        let (location, sized_elsewhere, message) = {
+        let mode = self.keymap.mode();
+        let (location, sized_elsewhere, message, copy) = {
             let shared = self.shared();
             let location = shared.workspace.as_ref().map(WorkspaceInfo::location);
             let lease = shared.tab_info().and_then(|tab| tab.lease);
+            // Copy mode's search count or note, from the pane it is in.
+            let copy = super::focused_pane(&shared)
+                .and_then(|pane| shared.views.get(&pane))
+                .filter(|_| mode == Mode::Copy)
+                .map(|view| view.copy.line())
+                .filter(|line| !line.is_empty());
             (
                 location,
                 lease.is_some_and(|holder| holder != shared.client),
                 self.config_error
                     .clone()
                     .or_else(|| shared.workspaces.message.clone()),
+                copy,
             )
         };
-        let mode = self.keymap.mode();
         let moving = matches!(self.drag, Some(super::Drag::Move { .. }));
         let hints = match mode {
             _ if moving => vec![
@@ -215,6 +222,9 @@ impl Terminal {
             None => {
                 bar = bar.child(field(div().text_color(tones.graphite).child("connecting")));
             }
+        }
+        if let Some(copy) = copy {
+            bar = bar.child(field(div().text_color(tones.graphite).child(copy)));
         }
         if let Some(message) = message {
             bar =

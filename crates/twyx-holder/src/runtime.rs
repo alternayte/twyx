@@ -27,8 +27,7 @@ use twyx_core::agent::AgentKind;
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
 use twyx_protocol::holder::{
-    AgentRules, CopyAction, ExitState, FromHolder, Hello, MAJOR, MINOR, ScreenMatch, Signal,
-    ToHolder, Welcome,
+    AgentRules, ExitState, FromHolder, Hello, MAJOR, MINOR, ScreenMatch, Signal, ToHolder, Welcome,
 };
 use twyx_protocol::input::{InputEvent, KeyKind};
 use twyx_protocol::wire;
@@ -290,7 +289,7 @@ impl Core<'_> {
                 // The final screen is the live one: nothing scrolls an
                 // ended pane's viewport back, or closes its copy mode.
                 if self.engine.in_copy_mode() || self.engine.scrolled() {
-                    self.engine.copy(CopyAction::Exit);
+                    self.engine.release();
                 }
                 self.send(FromHolder::Exited(state.clone()));
                 self.exited = Some(state);
@@ -348,7 +347,7 @@ impl Core<'_> {
             return;
         }
         if self.engine.in_copy_mode() || self.engine.scrolled() {
-            self.engine.copy(CopyAction::Exit);
+            self.engine.release();
             self.dirty = true;
             self.watch.changed = true;
         }
@@ -693,6 +692,8 @@ impl Core<'_> {
                     .set_colours(rgb(colours.paper), rgb(colours.ink));
             }
             ToHolder::Copy(action) => {
+                // Copy mode takes the engine's selection.
+                self.engine.mouse_clear();
                 if let Some(text) = self.engine.copy(action) {
                     self.send(FromHolder::Copied(text));
                 }
@@ -703,6 +704,16 @@ impl Core<'_> {
                 if self.engine.scroll(lines) {
                     self.dirty = true;
                 }
+            }
+            ToHolder::Select { client, action } => {
+                if let Some(text) = self.engine.mouse_select(action) {
+                    self.send(FromHolder::Selected { client, text });
+                }
+                self.dirty = true;
+            }
+            ToHolder::LineAt { client, col, row } => {
+                let (text, at) = self.engine.line_at(col, row).unwrap_or_default();
+                self.send(FromHolder::LineAt { client, text, at });
             }
             ToHolder::Agent(rules) => self.agent(rules),
             ToHolder::Inject { id, text } => {
@@ -730,6 +741,11 @@ impl Core<'_> {
             InputEvent::Mouse(_) | InputEvent::Focus(_) => false,
         };
         if user && typed && self.engine.snap() {
+            self.dirty = true;
+        }
+        // What the user types or pastes ends the mouse selection, which
+        // has been copied already.
+        if user && typed && self.engine.mouse_clear() {
             self.dirty = true;
         }
         let mut bytes = Vec::new();

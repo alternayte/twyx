@@ -18,10 +18,15 @@ twyx has two clients: the TUI and the desktop app. Both attach to the same daemo
 | Drag a pane by its title to split, stack or float it | none | full |
 | Drag a rule between panes to resize | full | full |
 | Copy mode with search | full | full |
-| Select text with the mouse and copy it | full | full |
+| Select text with the mouse and copy it, as the engine has it: a wrapped line as one line | full | full |
+| Double click for a word, triple click for a line | full | full |
+| A drag past the pane's edge scrolls its history | full | none: the selection stops at the edge |
+| Copy on release, with a note of what was copied | full | none: `cmd-c` copies |
 | Mouse wheel to the pane | full | full |
 | Wheel scrollback without copy mode, on the pane under the pointer, with its position on the frame | full | partial: the wheel reaches the focused pane only, and a shell's history scrolls in copy mode |
 | Open a link from pane output (OSC 8) | full: your terminal opens it | full: cmd-click shows the target first |
+| Click a plain URL or a `file:line` path in pane output, wrapped or not, to open it in the browser or in Neovim | full: `ctrl`-click or `alt`-click; over SSH the URL is copied | full: `cmd`-click, `ctrl`-click on Linux |
+| Underline a URL or a path while the modifier is held | none: the TUI does not see the modifier alone | none: only OSC 8 links are underlined |
 | Two clients on one tab, with the size lease | full | full |
 
 ## Projects and workspaces

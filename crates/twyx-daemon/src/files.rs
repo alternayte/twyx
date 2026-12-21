@@ -111,6 +111,38 @@ impl Daemon {
             self.refuse(client, format!("{} is not a file", path.display()));
             return;
         }
+        self.edit(client, workspace, path, line);
+    }
+
+    /// Opens a file whose path a pane printed, as a modifier-click on it
+    /// asks: relative to the directory the pane is in now, else to its
+    /// workspace's directory.
+    pub(crate) fn open_path_from(
+        &mut self,
+        client: u64,
+        pane: PaneId,
+        path: &str,
+        line: Option<u32>,
+    ) {
+        let Some(workspace) = self.panes.get(&pane).map(|entry| entry.workspace) else {
+            self.refuse(client, format!("pane {} is gone", pane.raw()));
+            return;
+        };
+        let mut bases = vec![PathBuf::from(self.current_directory(pane))];
+        if let Some((root, _)) = self.file_root(workspace)
+            && !bases.contains(&root)
+        {
+            bases.push(root);
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        match resolve(path, &bases, home.as_deref()) {
+            Some(found) => self.edit(client, workspace, found, line),
+            None => self.refuse(client, no_file(path, &bases)),
+        }
+    }
+
+    /// Opens a file in a Neovim of a workspace, or in a new one.
+    fn edit(&mut self, client: u64, workspace: u64, path: PathBuf, line: Option<u32>) {
         let (editors, starting) = self.editors(workspace);
         // The focused pane first, then the rest in pane order.
         let focused = self
@@ -235,6 +267,40 @@ pub(crate) struct PendingEdit {
     line: Option<u32>,
     /// When the wait ends.
     until: Instant,
+}
+
+/// The file a path a pane printed names: `~/` in the home directory, an
+/// absolute path as it is, and a relative one in the first of `bases` that
+/// has it. A path from a Git diff, as `a/src/main.rs` or `b/src/main.rs`,
+/// is tried without its `a/` or `b/` too.
+fn resolve(path: &str, bases: &[PathBuf], home: Option<&Path>) -> Option<PathBuf> {
+    let candidates: Vec<PathBuf> = if path == "~" || path.starts_with("~/") {
+        let rest = path.trim_start_matches('~').trim_start_matches('/');
+        home.map(|home| home.join(rest)).into_iter().collect()
+    } else if Path::new(path).is_absolute() {
+        vec![PathBuf::from(path)]
+    } else {
+        let diff = path.strip_prefix("a/").or_else(|| path.strip_prefix("b/"));
+        bases
+            .iter()
+            .flat_map(|base| {
+                std::iter::once(base.join(path)).chain(diff.map(|rest| base.join(rest)))
+            })
+            .collect()
+    };
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+/// What a click on a path that names no file says.
+fn no_file(path: &str, bases: &[PathBuf]) -> String {
+    if path.starts_with('~') || Path::new(path).is_absolute() {
+        return format!("no file {path}");
+    }
+    let places: Vec<String> = bases
+        .iter()
+        .map(|base| base.display().to_string())
+        .collect();
+    format!("no file {path} in {}", places.join(" or "))
 }
 
 /// How long a file waits for a starting Neovim's server.
@@ -388,4 +454,58 @@ fn find(root: &Path, query: &str) -> (Vec<Hit>, bool) {
         }
     }
     (hits, false)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_printed_path_is_found_where_the_pane_is_then_in_the_workspace() {
+        let root = std::env::temp_dir().join(format!("twyx-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sub = root.join("sub");
+        let home = root.join("home");
+        for dir in [sub.join("src"), root.join("src"), home.join("notes")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for file in [
+            sub.join("src/x.rs"),
+            root.join("src/x.rs"),
+            root.join("top.rs"),
+            home.join("notes/todo.md"),
+        ] {
+            std::fs::write(file, "").unwrap();
+        }
+        let bases = [sub.clone(), root.clone()];
+        let found = |path: &str| resolve(path, &bases, Some(&home));
+        // Where the pane is comes first.
+        assert_eq!(found("src/x.rs"), Some(sub.join("src/x.rs")));
+        assert_eq!(found("./src/x.rs"), Some(sub.join("./src/x.rs")));
+        // Then the workspace's directory.
+        assert_eq!(found("top.rs"), Some(root.join("top.rs")));
+        assert_eq!(found("../top.rs"), Some(sub.join("../top.rs")));
+        // A Git diff's sides.
+        assert_eq!(found("b/top.rs"), Some(root.join("top.rs")));
+        assert_eq!(found("a/src/x.rs"), Some(sub.join("src/x.rs")));
+        // Home, and absolute paths.
+        assert_eq!(found("~/notes/todo.md"), Some(home.join("notes/todo.md")));
+        let absolute = root.join("top.rs").display().to_string();
+        assert_eq!(found(&absolute), Some(root.join("top.rs")));
+        // A directory, or nothing, is no file.
+        assert_eq!(found("src"), None);
+        assert_eq!(found("missing.rs"), None);
+        assert_eq!(
+            no_file("missing.rs", &bases),
+            format!(
+                "no file missing.rs in {} or {}",
+                sub.display(),
+                root.display()
+            )
+        );
+        assert_eq!(no_file("/nope", &bases), "no file /nope");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

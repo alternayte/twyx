@@ -148,6 +148,11 @@ impl HolderLink {
         self.minor >= 4
     }
 
+    /// The holder protocol minor the holder speaks.
+    pub(crate) fn minor(&self) -> u16 {
+        self.minor
+    }
+
     /// Whether the holder has copy mode.
     pub(crate) fn copies(&self) -> bool {
         self.minor >= 1
@@ -156,6 +161,11 @@ impl HolderLink {
     /// Whether the holder scrolls its viewport without copy mode.
     pub(crate) fn scrolls(&self) -> bool {
         self.minor >= 7
+    }
+
+    /// Whether the holder keeps a mouse selection.
+    pub(crate) fn selects(&self) -> bool {
+        self.minor >= 8
     }
 
     /// Whether the holder reports the colours a client gives it.

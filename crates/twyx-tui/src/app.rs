@@ -6,7 +6,6 @@ use std::io::{BufWriter, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use base64::Engine;
 use crossterm::event::{Event, MouseButton, MouseEventKind};
 
 use twyx_core::config::{Config, ThemeConfig};
@@ -466,6 +465,9 @@ fn run(
     // Terminal events handled since the screen was last drawn.
     let mut batched = 0;
     let mut mouse = Mouse::new(config.scroll_lines, daemon.hello.minor >= 18);
+    mouse.selects = daemon.hello.minor >= 20;
+    // Whether a copy also goes to this machine's own clipboard tool.
+    let mut native_clipboard = config.native_clipboard;
     // Whether the focused pane's holder was told to open copy mode and not
     // yet to close it. A keymap that leaves copy mode any other way, as on
     // a reconnect or a config reload, closes it there too.
@@ -634,8 +636,22 @@ fn run(
                     }
                 }
                 FromDaemon::Clipboard { text, .. } => {
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-                    screen.write(&format!("\x1b]52;c;{encoded}\x1b\\"))?;
+                    copy(screen, &text, native_clipboard)?;
+                }
+                FromDaemon::Selected { text, .. } => {
+                    if !text.is_empty() {
+                        copy(screen, &text, native_clipboard)?;
+                        workspaces.message = Some(crate::clipboard::copied_note(&text));
+                    }
+                }
+                // What a modifier-click found in the line the holder gave.
+                FromDaemon::LineAt { pane, text, at } => {
+                    if let Some(target) = twyx_core::links::find(&text, at as usize)
+                        && let Some(note) =
+                            open_target(screen, &daemon, pane, target, native_clipboard)?
+                    {
+                        workspaces.message = Some(note);
+                    }
                 }
                 FromDaemon::Review(info) => reviews.answer(info),
                 FromDaemon::Document(text) => documents.answer(text),
@@ -788,6 +804,7 @@ fn run(
             sidebar_told = false;
             client_id = daemon.hello.client;
             mouse.targets = daemon.hello.minor >= 18;
+            mouse.selects = daemon.hello.minor >= 20;
             keymap.reset();
             known(&mut panes, &daemon.hello.panes);
             views.clear();
@@ -853,6 +870,7 @@ fn run(
                     notice = config.notice();
                     keymap = config.keymap;
                     mouse.notch = config.scroll_lines;
+                    native_clipboard = config.native_clipboard;
                     screen.retheme(config.theme);
                     screen.emitter.invalidate();
                 }
@@ -894,9 +912,21 @@ fn run(
             screen.set_title(&focused_title)?;
         }
 
+        // A drag held past a pane's edge scrolls it at a steady rate.
+        for action in mouse.tick(Instant::now()) {
+            if let Action::Send(request) = action {
+                let _ = daemon.outgoing.send(request);
+            }
+        }
+        let tick = mouse
+            .next_scroll()
+            .map_or(twyx_core::tuning::CLIENT_TICK, |due| {
+                due.saturating_duration_since(Instant::now())
+                    .min(twyx_core::tuning::CLIENT_TICK)
+            });
         let woken = match from_terminal.pop_front() {
             Some(woken) => woken,
-            None => match wake.recv_timeout(twyx_core::tuning::CLIENT_TICK) {
+            None => match wake.recv_timeout(tick) {
                 Ok(Wake::Daemon(Some(message))) => {
                     from_daemon.push_back(*message);
                     continue;
@@ -1259,8 +1289,11 @@ fn run(
                             Err(why) => workspaces.message = Some(why),
                         }
                     }
-                    Some(Command::CopySearch) => {
-                        overlay = Some(Overlay::Dialog(Workspaces::copy_search()));
+                    Some(command @ (Command::CopySearch | Command::CopySearchBack)) => {
+                        overlay = Some(Overlay::Dialog(Workspaces::copy_search(
+                            command == Command::CopySearchBack,
+                            daemon.hello.minor,
+                        )));
                     }
                     Some(Command::CopyYank) => {
                         // The holder leaves copy mode once it has copied.
@@ -1351,9 +1384,15 @@ fn run(
                             let _ = daemon.outgoing.send(request);
                         }
                         Action::Copy(text) => {
-                            let encoded =
-                                base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-                            screen.write(&format!("\x1b]52;c;{encoded}\x1b\\"))?;
+                            copy(screen, &text, native_clipboard)?;
+                            workspaces.message = Some(crate::clipboard::copied_note(&text));
+                        }
+                        Action::Open { pane, target } => {
+                            if let Some(note) =
+                                open_target(screen, &daemon, pane, target, native_clipboard)?
+                            {
+                                workspaces.message = Some(note);
+                            }
                         }
                     }
                 }
@@ -1420,26 +1459,66 @@ fn working_directory() -> String {
 /// Opens an address the reader agreed to in this machine's browser; over
 /// SSH, or without an opener, puts it on the outer terminal's clipboard.
 fn browse(screen: &mut Screen, address: &str) -> Result<String> {
-    if std::env::var_os("SSH_CONNECTION").is_none() {
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        if let Ok(mut child) = std::process::Command::new(opener)
-            .arg(address)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            std::thread::spawn(move || child.wait());
+    if !crate::clipboard::over_ssh(|name| std::env::var_os(name)) {
+        let program = crate::opener::program(cfg!(target_os = "macos"));
+        if crate::opener::spawn(program, address) {
             return Ok(format!("opened {address}"));
         }
     }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(address.as_bytes());
-    screen.write(&format!("\x1b]52;c;{encoded}\x1b\\"))?;
+    screen.write(&crate::clipboard::osc52(address))?;
     Ok(format!("copied {address}"))
+}
+
+/// Opens what a modifier-click found: a URL with this machine's opener,
+/// or on the clipboard over SSH; a path in the editor of the pane's
+/// workspace, through the daemon, found from where the pane is (client
+/// protocol minor 20), or from the workspace's directory with an older
+/// daemon. Returns what the status bar says.
+fn open_target(
+    screen: &mut Screen,
+    daemon: &client::Parts,
+    pane: u64,
+    target: twyx_core::links::Target,
+    native: bool,
+) -> Result<Option<String>> {
+    use crate::opener::UrlAction;
+    use twyx_core::links::Target;
+    let url = match target {
+        Target::Path { path, line, .. } => {
+            let request = if daemon.hello.minor >= 20 {
+                ToDaemon::OpenPathFrom { pane, path, line }
+            } else {
+                ToDaemon::OpenInEditor { path, line }
+            };
+            let _ = daemon.outgoing.send(request);
+            return Ok(None);
+        }
+        Target::Url(url) => url,
+    };
+    let action = crate::opener::url_action(
+        &url,
+        |name| std::env::var_os(name),
+        cfg!(target_os = "macos"),
+    );
+    let why = match action {
+        UrlAction::Open(program) if crate::opener::spawn(program, &url) => {
+            return Ok(Some(format!("opened {url}")));
+        }
+        UrlAction::Open(program) => format!("no {program} to open it with"),
+        UrlAction::Copy(why) => why.to_owned(),
+    };
+    copy(screen, &url, native)?;
+    Ok(Some(format!("copied {url}: {why}")))
+}
+
+/// Puts text on the clipboard: through the outer terminal, and on this
+/// machine with its own tool too unless the config turned that off.
+fn copy(screen: &mut Screen, text: &str, native: bool) -> Result<()> {
+    screen.write(&crate::clipboard::osc52(text))?;
+    if native {
+        crate::clipboard::copy_natively(text);
+    }
+    Ok(())
 }
 
 /// The outer terminal, from raw mode to the restored screen.
