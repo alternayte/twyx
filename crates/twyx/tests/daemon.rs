@@ -1892,6 +1892,18 @@ fn pane_new_inside_a_pane_goes_beside_it_and_moves_no_client() {
     let caller = new_pane_at(&mut client, &cwd, Launch::Shell, Place::Split(Axis::Row));
     client.wait_until("the caller's tab", |c| tab_of(c, caller).is_some());
     let caller_tab = tab_of(&client, caller).expect("the caller's tab");
+    let zoomed = |c: &Client| {
+        c.workspace
+            .as_ref()?
+            .tabs
+            .iter()
+            .find(|tab| tab.tab == caller_tab)?
+            .layout
+            .zoomed
+    };
+    client.send(&ToDaemon::ToggleZoom).expect("zoom the caller");
+    client.wait_until("the caller zoomed", |c| zoomed(c).is_some());
+    let zoom = zoomed(&client);
     let shown = new_pane_at(&mut client, &cwd, sh("exec cat"), Place::NewTab);
     client.wait_until("the new tab shown", |c| {
         c.tab.is_some() && c.tab == tab_of(c, shown)
@@ -1921,6 +1933,7 @@ fn pane_new_inside_a_pane_goes_beside_it_and_moves_no_client() {
         .find(|tab| tab.tab == caller_tab)
         .map(|tab| tab.layout.leaves().len());
     assert_eq!(caller_leaf, Some(2), "the caller's tab has both panes");
+    assert_eq!(zoomed(&client), zoom, "the caller's tab keeps its zoom");
     settle(&mut client);
     assert_eq!(client.tab, Some(shown_tab), "the client stays on its tab");
     assert_eq!(client.leaf, Some(shown_leaf), "and on its pane");

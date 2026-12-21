@@ -167,11 +167,17 @@ impl Daemon {
         let Some(entry) = self.tab_mut(tab) else {
             return;
         };
+        let zoomed = entry.layout.zoomed;
         match (place, beside) {
             (Place::Split(axis), _) => entry.layout.split(beside, leaf.clone(), axis),
             (Place::Stack, Some(beside)) => entry.layout.stack(beside, leaf.clone()),
             (Place::Stack | Place::NewTab, _) => entry.layout.split(None, leaf.clone(), Axis::Row),
             (Place::Floating, _) => entry.layout.float(leaf.clone()),
+        }
+        // A pane that takes no focus leaves a zoom as it was; it waits
+        // behind the zoom.
+        if !target.focus {
+            entry.layout.zoomed = zoomed;
         }
         let inner = entry
             .layout

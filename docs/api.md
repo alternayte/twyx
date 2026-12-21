@@ -107,7 +107,7 @@ twyx never commits, pushes or opens a pull request unless a client calls the met
 
 ### pane.new
 
-With `beside`, the new pane goes into that pane's tab: `place` is taken from that pane, and `tab` opens a new tab in that pane's workspace. No client changes tab or focus for it, and the tab keeps its focus and zoom, so the person goes on where they were; `pane.focus` shows the new pane. Without `cwd`, the pane starts in the directory the `beside` pane is in now. A `beside` pane that is not in a tab is an error.
+With `beside`, the new pane goes into that pane's tab, placed by `place` next to that pane; `tab` opens a new tab in that pane's workspace. No client changes tab or focus for it, and the tab keeps its focus and its zoom, so the person goes on where they were; `pane.focus` shows the new pane. With `stack`, the new pane is the one its stack shows. Without `cwd`, the pane starts in the directory the `beside` pane is in now. A `beside` pane that is not in a tab is an error.
 
 Without `beside`, the new pane goes into the workspace that the interactive client that last had input shows, beside the focused pane of its tab, and takes that tab's focus. Without `cwd`, it starts in the workspace's directory.
 
