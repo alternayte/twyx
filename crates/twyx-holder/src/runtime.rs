@@ -711,6 +711,10 @@ impl Core<'_> {
                 }
                 self.dirty = true;
             }
+            ToHolder::LineAt { client, col, row } => {
+                let (text, at) = self.engine.line_at(col, row).unwrap_or_default();
+                self.send(FromHolder::LineAt { client, text, at });
+            }
             ToHolder::Agent(rules) => self.agent(rules),
             ToHolder::Inject { id, text } => {
                 let result = match self.exited {

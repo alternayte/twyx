@@ -28,6 +28,7 @@ use twyx_core::layout::{
     Cells, Content, Drop, Fractions, Leaf, LeafId, Placed, Side, drop_at, frame_title, rule_at,
     under,
 };
+use twyx_core::links::Target;
 use twyx_core::paths::Paths;
 use twyx_core::theme::DESKTOP;
 use twyx_protocol::client::{
@@ -84,6 +85,8 @@ struct Shared {
     notices: Vec<(String, String, bool, u64)>,
     /// Text found in the files, for the find sheet.
     found: Vec<twyx_protocol::client::FoundText>,
+    /// What modifier-clicks found in the lines the panes' holders gave.
+    opens: Vec<(u64, Target)>,
 }
 
 impl Shared {
@@ -183,6 +186,14 @@ enum Drag {
     Pane,
 }
 
+/// A modifier-click's press: the pane, the pane's cell, and the window's.
+#[derive(Debug, Clone, Copy)]
+struct LinkPress {
+    pane: u64,
+    local: (u16, u16),
+    at: (u16, u16),
+}
+
 /// The tab as the last render placed it, for the mouse.
 #[derive(Debug, Default)]
 struct Placement {
@@ -246,6 +257,9 @@ pub struct Terminal {
     held: Option<u64>,
     /// The link from pane output under the mouse: its pane and link id.
     hover_link: Option<(u64, u32)>,
+    /// A modifier-click's press, which opens what is under it if the
+    /// button comes up on the same cell.
+    link_press: Option<LinkPress>,
     /// The repository the app started in has had its workspace opened.
     opened_here: bool,
     /// The review leaves the last render placed.
@@ -309,6 +323,7 @@ impl Terminal {
             asked: false,
             first: None,
             clipboard: None,
+            opens: Vec::new(),
             workspaces: Workspaces::new(true, None),
             // The first window on a machine offers the agent integrations.
             dialog: Paths::discover()
@@ -363,6 +378,7 @@ impl Terminal {
             selection: None,
             held: None,
             hover_link: None,
+            link_press: None,
             opened_here: false,
             review_leaves: Vec::new(),
             document_leaves: Vec::new(),
@@ -1219,7 +1235,28 @@ impl Terminal {
         let Some(target) = under(&placement.placed, col, row).cloned() else {
             return;
         };
-        if Some(target.leaf.id) != placement.focus {
+        // Cmd-click (Ctrl-click on Linux) opens a link, a URL or a path.
+        let link_click = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        // On a plain URL or path it opens once the button comes up on the
+        // same cell, where a click would select: in a pane whose program
+        // did not ask for the mouse, or with shift held. A program never
+        // sees cmd, so on macOS cmd-click is always twyx's.
+        let takes = event.modifiers.shift || (link_click && cfg!(target_os = "macos"));
+        let pane_at = target.leaf.terminal().map(|pane| pane.raw());
+        let wants = pane_at.is_some_and(|pane| self.placement.mouse.contains(&pane));
+        self.link_press = pane_at
+            .zip(target.local(col, row))
+            .filter(|_| link_click && (takes || !wants))
+            .map(|(pane, local)| LinkPress {
+                pane,
+                local,
+                at: (col, row),
+            });
+        if Some(target.leaf.id) != self.placement.focus {
             self.request(ToDaemon::FocusLeaf {
                 leaf: target.leaf.id,
             });
@@ -1229,7 +1266,7 @@ impl Terminal {
         let Some(local) = target.local(col, row) else {
             return;
         };
-        let Some(pane) = target.leaf.terminal().map(|pane| pane.raw()) else {
+        let Some(pane) = pane_at else {
             return;
         };
         self.selection = None;
@@ -1239,13 +1276,8 @@ impl Terminal {
                 action: SelectAction::Clear,
             });
         }
-        // Cmd-click (Ctrl-click on Linux) asks to open a link, also in a
-        // pane that takes the mouse.
-        let link_click = if cfg!(target_os = "macos") {
-            event.modifiers.platform
-        } else {
-            event.modifiers.control
-        };
+        // A link a program printed (OSC 8) shows its target first, also in
+        // a pane that takes the mouse.
         if link_click {
             let target = {
                 let shared = self.shared();
@@ -1257,17 +1289,24 @@ impl Terminal {
                 })
             };
             if let Some(target) = target {
+                self.link_press = None;
                 self.shared().dialog = Some(Dialog::open_link(&target));
                 cx.notify();
                 return;
             }
         }
-        if self.placement.mouse.contains(&pane) && !event.modifiers.shift {
+        if wants && !takes {
             self.drag = Some(Drag::Pane);
             self.to_pane(&target, col, row, event.button, MouseAction::Press);
         } else if self.holder_selects(pane) {
-            // A double click selects a word, a triple click the line.
-            let unit = match event.click_count {
+            // A double click selects a word, a triple click the line; a
+            // modifier-click is always a click.
+            let count = if self.link_press.is_some() {
+                1
+            } else {
+                event.click_count
+            };
+            let unit = match count {
                 0 | 1 => SelectUnit::Cell,
                 2 => SelectUnit::Word,
                 _ => SelectUnit::Line,
@@ -1316,6 +1355,60 @@ impl Terminal {
         });
     }
 
+    /// Opens the URL or the path at a cell of a pane: from the line the
+    /// pane's holder gives, soft wraps joined, which comes back as
+    /// `LineAt`; or, from a holder before minor 8 or a daemon before
+    /// client protocol minor 20, from the row this window shows.
+    fn open_at(&mut self, pane: u64, (col, row): (u16, u16), cx: &mut Context<Self>) {
+        let found = {
+            let shared = self.shared();
+            let running = shared
+                .panes
+                .get(&pane)
+                .is_some_and(|info| info.state == PaneState::Running);
+            let Some(view) = shared.views.get(&pane) else {
+                return;
+            };
+            if shared.minor >= 20 && running && view.selects {
+                None
+            } else {
+                Some(
+                    view.line_at(col, row)
+                        .and_then(|(text, at)| twyx_core::links::find(&text, at)),
+                )
+            }
+        };
+        match found {
+            None => self.request(ToDaemon::LineAt { pane, col, row }),
+            Some(Some(target)) => self.open_target(pane, target, cx),
+            Some(None) => {}
+        }
+    }
+
+    /// Opens what a modifier-click found: a URL in the browser, as what
+    /// the pane shows is the address; a path in the Neovim of the pane's
+    /// workspace, from where the pane is.
+    fn open_target(&mut self, pane: u64, target: Target, cx: &mut Context<Self>) {
+        match target {
+            Target::Url(url) if twyx_core::text::link_allowed(&url) => cx.open_url(&url),
+            Target::Url(url) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                self.shared().workspaces.message = Some(format!(
+                    "copied {url}: twyx opens only http, https and file links"
+                ));
+                cx.notify();
+            }
+            Target::Path { path, line, .. } => {
+                let minor = self.shared().minor;
+                if minor >= 20 {
+                    self.request(ToDaemon::OpenPathFrom { pane, path, line });
+                } else {
+                    self.request(ToDaemon::OpenInEditor { path, line });
+                }
+            }
+        }
+    }
+
     /// The pane and link id of the link from pane output at a point.
     fn link_at(&self, position: Point<Pixels>) -> Option<(u64, u32)> {
         let (col, row) = self.cell(position)?;
@@ -1336,6 +1429,12 @@ impl Terminal {
         if hover != self.hover_link {
             self.hover_link = hover;
             cx.notify();
+        }
+        // A move off the cell is a drag, not a click.
+        if let Some(press) = self.link_press
+            && self.cell(event.position) != Some(press.at)
+        {
+            self.link_press = None;
         }
         let Some(drag) = self.drag else {
             return;
@@ -1469,11 +1568,19 @@ impl Terminal {
     }
 
     fn on_release(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let press = self.link_press.take();
         let Some((col, row)) = self.cell(event.position) else {
             self.drag = None;
             self.drop = None;
             return;
         };
+        if let Some(press) = press
+            && press.at == (col, row)
+        {
+            self.drag = None;
+            self.open_at(press.pane, press.local, cx);
+            return;
+        }
         match self.drag.take() {
             Some(Drag::Pane) => {
                 if let Some(focused) = self.focused_placed() {
@@ -1639,6 +1746,10 @@ impl Terminal {
         let clipboard = self.shared().clipboard.take();
         if let Some(text) = clipboard {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        let opens = std::mem::take(&mut self.shared().opens);
+        for (pane, target) in opens {
+            self.open_target(pane, target, cx);
         }
 
         if !self.focused_once {
@@ -1843,6 +1954,11 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         FromDaemon::Clipboard { text, .. } => state.clipboard = Some(text),
         FromDaemon::Selected { text, .. } if !text.is_empty() => state.clipboard = Some(text),
         FromDaemon::Selected { .. } => {}
+        FromDaemon::LineAt { pane, text, at } => {
+            if let Some(target) = twyx_core::links::find(&text, at as usize) {
+                state.opens.push((pane, target));
+            }
+        }
         answer @ (FromDaemon::Refused { .. }
         | FromDaemon::Overview(_)
         | FromDaemon::Inbox(_)

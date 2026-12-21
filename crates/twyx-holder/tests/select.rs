@@ -111,6 +111,30 @@ fn a_selection_across_a_soft_wrapped_line_copies_it_as_one_line() {
 }
 
 #[test]
+fn the_line_at_a_cell_is_the_whole_soft_wrapped_line() {
+    let mut pane = pane(&format!("printf 'see %s.\\n' '{URL}'"), 20, 6);
+    pane.wait_for("the wrapped address", || {
+        pane.text().iter().any(|line| line.ends_with("q=1."))
+    });
+    // Fifty-five characters on three rows of twenty; a click on the
+    // third row, column 4, is the forty-fifth.
+    pane.command(ToHolder::LineAt {
+        client: 9,
+        col: 4,
+        row: 2,
+    });
+    pane.wait_for("the line", || !pane.seen.lock().unwrap().lines.is_empty());
+    let (client, text, at) = pane.seen.lock().unwrap().lines[0].clone();
+    assert_eq!(client, 9, "the line is for the client that asked");
+    assert_eq!(text, format!("see {URL}."));
+    assert_eq!(at, 44);
+    assert_eq!(
+        twyx_core::links::find(&text, at as usize),
+        Some(twyx_core::links::Target::Url(URL.to_owned()))
+    );
+}
+
+#[test]
 fn a_drag_past_the_top_reaches_into_the_history() {
     let mut pane = pane("seq 1 200", 40, 10);
     pane.wait_for("the numbers", || {

@@ -981,6 +981,25 @@ pub enum ToDaemon {
         pane: u64,
         action: SelectAction,
     },
+    /// Asks for the line of text at a cell of a pane of the tab this
+    /// client shows, soft wraps joined, as the pane's holder has it; it
+    /// is answered with `LineAt`. Only for a pane whose frames say it
+    /// selects ([`crate::grid::Frame::selects`]). Since minor 20.
+    LineAt {
+        pane: u64,
+        col: u16,
+        row: u16,
+    },
+    /// Opens a file a pane printed the path of, in the Neovim of that
+    /// pane's workspace as `OpenInEditor` does. A relative path is
+    /// relative to the directory the pane is in now, else to its
+    /// workspace's directory; `~/` is the home directory. A path that
+    /// names no file is refused. Since minor 20.
+    OpenPathFrom {
+        pane: u64,
+        path: String,
+        line: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1144,6 +1163,14 @@ pub enum FromDaemon {
     Selected {
         pane: u64,
         text: String,
+    },
+    /// The line of text a `LineAt` asked for, for this client only: soft
+    /// wraps joined, without the blanks at its end, and the index in
+    /// chars of the character on the cell. Since minor 20.
+    LineAt {
+        pane: u64,
+        text: String,
+        at: u32,
     },
 }
 

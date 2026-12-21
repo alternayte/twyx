@@ -620,7 +620,8 @@ impl Daemon {
                 Event::Holder {
                     message: FromHolder::Frame { .. }
                         | FromHolder::Snapshot { .. }
-                        | FromHolder::Selected { .. },
+                        | FromHolder::Selected { .. }
+                        | FromHolder::LineAt { .. },
                     ..
                 } | Event::Tick
             );
@@ -636,7 +637,9 @@ impl Daemon {
             ) || matches!(
                 &event,
                 Event::ClientMessage {
-                    message: ToDaemon::Scroll { .. } | ToDaemon::Select { .. },
+                    message: ToDaemon::Scroll { .. }
+                        | ToDaemon::Select { .. }
+                        | ToDaemon::LineAt { .. },
                     ..
                 }
             );
@@ -991,6 +994,24 @@ impl Daemon {
                 {
                     link.send(ToHolder::Select { client: id, action });
                 }
+            }
+            // As a selection: only a pane of the tab the client shows.
+            ToDaemon::LineAt { pane, col, row } => {
+                let pane = PaneId::from_raw(pane);
+                if self.shows(id, pane)
+                    && let Some(entry) = self.panes.get(&pane)
+                    && let Some(link) = &entry.link
+                    && link.selects()
+                {
+                    link.send(ToHolder::LineAt {
+                        client: id,
+                        col,
+                        row,
+                    });
+                }
+            }
+            ToDaemon::OpenPathFrom { pane, path, line } => {
+                self.open_path_from(id, PaneId::from_raw(pane), &path, line);
             }
             ToDaemon::TakeLease => {
                 if let Some(tab) = self.client(id).and_then(|client| client.tab) {
@@ -1463,6 +1484,18 @@ impl Daemon {
                         FromDaemon::Selected {
                             pane: pane.raw(),
                             text,
+                        },
+                    );
+                }
+            }
+            FromHolder::LineAt { client, text, at } => {
+                if let Some(entry) = self.clients.get(&client) {
+                    self.post(
+                        &entry.out,
+                        FromDaemon::LineAt {
+                            pane: pane.raw(),
+                            text,
+                            at,
                         },
                     );
                 }

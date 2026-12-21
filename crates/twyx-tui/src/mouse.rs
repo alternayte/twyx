@@ -17,6 +17,14 @@
 //! holder, or in copy mode, which has the holder's selection, the client
 //! selects the cells it shows instead, as it did before.
 //!
+//! A click with `ctrl` or `alt` held, where a click would select, opens the
+//! URL or the path under the pointer: in a pane whose program did not ask
+//! for the mouse, or with `shift` held too. A program that asked for the
+//! mouse gets its own `ctrl`-click, as Neovim jumps to a tag with it. The
+//! pane's holder gives the whole line, soft wraps joined (holder protocol
+//! minor 8, through client protocol minor 20); with an older one the
+//! client reads the row it shows.
+//!
 //! The wheel goes to the pane under the pointer, focused or not, and moves
 //! no focus. A program that asked for the mouse gets the wheel; on the
 //! alternate screen a program gets arrow keys, unless it turned alternate
@@ -29,6 +37,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use twyx_core::keys::Mode;
 use twyx_core::layout::{Cells, Fractions, LeafId, Placed, Side, rule_at, under};
+use twyx_core::links::Target;
 use twyx_core::select::Clicks;
 use twyx_protocol::client::{PaneState, ToDaemon};
 use twyx_protocol::grid::MouseMode;
@@ -95,6 +104,21 @@ pub enum Action {
     OpenCopy,
     /// Put this text on the outer terminal's clipboard.
     Copy(String),
+    /// A modifier-click found a URL or a path in a pane's row.
+    Open {
+        pane: u64,
+        target: Target,
+    },
+}
+
+/// A press that opens what is under it if the button comes up on the
+/// same cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinkPress {
+    pane: u64,
+    /// The cell, in the pane's cells and on the outer terminal.
+    local: (u16, u16),
+    at: (u16, u16),
 }
 
 #[derive(Debug)]
@@ -111,6 +135,8 @@ pub struct Mouse {
     clicks: Clicks,
     /// The pane that shows the selection this client made last.
     shown: Option<u64>,
+    /// A modifier-click's press, until its release.
+    link: Option<LinkPress>,
 }
 
 impl Default for Mouse {
@@ -128,6 +154,7 @@ impl Mouse {
             selects: true,
             clicks: Clicks::default(),
             shown: None,
+            link: None,
         }
     }
 
@@ -192,6 +219,7 @@ impl Mouse {
         let (col, row) = (mouse.column, mouse.row);
         let placed = scene.placed();
         let mut actions = Vec::new();
+        self.link = None;
         // Any press ends the selection shown, wherever it is.
         if let Some(pane) = self.shown.take() {
             actions.push(select(pane, SelectAction::Clear));
@@ -237,10 +265,28 @@ impl Mouse {
         let Some(target) = under(&placed, col, row) else {
             return actions;
         };
+        let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+        let opens = mouse
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        // A modifier-click opens what is under it where a click selects:
+        // a program that asked for the mouse gets it unless shift is held.
+        let link = target
+            .leaf
+            .terminal()
+            .map(|pane| pane.raw())
+            .zip(target.local(col, row))
+            .filter(|(pane, _)| opens && (shift || !wants_mouse(scene, *pane)))
+            .map(|(pane, local)| LinkPress {
+                pane,
+                local,
+                at: (col, row),
+            });
         if Some(target.leaf.id) != scene.focus {
             actions.push(Action::Send(ToDaemon::FocusLeaf {
                 leaf: target.leaf.id,
             }));
+            self.link = link;
             return actions;
         }
         let Some(local) = target.local(col, row) else {
@@ -249,11 +295,20 @@ impl Mouse {
         let Some(pane) = target.leaf.terminal().map(|pane| pane.raw()) else {
             return actions;
         };
-        if wants_mouse(scene, pane) && !mouse.modifiers.contains(KeyModifiers::SHIFT) {
+        if wants_mouse(scene, pane) && !shift {
             self.drag = Some(Drag::Pane);
             actions.extend(to_focused(scene, mouse));
         } else if self.selects && holder_selects(scene, pane) {
-            let unit = match self.clicks.press(Instant::now(), pane, local) {
+            self.link = link;
+            // A modifier-click is a click: a second one opens again
+            // rather than selecting a word.
+            let count = if link.is_some() {
+                self.clicks.reset();
+                1
+            } else {
+                self.clicks.press(Instant::now(), pane, local)
+            };
+            let unit = match count {
                 1 => SelectUnit::Cell,
                 2 => SelectUnit::Word,
                 _ => SelectUnit::Line,
@@ -274,6 +329,7 @@ impl Mouse {
             }
             self.drag = Some(Drag::Held(held));
         } else {
+            self.link = link;
             self.drag = Some(Drag::Select(Selection {
                 pane,
                 anchor: local,
@@ -281,6 +337,25 @@ impl Mouse {
             }));
         }
         actions
+    }
+
+    /// What a modifier-click opens, once its button came up where it went
+    /// down: the line the pane's holder gives, or the client's own row of
+    /// a pane whose holder cannot give it.
+    fn open(&mut self, scene: &Scene<'_>, press: LinkPress) -> Option<Action> {
+        let pane = press.pane;
+        let (col, row) = press.local;
+        let view = scene.views.get(&pane)?;
+        let running = scene
+            .panes
+            .get(&pane)
+            .is_some_and(|info| info.state == PaneState::Running);
+        if self.selects && running && view.selects {
+            return Some(Action::Send(ToDaemon::LineAt { pane, col, row }));
+        }
+        let (text, at) = view.line_at(col, row)?;
+        let target = twyx_core::links::find(&text, at)?;
+        Some(Action::Open { pane, target })
     }
 
     /// A drag, or the release that ends it, of a selection the holder
@@ -340,6 +415,10 @@ impl Mouse {
     }
 
     fn drag(&mut self, scene: &Scene<'_>, mouse: MouseEvent, at: (u16, u16)) -> Vec<Action> {
+        // A drag off the cell is no click.
+        if self.link.is_some_and(|press| press.at != at) {
+            self.link = None;
+        }
         let Some(drag) = self.drag else {
             return to_focused(scene, mouse).into_iter().collect();
         };
@@ -407,6 +486,14 @@ impl Mouse {
     }
 
     fn release(&mut self, scene: &Scene<'_>, mouse: MouseEvent) -> Vec<Action> {
+        let link = self
+            .link
+            .take()
+            .filter(|press| press.at == (mouse.column, mouse.row));
+        if let Some(press) = link {
+            self.drag = None;
+            return self.open(scene, press).into_iter().collect();
+        }
         if let Some(Drag::Held(held)) = self.drag {
             // Where the button came up, then the copy, of what the holder
             // selected: the copy happens on the release.
@@ -674,6 +761,8 @@ mod tests {
         old_holders: bool,
         /// The holders keep the selection: minor 8 or later.
         holders_select: bool,
+        /// The modifiers held with each event.
+        modifiers: KeyModifiers,
     }
 
     /// A shell's screen with 100 lines of history, at its live screen.
@@ -691,6 +780,7 @@ mod tests {
                 keymap: Keymap::default(),
                 old_holders: false,
                 holders_select: true,
+                modifiers: KeyModifiers::NONE,
             }
         }
 
@@ -794,7 +884,7 @@ mod tests {
                     kind,
                     column,
                     row,
-                    modifiers: KeyModifiers::NONE,
+                    modifiers: self.modifiers,
                 },
             )
         }
@@ -1167,5 +1257,107 @@ mod tests {
         let mut two = Two::new(shell());
         two.keymap.open(Mode::Copy);
         assert_eq!(copies(&two, &mut Mouse::default()), []);
+    }
+
+    fn line_at(pane: u64, col: u16) -> Vec<Action> {
+        vec![Action::Send(ToDaemon::LineAt { pane, col, row: 0 })]
+    }
+
+    #[test]
+    fn a_modifier_click_asks_the_holder_for_the_line_under_it() {
+        let mut two = Two::new(shell());
+        let mut mouse = Mouse::default();
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            two.modifiers = modifiers;
+            assert_eq!(two.take(&mut mouse, DOWN, RIGHT).0, []);
+            assert_eq!(two.take(&mut mouse, UP, RIGHT).0, line_at(2, 2));
+            // Twice is no double click: it asks again.
+            assert_eq!(two.take(&mut mouse, DOWN, RIGHT).0, []);
+            assert_eq!(two.take(&mut mouse, UP, RIGHT).0, line_at(2, 2));
+        }
+        // On another pane, it focuses it too.
+        two.modifiers = KeyModifiers::CONTROL;
+        assert_eq!(
+            two.take(&mut mouse, DOWN, LEFT).0,
+            [Action::Send(ToDaemon::FocusLeaf { leaf: LeafId(1) })]
+        );
+        assert_eq!(two.take(&mut mouse, UP, LEFT).0, line_at(1, 2));
+        // A plain click asks nothing.
+        two.modifiers = KeyModifiers::NONE;
+        two.take(&mut mouse, DOWN, RIGHT);
+        assert_eq!(two.take(&mut mouse, UP, RIGHT).0, []);
+    }
+
+    #[test]
+    fn a_modifier_drag_still_selects() {
+        let mut two = Two::new(shell());
+        two.modifiers = KeyModifiers::CONTROL;
+        let mut mouse = Mouse::default();
+        assert_eq!(two.take(&mut mouse, DOWN, RIGHT).0, []);
+        assert_eq!(
+            two.take(&mut mouse, DRAG, RIGHT + 3).0,
+            [start(2, 0, SelectUnit::Cell), extend(5, 0, 0)]
+        );
+        // Back on the cell it started on, it is still a drag.
+        assert_eq!(two.take(&mut mouse, DRAG, RIGHT).0, [extend(2, 0, 0)]);
+        assert_eq!(
+            two.take(&mut mouse, UP, RIGHT).0,
+            [select(2, SelectAction::Copy)]
+        );
+    }
+
+    #[test]
+    fn a_program_that_asked_for_the_mouse_gets_its_ctrl_click_unless_shift_is_held() {
+        let mut two = Two::new(shell());
+        two.views[1].modes.mouse = MouseMode::Click;
+        two.modifiers = KeyModifiers::CONTROL;
+        let mut mouse = Mouse::default();
+        assert!(matches!(
+            two.take(&mut mouse, DOWN, RIGHT).0.as_slice(),
+            [Action::Send(ToDaemon::Input(_))]
+        ));
+        assert!(matches!(
+            two.take(&mut mouse, UP, RIGHT).0.as_slice(),
+            [Action::Send(ToDaemon::Input(_))]
+        ));
+        two.modifiers = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert_eq!(two.take(&mut mouse, DOWN, RIGHT).0, []);
+        assert_eq!(two.take(&mut mouse, UP, RIGHT).0, line_at(2, 2));
+    }
+
+    #[test]
+    fn an_older_holder_or_daemon_opens_what_the_row_shows() {
+        let mut view = shell();
+        for (cell, ch) in view.cells[0].iter_mut().zip("a.rs:3".chars()) {
+            cell.text = ch.to_string();
+        }
+        let mut two = Two::new(shell());
+        two.views[1] = view;
+        two.modifiers = KeyModifiers::ALT;
+        let opens = Action::Open {
+            pane: 2,
+            target: Target::Path {
+                path: "a.rs".to_owned(),
+                line: Some(3),
+                col: None,
+            },
+        };
+        two.holders_select = false;
+        let mut mouse = Mouse::default();
+        two.take(&mut mouse, DOWN, RIGHT);
+        assert_eq!(
+            two.take(&mut mouse, UP, RIGHT).0,
+            std::slice::from_ref(&opens)
+        );
+        two.holders_select = true;
+        let mut old = Mouse {
+            selects: false,
+            ..Mouse::default()
+        };
+        two.take(&mut old, DOWN, RIGHT);
+        assert_eq!(two.take(&mut old, UP, RIGHT).0, [opens]);
+        // A blank cell opens nothing.
+        two.take(&mut old, DOWN, RIGHT + 4);
+        assert_eq!(two.take(&mut old, UP, RIGHT + 4).0, []);
     }
 }

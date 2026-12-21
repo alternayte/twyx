@@ -34,6 +34,12 @@ impl Outer {
 
     /// Answers the probe with these kitty keyboard flags, or not at all.
     fn start_with_flags(sandbox: &Sandbox, flags: Option<u8>) -> Self {
+        Self::start_with_env(sandbox, flags, &[])
+    }
+
+    /// As `start_with_flags`, with these variables set for the client, or
+    /// removed where the value is `None`.
+    fn start_with_env(sandbox: &Sandbox, flags: Option<u8>, env: &[(&str, Option<&str>)]) -> Self {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 30,
@@ -50,6 +56,12 @@ impl Outer {
         command.env("HOME", &sandbox.root);
         command.env("SHELL", "/bin/sh");
         command.env("TERM", "xterm-256color");
+        for (name, value) in env {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            }
+        }
         let child = pair.slave.spawn_command(command).expect("start the client");
         drop(pair.slave);
 
@@ -393,7 +405,21 @@ fn the_wheel_scrolls_a_shell_back_without_copy_mode_and_typing_reaches_it() {
 /// A client on a sandbox whose pane is a shell that has run a command: no
 /// offer over the pane, and no copy with this machine's own clipboard tool.
 fn shell_ready(name: &str) -> (Sandbox, Outer) {
+    shell_ready_with(name, |_| Vec::new())
+}
+
+/// As `shell_ready`, with the variables `env` gives for the sandbox set for
+/// the client, or removed where the value is `None`.
+fn shell_ready_with(
+    name: &str,
+    env: impl FnOnce(&Sandbox) -> Vec<(&'static str, Option<String>)>,
+) -> (Sandbox, Outer) {
     let mut sandbox = Sandbox::new(name);
+    let env = env(&sandbox);
+    let env: Vec<(&str, Option<&str>)> = env
+        .iter()
+        .map(|(name, value)| (*name, value.as_deref()))
+        .collect();
     let state = sandbox.root.join("state/twyx");
     std::fs::create_dir_all(&state).expect("create the state directory");
     std::fs::write(state.join("integrations-offered"), "").expect("write the marker");
@@ -402,7 +428,7 @@ fn shell_ready(name: &str) -> (Sandbox, Outer) {
     std::fs::write(config.join("config.toml"), "[clipboard]\nnative = false\n")
         .expect("write the config");
     sandbox.start();
-    let outer = Outer::start(&sandbox);
+    let outer = Outer::start_with_env(&sandbox, Some(0), &env);
     outer.wait_for(b"\x1b[>5u");
     outer.send(b"echo ready-$((6*7))\r");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -454,6 +480,170 @@ fn a_drag_across_a_wrapped_line_copies_it_as_one_line() {
     outer.wait_for_after(
         before,
         twyx_tui::clipboard::osc52("src/engine/ghostty.rs:742").as_bytes(),
+    );
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
+}
+
+#[test]
+fn a_ctrl_click_on_a_printed_path_opens_neovim_at_its_line() {
+    let (sandbox, mut outer) = shell_ready("terminal-path");
+    // The file is in a directory the shell went into, not the workspace's.
+    let sub = sandbox.root.join("sub/src");
+    std::fs::create_dir_all(&sub).expect("create the directory");
+    std::fs::write(sub.join("x.rs"), "one\ntwo\nthree\nfour\n").expect("write the file");
+    outer.send(
+        b"cd sub; printf '\\033[H\\033[2J'; printf 'error at (%s), see %s\\n' src/x.rs:3 src/nope.rs:9\r",
+    );
+    outer.wait_for(b"error at (src/x.rs:3), see src/nope.rs:9");
+    std::thread::sleep(Duration::from_millis(500));
+    // The pane's cells start at column 1, row 2: `src/nope.rs:9` at column
+    // 28, which names no file.
+    let before = outer.seen().len();
+    ctrl_click(&outer, 30, 2);
+    outer.wait_for_after(before, b"no file src/nope.rs");
+    // `src/x.rs:3` at column 11.
+    ctrl_click(&outer, 14, 2);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut editing = String::new();
+    while editing != "x.rs:3" {
+        assert!(
+            Instant::now() < deadline,
+            "Neovim never edited x.rs at line 3: {editing:?}; the terminal last got:\n{}",
+            String::from_utf8_lossy(&outer.seen()[outer.seen().len().saturating_sub(1500)..])
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        // Neovim's default server lives in the runtime directory.
+        let socket = std::fs::read_dir(sandbox.root.join("run"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("nvim."))
+            });
+        let Some(socket) = socket else {
+            continue;
+        };
+        let output = std::process::Command::new("nvim")
+            .args([
+                "--server",
+                &socket.to_string_lossy(),
+                "--remote-expr",
+                "expand('%:p') .. ':' .. line('.')",
+            ])
+            .output()
+            .expect("ask Neovim");
+        let answer = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if let Some(name) = answer.strip_prefix(&format!("{}/", sub.display())) {
+            editing = name.to_owned();
+        }
+    }
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
+}
+
+/// The client's PATH with a program in place of `open` and `xdg-open`
+/// first, which writes each URL it is given to `opened` rather than start
+/// a browser.
+fn fake_opener(sandbox: &Sandbox) -> String {
+    let bin = sandbox.root.join("bin");
+    std::fs::create_dir_all(&bin).expect("create the bin directory");
+    let opened = sandbox.root.join("opened");
+    for name in ["open", "xdg-open"] {
+        let program = bin.join(name);
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n",
+                opened.display()
+            ),
+        )
+        .expect("write the opener");
+        std::fs::set_permissions(
+            &program,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("make the opener runnable");
+    }
+    format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+/// A click with `ctrl` held at a cell of the outer terminal: in SGR mouse
+/// reports, 16 is ctrl, 8 alt and 4 shift.
+fn ctrl_click(outer: &Outer, col: u16, row: u16) {
+    left(outer, 16, col, row, false);
+    left(outer, 16, col, row, true);
+}
+
+#[test]
+fn a_ctrl_click_on_a_wrapped_url_opens_all_of_it_with_the_systems_opener() {
+    let (sandbox, mut outer) = shell_ready_with("terminal-url", |sandbox| {
+        vec![
+            ("PATH", Some(fake_opener(sandbox))),
+            ("SSH_CONNECTION", None),
+            ("SSH_TTY", None),
+        ]
+    });
+    // The pane is 98 cells wide: the address goes on past the first row.
+    let address = format!("https://example.com/{}", "0".repeat(130));
+    outer.send(b"printf '\\033[H\\033[2J'; printf 'see https://example.com/%0130d.\\n' 0\r");
+    outer.wait_for(b"0000000000000");
+    std::thread::sleep(Duration::from_millis(500));
+    let before = outer.seen().len();
+    // On its second row; alt opens it as ctrl does.
+    left(&outer, 8, 20, 3, false);
+    left(&outer, 8, 20, 3, true);
+    outer.wait_for_after(before, b"opened https://example.com/000");
+    let opened = sandbox.root.join("opened");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !opened.exists() {
+        assert!(Instant::now() < deadline, "the opener never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        std::fs::read_to_string(&opened).expect("read what was opened"),
+        format!("{address}\n"),
+        "the whole address, without the full stop after it"
+    );
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
+}
+
+#[test]
+fn over_ssh_a_ctrl_click_on_a_url_copies_it_and_says_so() {
+    let (sandbox, mut outer) = shell_ready_with("terminal-url-ssh", |sandbox| {
+        vec![
+            ("PATH", Some(fake_opener(sandbox))),
+            (
+                "SSH_CONNECTION",
+                Some("10.0.0.1 50000 10.0.0.2 22".to_owned()),
+            ),
+        ]
+    });
+    outer.send(b"printf '\\033[H\\033[2J'; printf '%s\\n' 'see https://example.com/ssh.'\r");
+    outer.wait_for(b"see https://example.com/ssh.");
+    std::thread::sleep(Duration::from_millis(500));
+    let before = outer.seen().len();
+    ctrl_click(&outer, 10, 2);
+    outer.wait_for_after(
+        before,
+        twyx_tui::clipboard::osc52("https://example.com/ssh").as_bytes(),
+    );
+    outer.wait_for_after(
+        before,
+        b"copied https://example.com/ssh: this client runs over SSH",
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !sandbox.root.join("opened").exists(),
+        "no opener runs over SSH"
     );
     outer.signal(rustix::process::Signal::TERM);
     outer.wait_exit();

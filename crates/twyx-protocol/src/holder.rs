@@ -185,6 +185,15 @@ pub enum ToHolder {
         client: u64,
         action: SelectAction,
     },
+    /// Asks for the line of text at a cell of the viewport, for `client`,
+    /// which hears it as `FromHolder::LineAt`: every row a soft wrap made
+    /// of it, joined, as a modifier-click reads a URL or a path that
+    /// wrapped. Since minor 8.
+    LineAt {
+        client: u64,
+        col: u16,
+        row: u16,
+    },
 }
 
 /// What a press selects. Since minor 8.
@@ -278,6 +287,14 @@ pub enum FromHolder {
     Selected {
         client: u64,
         text: String,
+    },
+    /// The line a `LineAt` asked for: its text, a wide character as
+    /// itself and a blank cell as a space, without the blanks at its end,
+    /// and the index in chars of the character on the cell. Since minor 8.
+    LineAt {
+        client: u64,
+        text: String,
+        at: u32,
     },
 }
 
