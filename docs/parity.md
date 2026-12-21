@@ -25,6 +25,8 @@ twyx has two clients: the TUI and the desktop app. Both attach to the same daemo
 | Mouse wheel to the pane | full | full |
 | Wheel scrollback without copy mode, on the pane under the pointer, with its position on the frame | full | partial: the wheel reaches the focused pane only, and a shell's history scrolls in copy mode |
 | Open a link from pane output (OSC 8) | full: your terminal opens it | full: cmd-click shows the target first |
+| Click a plain URL or a `file:line` path in pane output, wrapped or not, to open it in the browser or in Neovim | full: `ctrl`-click or `alt`-click; over SSH the URL is copied | full: `cmd`-click, `ctrl`-click on Linux |
+| Underline a URL or a path while the modifier is held | none: the TUI does not see the modifier alone | none: only OSC 8 links are underlined |
 | Two clients on one tab, with the size lease | full | full |
 
 ## Projects and workspaces
