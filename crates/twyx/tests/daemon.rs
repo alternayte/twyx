@@ -2400,4 +2400,13 @@ fn a_bell_in_a_background_tab_rings_once_and_marks_the_pane_until_it_is_seen() {
         .send(&ToDaemon::SelectTab { tab: bell_tab })
         .expect("select the bell's tab");
     client.wait_until("the mark gone", |c| c.bells.is_empty());
+
+    // A client that comes is told of the marks even when there are none:
+    // one that comes back after a restart still shows the old ones.
+    let mut second = sandbox.connect(80, 10);
+    let panes = second.expect("the bell marks", |message| match message {
+        FromDaemon::Bells { panes } => Some(panes.clone()),
+        _ => None,
+    });
+    assert_eq!(panes, Vec::<u64>::new());
 }

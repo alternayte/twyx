@@ -11,6 +11,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # mlugg/setup-zig has no release on Node 24 yet: run its Node 20 code there.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   RUSTFLAGS: -D warnings
 
 jobs:
@@ -22,7 +24,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: taiki-e/install-action@v2
         with:
           tool: just,cargo-deny
@@ -58,7 +60,7 @@ jobs:
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: taiki-e/install-action@v2
         with:
           tool: just

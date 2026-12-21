@@ -33,7 +33,8 @@
 //! was drawn there.
 //!
 //! The wheel goes to the pane under the pointer, focused or not, and moves
-//! no focus. A program that asked for the mouse gets the wheel; on the
+//! no focus. [`twyx_protocol::wheel`] says what it does there, as in the
+//! desktop client. A program that asked for the mouse gets the wheel; on the
 //! alternate screen a program gets arrow keys, unless it turned alternate
 //! scroll off; anywhere else the wheel scrolls the pane's viewport through
 //! its history, with no mode to leave: the next key typed into the pane
@@ -48,9 +49,10 @@ use twyx_core::links::Target;
 use twyx_core::select::Clicks;
 use twyx_protocol::client::{PaneState, TOO_OLD_TO_MOVE, ToDaemon};
 use twyx_protocol::grid::MouseMode;
-use twyx_protocol::holder::{CopyAction, SelectAction, SelectUnit};
-use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
+use twyx_protocol::holder::{SelectAction, SelectUnit};
 pub use twyx_protocol::view::Selection;
+use twyx_protocol::view::View;
+use twyx_protocol::wheel::{Over, Wheel};
 
 use crate::chrome::bars::Slot;
 use crate::compositor::Scene;
@@ -644,25 +646,14 @@ impl Mouse {
         let Some(pane) = target.leaf.terminal().map(|pane| pane.raw()) else {
             return Vec::new();
         };
-        let focused = Some(target.leaf.id) == scene.focus;
-        let running = scene
-            .panes
-            .get(&pane)
-            .is_some_and(|info| info.state == PaneState::Running);
-        if !running || !wants_mouse(scene, pane) || (!focused && !self.targets) {
+        let Some(view) = scene.views.get(&pane) else {
+            return Vec::new();
+        };
+        let over = self.over(scene, target, pane, view);
+        if !over.sideways() {
             return Vec::new();
         }
-        local(target, mouse)
-            .and_then(|local| input::to_input(Event::Mouse(local)))
-            .map(|event| {
-                Action::Send(if focused {
-                    ToDaemon::Input(event)
-                } else {
-                    ToDaemon::InputTo { pane, event }
-                })
-            })
-            .into_iter()
-            .collect()
+        report(&over, target, mouse)
     }
 
     /// The wheel over the pane under the pointer.
@@ -680,78 +671,34 @@ impl Mouse {
         let Some(view) = scene.views.get(&pane) else {
             return Vec::new();
         };
-        let focused = Some(target.leaf.id) == scene.focus;
+        let over = self.over(scene, target, pane, view);
         let up = mouse.kind == MouseEventKind::ScrollUp;
         let notch = i32::from(self.notch.max(1));
-        let lines = if up { -notch } else { notch };
-        // The old way, copy mode, for a daemon from before minor 18 or a
-        // holder from before minor 7 that outlived an upgrade: neither
-        // scrolls a viewport without it, and copy mode reaches only the
-        // focused pane.
-        let old = !self.targets || !view.viewport.scrolls;
-        if old && !focused {
-            return Vec::new();
+        let wheel = over.wheel(up);
+        if wheel == Wheel::Report {
+            return report(&over, target, mouse);
         }
-        // Copy mode the user opened scrolls its own cursor, as it always
-        // did. A holder that scrolls does that for a Scroll to its pane, so
-        // a wheel over another pane never moves the one in copy mode.
-        if focused && scene.keymap.mode() == Mode::Copy {
-            return vec![Action::Send(if old {
-                ToDaemon::Copy(CopyAction::Scroll(lines))
-            } else {
-                ToDaemon::Scroll { pane, lines }
-            })];
+        let opens = (wheel == Wheel::OpenCopy).then_some(Action::OpenCopy);
+        let sent = over.scroll(wheel, if up { -notch } else { notch });
+        opens
+            .into_iter()
+            .chain(sent.into_iter().map(Action::Send))
+            .collect()
+    }
+
+    /// The pane under the pointer, for what the wheel does there.
+    fn over<'a>(&self, scene: &Scene<'_>, target: &Placed, pane: u64, view: &'a View) -> Over<'a> {
+        Over {
+            pane,
+            view,
+            running: scene
+                .panes
+                .get(&pane)
+                .is_some_and(|info| info.state == PaneState::Running),
+            focused: Some(target.leaf.id) == scene.focus,
+            copying: scene.keymap.mode() == Mode::Copy,
+            targets: self.targets,
         }
-        let running = scene
-            .panes
-            .get(&pane)
-            .is_some_and(|info| info.state == PaneState::Running);
-        let input = |event: InputEvent| {
-            Action::Send(if focused {
-                ToDaemon::Input(event)
-            } else {
-                ToDaemon::InputTo { pane, event }
-            })
-        };
-        if running && view.modes.mouse != MouseMode::Off {
-            return local(target, mouse)
-                .and_then(|local| input::to_input(Event::Mouse(local)))
-                .map(input)
-                .into_iter()
-                .collect();
-        }
-        if view.modes.alt_screen {
-            // Alternate scroll (DECSET 1007), on unless the program turned it
-            // off: the program gets arrow keys, as a terminal sends them.
-            if !running || !view.viewport.alternate_scroll {
-                return Vec::new();
-            }
-            let code = if up { KeyCode::Up } else { KeyCode::Down };
-            return (0..notch)
-                .map(|_| input(InputEvent::Key(KeyEvent::press(code, Modifiers::empty()))))
-                .collect();
-        }
-        // A pane whose holder is gone has no history to scroll.
-        if !running {
-            return Vec::new();
-        }
-        if old {
-            // Copy mode shows in the status bar and closes with its keys;
-            // only up into a history there is.
-            return if up && view.viewport.up < view.scrollback {
-                vec![
-                    Action::OpenCopy,
-                    Action::Send(ToDaemon::Copy(CopyAction::Scroll(lines))),
-                ]
-            } else {
-                Vec::new()
-            };
-        }
-        // The holder knows where the viewport is and stops it at either
-        // end; down at the live screen moves nothing there. The viewport
-        // here is only as new as the pane's last frame, and a burst of
-        // notches, up then down, comes before the next one.
-        vec![Action::Send(ToDaemon::Scroll { pane, lines })]
     }
 }
 
@@ -831,6 +778,15 @@ fn to_focused(scene: &Scene<'_>, mouse: MouseEvent) -> Option<Action> {
         .map(|event| Action::Send(ToDaemon::Input(event)))
 }
 
+/// The wheel as a mouse report to a pane whose program asked for them.
+fn report(over: &Over<'_>, target: &Placed, mouse: MouseEvent) -> Vec<Action> {
+    local(target, mouse)
+        .and_then(|local| input::to_input(Event::Mouse(local)))
+        .map(|event| Action::Send(over.input(event)))
+        .into_iter()
+        .collect()
+}
+
 /// The event in a pane's own cells, cut to its edges.
 fn local(target: &Placed, mouse: MouseEvent) -> Option<MouseEvent> {
     let inner = target.inner;
@@ -865,8 +821,10 @@ mod tests {
     use twyx_core::pane::PaneId;
     use twyx_core::theme::{Theme, Variant};
     use twyx_protocol::client::{Launch, PaneInfo, TabInfo, WorkspaceInfo};
-    use twyx_protocol::input::{MouseAction, MouseButton as Button};
-    use twyx_protocol::view::View;
+    use twyx_protocol::holder::CopyAction;
+    use twyx_protocol::input::{
+        InputEvent, KeyCode, KeyEvent, Modifiers, MouseAction, MouseButton as Button,
+    };
 
     use super::*;
     use crate::chrome::{Depth, Pen};

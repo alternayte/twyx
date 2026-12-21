@@ -54,7 +54,7 @@ pub fn key_event(event: &KeyDownEvent) -> Option<KeyEvent> {
     let keystroke = &event.keystroke;
     Some(KeyEvent {
         code: key_code(keystroke)?,
-        mods: modifiers(keystroke),
+        mods: modifiers(&keystroke.modifiers),
         kind: KeyKind::Press,
         text: text(keystroke),
         shifted: None,
@@ -88,13 +88,13 @@ fn key_code(keystroke: &Keystroke) -> Option<KeyCode> {
     })
 }
 
-fn modifiers(keystroke: &Keystroke) -> Modifiers {
+pub fn modifiers(held: &gpui::Modifiers) -> Modifiers {
     let mut mods = Modifiers::empty();
-    mods.set(Modifiers::SHIFT, keystroke.modifiers.shift);
-    mods.set(Modifiers::CTRL, keystroke.modifiers.control);
-    mods.set(Modifiers::ALT, keystroke.modifiers.alt);
-    mods.set(Modifiers::SUPER, keystroke.modifiers.platform);
-    mods.set(Modifiers::META, keystroke.modifiers.function);
+    mods.set(Modifiers::SHIFT, held.shift);
+    mods.set(Modifiers::CTRL, held.control);
+    mods.set(Modifiers::ALT, held.alt);
+    mods.set(Modifiers::SUPER, held.platform);
+    mods.set(Modifiers::META, held.function);
     mods
 }
 

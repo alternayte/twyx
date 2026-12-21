@@ -172,12 +172,13 @@ impl Daemon {
         }
     }
 
-    /// Gives a client that just came the marks there are.
+    /// Gives a client that just came the marks there are, even none: a
+    /// client that comes back after a restart still shows the old ones.
     pub(crate) fn hello_bells(&self, client: u64) {
         let Some(client) = self.clients.get(&client) else {
             return;
         };
-        if client.interactive && client.minor >= BELL_MINOR && !self.bells_told.is_empty() {
+        if client.interactive && client.minor >= BELL_MINOR {
             self.post(
                 &client.out,
                 FromDaemon::Bells {

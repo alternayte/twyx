@@ -100,13 +100,13 @@ turn-finished = "inbox"
 
 ## `[bell]`
 
-A bell from a pane with no agent session, as `printf '\a'` rings it, rings your terminal's bell through the TUI that shows the pane's workspace, else through the client you used last, at most once a second. A notification a program sends with OSC 9 or OSC 777 goes out as an agent's does, to one client and never for a pane you can see (see [`[notifications]`](#notifications)), without a sound.
+A bell from a pane with no agent session, as `printf '\a'` rings it, rings through the client that shows the pane's workspace, else through the one you used last, at most once a second. A notification a program sends with OSC 9 or OSC 777 goes out as an agent's does, to one client and never for a pane you can see (see [`[notifications]`](#notifications)), without a sound.
 
 A bell or a notification from a pane you cannot see marks the pane with `♪` until you see it: its tab in the tab bar, and its row and the rows of its workspace, worktree and project in the sidebar. A pane counts as seen once it is in view in a focused client. An agent session's bell and notifications are the agent's: they move its state and its inbox item instead.
 
 | Key | Values | Default |
 |---|---|---|
-| `audible` | `true`, `false` | `true`: a pane's bell rings your terminal's |
+| `audible` | `true`, `false` | `true`: a pane's bell rings, in your terminal or with the system's bell in the desktop app |
 
 With `false`, a bell still marks the pane.
 
@@ -148,7 +148,7 @@ The wheel scrolls the pane under the pointer. See [keys](keys.md#the-mouse).
 
 | Key | Values | Default |
 |---|---|---|
-| `scroll-lines` | the lines one notch of the wheel scrolls, from 1 to 100 | `3` |
+| `scroll-lines` | the lines one notch of the wheel scrolls, from 1 to 100; a trackpad in the desktop app follows your fingers instead | `3` |
 
 A program on the alternate screen gets that many arrow keys a notch. A program that asked for the mouse gets the wheel itself, a notch at a time.
 
