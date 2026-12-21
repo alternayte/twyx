@@ -24,7 +24,14 @@ use support::{Client, Sandbox, new_pane_at, sh};
 /// `notify` lines run. `hook-` lines report as a hook does, with the
 /// session on stdin. `posttool-` lines report an event, then a tool that
 /// ran, as Claude Code's post-tool hook of integration version 2 does.
+/// `nest-` lines run the agent again as a tool, through a shell, and that
+/// run reports as a hook does with its own session.
 const FAKE_AGENT: &str = r#"#!/bin/sh
+if [ "$1" = --nested ]; then
+  printf '{"session_id":"s-99"}' |
+    "TWYX" notify "$2" --agent fakeagent --session-from-stdin session_id
+  exit 0
+fi
 [ "$1" = --resume ] && printf 'resumed %s\n' "$2"
 printf 'fake agent ready\n> '
 while IFS= read -r line; do
@@ -39,6 +46,9 @@ while IFS= read -r line; do
       printf '{"session_id":"s-42","hook_event_name":"PostToolUse"}' |
         "TWYX" notify working --agent fakeagent --session-from-stdin session_id
       printf 'TOOL RAN\n' ;;
+    nest-*) "TWYX" notify working --agent fakeagent
+      sh -c "'$0' --nested '${line#nest-}'; true"
+      printf 'NESTED RAN\n' ;;
     quit) exit 0 ;;
   esac
   printf '> '
@@ -477,4 +487,53 @@ fn a_tool_that_ran_means_working_only_after_an_approval() {
     // The tool ran because the user granted the approval.
     client.type_text("posttool-awaiting-approval\r");
     wait_for_state(&mut client, pane, AgentState::Working, Source::Integration);
+}
+
+#[test]
+fn an_agent_the_panes_agent_runs_as_a_tool_reports_nothing_for_the_pane() {
+    let mut sandbox = Sandbox::new("anested");
+    let agent = install(&sandbox, "fakeagent", FAKE_RULES, FAKE_AGENT);
+    sandbox.start();
+    let mut client = sandbox.connect(60, 10);
+    client.send(&ToDaemon::WatchOverview).expect("watch");
+    let pane = start(&sandbox, &mut client, &agent);
+    wait_for_state(
+        &mut client,
+        pane,
+        AgentState::AwaitingPrompt,
+        Source::Screen,
+    );
+    client.type_text("hook-session\r");
+    client.wait_until("the session reference", |c| {
+        reported(c, pane).2.as_deref() == Some("s-42")
+    });
+
+    client.type_text("nest-turn-finished\r");
+    client.wait_for_text(pane, "NESTED RAN");
+    assert_eq!(
+        reported(&client, pane),
+        (
+            AgentState::Working,
+            Source::Integration,
+            Some("s-42".to_owned())
+        ),
+        "the nested run's end and session are not the pane's"
+    );
+    assert!(
+        !client
+            .inbox
+            .iter()
+            .any(|item| item.pane == pane && item.reason == Reason::TurnFinished),
+        "{:?}",
+        client.inbox
+    );
+
+    // The pane's own agent still reports.
+    client.type_text("hook-turn-finished\r");
+    wait_for_state(
+        &mut client,
+        pane,
+        AgentState::AwaitingPrompt,
+        Source::Integration,
+    );
 }

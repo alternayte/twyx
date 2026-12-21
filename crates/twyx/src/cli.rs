@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use twyx_core::agent::AgentKinds;
 use twyx_core::pane::PaneId;
 use twyx_core::paths::Paths;
 use twyx_core::theme::Variant;
@@ -806,6 +807,17 @@ fn notify(event: NotifyEvent, agent: Option<String>, session: Option<String>) ->
                 known.join(", ")
             );
         }
+    }
+    // An agent that the pane's agent started, such as `claude -p` run as
+    // a tool, inherits the pane's variables and runs its hooks too. Its
+    // reports are not the pane's agent's: they would replace its session
+    // and its state.
+    let kinds = AgentKinds::load(&agents).unwrap_or_else(|_| AgentKinds::built_in());
+    if let Some(chain) = twyx_holder::process::up_to_holder(std::process::id(), &pane.to_string())
+        && kinds.nested(&chain)
+    {
+        eprintln!("twyx: not reported: an agent that pane {pane}'s agent started runs this");
+        return Ok(());
     }
     let mut connection = api::Client::connect(std::path::Path::new(&socket))?;
     let event = match event {
