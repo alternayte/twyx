@@ -261,6 +261,8 @@ struct RawTheme {
 #[serde(deny_unknown_fields)]
 struct RawKeys {
     prefix: Option<Spanned<toml::Value>>,
+    /// Keys without the prefix, in normal mode.
+    normal: Option<Bindings>,
     command: Option<Bindings>,
     pane: Option<Bindings>,
     tab: Option<Bindings>,
@@ -484,6 +486,7 @@ fn read_keys(
         }
     }
     let modes = [
+        (Mode::Normal, keys.normal),
         (Mode::Command, keys.command),
         (Mode::Pane, keys.pane),
         (Mode::Tab, keys.tab),
@@ -508,7 +511,7 @@ fn read_keys(
                     ),
                 )
             };
-            match binding(&keymap, mode, key.get_ref(), command.get_ref()) {
+            match binding(&mut keymap, mode, key.get_ref(), command.get_ref()) {
                 Ok((chord, command)) => keymap.bind(mode, chord, command),
                 Err(reason) => warnings.push(skip(reason)),
             }
@@ -520,9 +523,9 @@ fn read_keys(
 }
 
 /// One binding of `[keys.<mode>]`, checked: the chord and the command, or
-/// `None` for `none`.
+/// `None` for `none`. A program to run is kept in the keymap.
 fn binding(
-    keymap: &Keymap,
+    keymap: &mut Keymap,
     mode: Mode,
     key: &str,
     command: &toml::Value,
@@ -533,8 +536,23 @@ fn binding(
             "{chord} is taken: the prefix and esc leave every mode"
         ));
     }
-    let toml::Value::String(name) = command else {
-        return Err(format!("{command} is not a command"));
+    // Without the prefix, a key twyx takes is never typed text.
+    if mode == Mode::Normal && !chord.fits_without_prefix() {
+        return Err(format!(
+            "{chord} would take typing from the pane; a key without the prefix \
+             needs ctrl or alt, or is f1 to f35"
+        ));
+    }
+    let name = match command {
+        toml::Value::String(name) => name,
+        toml::Value::Table(_) if mode == Mode::Copy => {
+            return Err("copy mode runs no program; its commands start with copy-".to_owned());
+        }
+        toml::Value::Table(table) => {
+            let run = crate::runs::Run::from_toml(table)?;
+            return Ok((chord, Some(keymap.add_run(run))));
+        }
+        other => return Err(format!("{other} is not a command")),
     };
     if name == "none" {
         return Ok((chord, None));
@@ -807,8 +825,159 @@ mod tests {
 
     #[test]
     fn an_unknown_mode_table_is_still_an_error() {
-        let error = read("[keys.normal]\nh = \"focus-left\"\n").expect_err("no such mode");
-        assert!(error.reason.contains("normal"), "{}", error.reason);
+        let error = read("[keys.insert]\nh = \"focus-left\"\n").expect_err("no such mode");
+        assert!(error.reason.contains("insert"), "{}", error.reason);
+    }
+
+    #[test]
+    fn keys_without_the_prefix_bind_in_keys_normal_and_never_take_typing() {
+        let config = read(concat!(
+            "[keys.normal]\n",
+            "\"alt-h\" = \"focus-left\"\n",
+            "\"alt-p\" = \"mode-pane\"\n",
+            "\"f6\" = \"next-tab\"\n",
+            "h = \"focus-left\"\n",
+            "\"ctrl-g\" = \"palette\"\n",
+            "esc = \"palette\"\n",
+            "\"ctrl-[\" = \"palette\"\n",
+            "\"shift-left\" = \"previous-tab\"\n",
+            "\"alt-y\" = \"copy-yank\"\n",
+        ))
+        .expect("a config with warnings");
+        let lines: Vec<usize> = config.warnings.iter().map(|warning| warning.line).collect();
+        assert_eq!(lines, [5, 6, 7, 8, 9, 10]);
+        assert!(
+            config.warnings[0]
+                .reason
+                .contains("would take typing from the pane"),
+            "{}",
+            config.warnings[0]
+        );
+        assert!(config.warnings[1].reason.contains("is taken"));
+        assert!(config.warnings[2].reason.contains("is taken"));
+        assert!(config.warnings[3].reason.contains("is taken"));
+        assert!(config.warnings[4].reason.contains("would take typing"));
+        assert!(config.warnings[5].reason.contains("only in [keys.copy]"));
+        let mut keymap = config.keymap;
+        assert_eq!(keymap.bindings(Mode::Normal).len(), 3);
+        assert_eq!(
+            press_all(&mut keymap, &["alt-h", "h", "f6", "alt-p"]),
+            [
+                Outcome::Run(Command::Focus(crate::layout::Side::Left)),
+                Outcome::ToPane,
+                Outcome::Run(Command::NextTab),
+                Outcome::Consumed
+            ]
+        );
+        assert_eq!(keymap.mode(), Mode::Pane);
+        // The prefix stays the prefix.
+        keymap.reset();
+        assert_eq!(
+            press_all(&mut keymap, &["ctrl-g", "z"]),
+            [Outcome::Consumed, Outcome::Run(Command::ToggleZoom)]
+        );
+    }
+
+    #[test]
+    fn a_key_runs_a_program_from_a_line_or_an_argv() {
+        use crate::runs::{RunDir, RunPlace};
+        let config = read(concat!(
+            "[keys.command]\n",
+            "g = { run = \"lazygit --path 'my repo'\" }\n",
+            "\n",
+            "[keys.normal]\n",
+            "\"alt-t\" = { run = [\"htop\", \"-d\", \"10\"], place = \"tab\", cwd = \"workspace\" }\n",
+            "\n",
+            "[keys.pane]\n",
+            "t = { run = \"tig\", place = \"down\" }\n",
+        ))
+        .expect("a config");
+        assert_eq!(config.warnings, []);
+        let mut keymap = config.keymap;
+        let Outcome::Run(Command::Run(index)) = press_all(&mut keymap, &["ctrl-g", "g"])[1] else {
+            panic!("ctrl-g g runs nothing");
+        };
+        let lazygit = keymap.run(index).expect("lazygit");
+        assert_eq!(lazygit.argv, ["lazygit", "--path", "my repo"]);
+        assert_eq!(
+            (lazygit.place, lazygit.dir),
+            (RunPlace::Float, RunDir::Pane)
+        );
+        let Outcome::Run(Command::Run(index)) = press_all(&mut keymap, &["alt-t"])[0] else {
+            panic!("alt-t runs nothing");
+        };
+        let htop = keymap.run(index).expect("htop");
+        assert_eq!(htop.argv, ["htop", "-d", "10"]);
+        assert_eq!((htop.place, htop.dir), (RunPlace::Tab, RunDir::Workspace));
+        let Outcome::Run(Command::Run(index)) = press_all(&mut keymap, &["ctrl-g", "p", "t"])[2]
+        else {
+            panic!("pane mode t runs nothing");
+        };
+        assert_eq!(keymap.run(index).map(|run| run.place), Some(RunPlace::Down));
+    }
+
+    #[test]
+    fn a_bad_program_binding_is_skipped_and_the_key_keeps_its_default() {
+        let config = read(concat!(
+            "[keys.command]\n",
+            "n = { run = \"\" }\n",
+            "x = { run = \"top\", place = \"left\" }\n",
+            "z = { run = \"echo 'open\" }\n",
+            "g = { program = \"tig\" }\n",
+            "\n",
+            "[keys.copy]\n",
+            "t = { run = \"tig\" }\n",
+            "\n",
+            "[keys.tab]\n",
+            "g = { run = [\"tig\"] }\n",
+        ))
+        .expect("a config with warnings");
+        let lines: Vec<usize> = config.warnings.iter().map(|warning| warning.line).collect();
+        assert_eq!(lines, [2, 3, 4, 5, 8]);
+        for (warning, reason) in config.warnings.iter().zip([
+            "names no program",
+            "place \"left\" is not float, right, down or tab",
+            "is not closed",
+            "\"program\" is not run, place or cwd",
+            "copy mode runs no program",
+        ]) {
+            assert!(warning.reason.contains(reason), "{warning}");
+        }
+        assert!(
+            config.warnings[0]
+                .reason
+                .starts_with("[keys.command] \"n\" = { run = \"\" } skipped"),
+            "{}",
+            config.warnings[0]
+        );
+        // The keys keep their defaults; the good binding applies.
+        let command = config.keymap.bindings(Mode::Command);
+        assert!(command.contains(&(Chord::plain(Key::Char('n')), Command::SplitRight)));
+        assert!(command.contains(&(Chord::plain(Key::Char('x')), Command::ClosePane)));
+        assert!(command.contains(&(Chord::plain(Key::Char('z')), Command::ToggleZoom)));
+        assert!(
+            config
+                .keymap
+                .bindings(Mode::Tab)
+                .contains(&(Chord::plain(Key::Char('g')), Command::Run(0)))
+        );
+        assert_eq!(
+            config.keymap.run(0).map(|run| run.argv.clone()),
+            Some(vec!["tig".to_owned()])
+        );
+    }
+
+    #[test]
+    fn the_keys_without_the_prefix_in_the_docs_read_with_no_warning() {
+        let docs = include_str!("../../../docs/keys.md");
+        let start = docs
+            .find("```toml\n[keys.normal]\n")
+            .expect("a [keys.normal] example in docs/keys.md");
+        let block = &docs[start + "```toml\n".len()..];
+        let block = &block[..block.find("```").expect("the block's end")];
+        let config = read(block).expect("the example reads");
+        assert_eq!(config.warnings, []);
+        assert!(config.keymap.bindings(Mode::Normal).len() >= 8);
     }
 
     #[test]

@@ -1322,6 +1322,25 @@ fn run(
                         let in_mode = keymap.mode() == Mode::Workspace;
                         apply!(workspaces.command(command, in_mode, follow.workspace.as_ref()));
                     }
+                    // The client's own history and sidebar order.
+                    Some(
+                        command @ (Command::LastPane
+                        | Command::LastTab
+                        | Command::LastWorkspace
+                        | Command::GoToWorkspace(_)),
+                    ) => {
+                        apply!(workspaces.command(command, false, follow.workspace.as_ref()));
+                    }
+                    Some(Command::Run(index)) => {
+                        let focused = follow.shown.and_then(|pane| panes.get(&pane));
+                        if let Some(run) = keymap.run(index) {
+                            let _ = daemon.outgoing.send(twyx_protocol::client::run_request(
+                                run,
+                                focused,
+                                daemon.hello.minor,
+                            ));
+                        }
+                    }
                     Some(command) => {
                         let focused = follow.shown.and_then(|pane| panes.get(&pane));
                         if let Some(request) = request(command, focused, daemon.hello.minor) {
@@ -1336,6 +1355,16 @@ fn run(
                     && overlay.is_none()
                     && mode_before != Mode::Normal
                     && keymap.mode() == mode_before
+                {
+                    route = Route::Again;
+                }
+                // So does a key without the prefix that moves or resizes.
+                if route == Route::Once
+                    && !had_overlay
+                    && overlay.is_none()
+                    && mode_before == Mode::Normal
+                    && keymap.mode() == Mode::Normal
+                    && command.is_some_and(|command| !command.ends_mode())
                 {
                     route = Route::Again;
                 }

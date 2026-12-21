@@ -183,7 +183,10 @@ pub fn entries(
                 .filter(|command| {
                     !matches!(
                         command,
-                        Command::Enter(_) | Command::GoToTab(_) | Command::Palette
+                        Command::Enter(_)
+                            | Command::GoToTab(_)
+                            | Command::GoToWorkspace(_)
+                            | Command::Palette
                     )
                 })
                 // Every command stays in reach of the keyboard, bound or not;

@@ -414,6 +414,15 @@ fn shell_ready_with(
     name: &str,
     env: impl FnOnce(&Sandbox) -> Vec<(&'static str, Option<String>)>,
 ) -> (Sandbox, Outer) {
+    shell_ready_configured(name, "", env)
+}
+
+/// As `shell_ready_with`, with `config` added to the config file.
+fn shell_ready_configured(
+    name: &str,
+    config: &str,
+    env: impl FnOnce(&Sandbox) -> Vec<(&'static str, Option<String>)>,
+) -> (Sandbox, Outer) {
     let mut sandbox = Sandbox::new(name);
     let env = env(&sandbox);
     let env: Vec<(&str, Option<&str>)> = env
@@ -423,10 +432,14 @@ fn shell_ready_with(
     let state = sandbox.root.join("state/twyx");
     std::fs::create_dir_all(&state).expect("create the state directory");
     std::fs::write(state.join("integrations-offered"), "").expect("write the marker");
+    let extra = config;
     let config = sandbox.root.join("config/twyx");
     std::fs::create_dir_all(&config).expect("create the config directory");
-    std::fs::write(config.join("config.toml"), "[clipboard]\nnative = false\n")
-        .expect("write the config");
+    std::fs::write(
+        config.join("config.toml"),
+        format!("[clipboard]\nnative = false\n\n{extra}"),
+    )
+    .expect("write the config");
     sandbox.start();
     let outer = Outer::start_with_env(&sandbox, Some(0), &env);
     outer.wait_for(b"\x1b[>5u");
@@ -652,6 +665,53 @@ fn over_ssh_a_ctrl_click_on_a_url_copies_it_and_says_so() {
         !sandbox.root.join("opened").exists(),
         "no opener runs over SSH"
     );
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
+}
+
+#[test]
+fn a_key_without_the_prefix_runs_its_command_and_a_keys_program_floats() {
+    use twyx_protocol::client::Launch;
+    let (sandbox, mut outer) = shell_ready_configured(
+        "terminal-keys",
+        concat!(
+            "[keys.normal]\n",
+            "\"alt-y\" = \"help\"\n",
+            "\"alt-g\" = { run = \"printf 'ran %s' 42\", place = \"float\" }\n",
+        ),
+        |_| Vec::new(),
+    );
+    // alt-y, as a kitty-protocol terminal sends it: the key sheet, with the
+    // keys without the prefix first.
+    let before = outer.seen().len();
+    outer.send(b"\x1b[121;3u");
+    outer.wait_for_after(before, b"without the prefix");
+    outer.wait_for_after(before, b"run printf 'ran %s' 42");
+    outer.send(b"\x1b[27u");
+    std::thread::sleep(Duration::from_millis(300));
+    // alt-g runs the program, its words split as a shell splits them, in a
+    // floating pane.
+    let before = outer.seen().len();
+    outer.send(b"\x1b[103;3u");
+    outer.wait_for_after(before, b"ran 42");
+    let argv: Vec<String> = ["printf", "ran %s", "42"].map(str::to_owned).to_vec();
+    let mut client = sandbox.connect(98, 26);
+    client.wait_until("a floating pane that runs the program", |client| {
+        client
+            .workspace
+            .iter()
+            .flat_map(|shown| &shown.tabs)
+            .any(|tab| {
+                tab.layout.floating.iter().any(|floating| {
+                    floating.leaf.terminal().is_some_and(|pane| {
+                        client
+                            .panes
+                            .get(&pane.raw())
+                            .is_some_and(|info| info.launch == Launch::Command(argv.clone()))
+                    })
+                })
+            })
+    });
     outer.signal(rustix::process::Signal::TERM);
     outer.wait_exit();
 }

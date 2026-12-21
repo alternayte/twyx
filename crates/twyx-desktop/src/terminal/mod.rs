@@ -993,7 +993,11 @@ impl Terminal {
             | Command::RemoveWorktree
             | Command::SetupWorktree
             | Command::OpenProject
-            | Command::Switcher) => {
+            | Command::Switcher
+            | Command::LastPane
+            | Command::LastTab
+            | Command::LastWorkspace
+            | Command::GoToWorkspace(_)) => {
                 let in_mode = self.keymap.mode() == Mode::Workspace;
                 let effect = {
                     let mut shared = self.shared();
@@ -1116,6 +1120,18 @@ impl Terminal {
                 };
                 self.apply(effect);
                 cx.notify();
+            }
+            Command::Run(index) => {
+                let request = {
+                    let shared = self.shared();
+                    let focused = focused_pane(&shared).and_then(|pane| shared.panes.get(&pane));
+                    self.keymap
+                        .run(index)
+                        .map(|run| twyx_protocol::client::run_request(run, focused, shared.minor))
+                };
+                if let Some(request) = request {
+                    self.request(request);
+                }
             }
             command => {
                 let request = {
