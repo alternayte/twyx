@@ -8,6 +8,7 @@ pub mod client;
 pub mod connection;
 pub mod dialog;
 pub mod documents;
+pub mod field;
 pub mod files;
 pub mod grid;
 pub mod holder;

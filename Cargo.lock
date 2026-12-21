@@ -6283,6 +6283,7 @@ dependencies = [
  "serde",
  "serde_json",
  "twyx-core",
+ "unicode-segmentation",
 ]
 
 [[package]]
