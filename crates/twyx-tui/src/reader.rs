@@ -12,15 +12,19 @@
 //! keyboard reports) are never keys: the framer drops them wherever they
 //! arrive, so a late answer to the startup probe cannot type into a pane.
 //! An answer whose rest comes after its wait ran out is dropped too, as far
-//! as its rest looks like one.
+//! as its rest looks like one. The few the client acts on while it runs,
+//! colour answers and colour scheme reports, come out as [`Report`]s.
 
 use std::io::Read;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
+
+use twyx_core::theme::Rgb;
 
 const ESC: u8 = 0x1b;
 const PASTE_START: &[u8] = b"\x1b[200~";
@@ -127,9 +131,48 @@ pub enum Input {
     /// An event, and when the read that completed it was made: every event
     /// of one read has the same instant.
     Event(Incoming, Instant),
+    /// A terminal answer or report the client acts on.
+    Report(Report),
     /// The terminal is gone: end of file, or a read error other than an
     /// interruption.
     Ended(std::io::Error),
+}
+
+/// An answer or report from the terminal that is not input but that the
+/// client acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Report {
+    /// `CSI ? 997 ; 1 n` or `CSI ? 997 ; 2 n`: with mode 2031 on, the
+    /// terminal says its colour scheme changed to dark or light.
+    Scheme { dark: bool },
+    /// `OSC 10 ; rgb:… ST`: the default foreground.
+    Ink(Rgb),
+    /// `OSC 11 ; rgb:… ST`: the default background.
+    Paper(Rgb),
+}
+
+/// Tells the reader, from another thread, that answers to queries the
+/// client just wrote may come, so `ESC ]` and the like wait as long as a
+/// sequence before they are Alt chords.
+#[derive(Debug, Clone, Default)]
+pub struct Expect(Arc<Mutex<Option<Instant>>>);
+
+impl Expect {
+    /// Answers may come until `until`.
+    pub fn until(&self, until: Instant) {
+        let mut expected = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *expected = Some(expected.map_or(until, |current| current.max(until)));
+    }
+
+    fn take(&self) -> Option<Instant> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
 }
 
 /// Reads `tty` on a thread of its own, handing each event to `sink` until
@@ -137,12 +180,13 @@ pub enum Input {
 pub fn spawn(
     tty: std::fs::File,
     timings: Timings,
+    expect: Expect,
     mut sink: impl FnMut(Input) -> bool + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("twyx-tty-reader".to_owned())
         .spawn(move || {
-            let ended = read_loop(tty, timings, &mut sink);
+            let ended = read_loop(tty, timings, &expect, &mut sink);
             let _ = sink(Input::Ended(ended));
         })
 }
@@ -152,6 +196,7 @@ pub fn spawn(
 fn read_loop(
     mut tty: std::fs::File,
     timings: Timings,
+    expect: &Expect,
     sink: &mut impl FnMut(Input) -> bool,
 ) -> std::io::Error {
     use rustix::event::{PollFd, PollFlags, Timespec};
@@ -160,6 +205,9 @@ fn read_loop(
     framer.expect_answers_until(Instant::now() + ANSWERS_EXPECTED);
     let mut buffer = vec![0_u8; 64 << 10];
     loop {
+        if let Some(until) = expect.take() {
+            framer.expect_answers_until(until);
+        }
         let now = Instant::now();
         let timeout = framer.deadline().map(|deadline| {
             let left = deadline.saturating_duration_since(now);
@@ -204,8 +252,13 @@ fn read_loop(
         };
         // Every event of one read or one wait shares its instant.
         let read = Instant::now();
-        for event in events {
-            if !sink(Input::Event(event, read)) {
+        let reports = framer.take_reports().into_iter().map(Input::Report);
+        for input in events
+            .into_iter()
+            .map(|event| Input::Event(event, read))
+            .chain(reports)
+        {
+            if !sink(input) {
                 return std::io::Error::other("the client stopped reading");
             }
         }
@@ -232,6 +285,8 @@ enum Step {
     Done(Option<Event>, usize),
     /// The start of a bracketed paste, of `usize` bytes.
     Paste(usize),
+    /// A whole answer or report of `usize` bytes the client acts on.
+    Report(Report, usize),
     /// The bytes end before the unit does.
     Partial(Wait),
 }
@@ -251,6 +306,8 @@ pub struct Framer {
     answers_until: Option<Instant>,
     /// The rest of an answer whose wait ran out, while it is dropped.
     tail: Option<(Tail, Instant)>,
+    /// Reports framed and not yet taken.
+    reports: Vec<Report>,
 }
 
 impl Framer {
@@ -262,6 +319,7 @@ impl Framer {
             paste: None,
             answers_until: None,
             tail: None,
+            reports: Vec::new(),
         }
     }
 
@@ -269,7 +327,15 @@ impl Framer {
     /// till then `ESC ]` and the like wait as long as a sequence before they
     /// are Alt chords.
     pub fn expect_answers_until(&mut self, until: Instant) {
-        self.answers_until = Some(until);
+        self.answers_until = Some(
+            self.answers_until
+                .map_or(until, |current| current.max(until)),
+        );
+    }
+
+    /// The reports framed since the last call.
+    pub fn take_reports(&mut self) -> Vec<Report> {
+        std::mem::take(&mut self.reports)
     }
 
     /// Frames newly read bytes; returns the events they complete.
@@ -298,7 +364,7 @@ impl Framer {
             }
             Step::Partial(Wait::Answer) => self.timings.answer,
             Step::Partial(Wait::Sequence) => self.timings.sequence,
-            Step::Done(..) | Step::Paste(_) => return None,
+            Step::Done(..) | Step::Paste(_) | Step::Report(..) => return None,
         };
         Some(last + wait)
     }
@@ -342,6 +408,10 @@ impl Framer {
                 Step::Paste(used) => {
                     self.pending.drain(..used);
                     self.paste = Some(Vec::new());
+                }
+                Step::Report(report, used) => {
+                    self.reports.push(report);
+                    self.pending.drain(..used);
                 }
                 Step::Partial(wait) if settle => {
                     self.tail = Tail::of(&self.pending).map(|tail| (tail, now + TAIL));
@@ -592,6 +662,7 @@ impl Step {
         match self {
             Step::Done(event, used) => Step::Done(event, used + by),
             Step::Paste(used) => Step::Paste(used + by),
+            Step::Report(report, used) => Step::Report(report, used + by),
             partial @ Step::Partial(_) => partial,
         }
     }
@@ -624,13 +695,17 @@ fn string(rest: &[u8]) -> Step {
     if !answer {
         return chord();
     }
+    let ended = |used: usize, end: usize| match colour_report(introducer, &rest[1..end]) {
+        Some(report) => Step::Report(report, used),
+        None => Step::Done(None, used),
+    };
     let mut index = 1;
     while index < rest.len() {
         match rest[index] {
-            0x07 => return Step::Done(None, index + 1),
+            0x07 => return ended(index + 1, index),
             ESC => {
                 return match rest.get(index + 1) {
-                    Some(b'\\') => Step::Done(None, index + 2),
+                    Some(b'\\') => ended(index + 2, index),
                     // Another sequence cut this one short.
                     Some(_) => Step::Done(None, index),
                     None => Step::Partial(Wait::Sequence),
@@ -642,6 +717,31 @@ fn string(rest: &[u8]) -> Step {
         }
     }
     Step::Partial(Wait::Sequence)
+}
+
+/// An OSC 10 or OSC 11 answer, from its payload: `11;rgb:1a1a/1b1b/1e1e`.
+fn colour_report(introducer: u8, payload: &[u8]) -> Option<Report> {
+    if introducer != b']' {
+        return None;
+    }
+    let payload = std::str::from_utf8(payload).ok()?;
+    let (number, _) = payload.split_once(';')?;
+    let text = format!("\x1b]{payload}\x07");
+    let rgb = crate::probe::colour_answer(&text, &format!("\x1b]{number};"))?;
+    match number {
+        "10" => Some(Report::Ink(rgb)),
+        "11" => Some(Report::Paper(rgb)),
+        _ => None,
+    }
+}
+
+/// `CSI ? 997 ; 1 n` or `; 2 n`, the colour scheme report of mode 2031.
+fn scheme_report(body: &[u8], last: u8) -> Option<Report> {
+    match (body, last) {
+        (b"?997;1", b'n') => Some(Report::Scheme { dark: true }),
+        (b"?997;2", b'n') => Some(Report::Scheme { dark: false }),
+        _ => None,
+    }
 }
 
 /// An SS3 key, from the `O`.
@@ -709,6 +809,9 @@ fn csi(rest: &[u8]) -> Step {
                 let used = index + 1;
                 if rest[1..=index] == PASTE_START[2..] {
                     return Step::Paste(used);
+                }
+                if let Some(report) = scheme_report(body, rest[index]) {
+                    return Step::Report(report, used);
                 }
                 return Step::Done(control_sequence(body, rest[index]), used);
             }
@@ -1685,6 +1788,69 @@ mod tests {
         let later = start + Duration::from_secs(10);
         assert!(framer.push(b"\x1b]", later).is_empty());
         assert_eq!(framer.expire(later + timings().answer), vec![alt_char(']')]);
+    }
+
+    #[test]
+    fn colour_answers_and_scheme_reports_come_out_as_reports() {
+        let bytes: &[u8] =
+            b"\x1b[?997;2nx\x1b]10;rgb:2020/2020/2020\x1b\\\x1b]11;rgb:fa/fa/f8\x07\x1b[?997;1n";
+        let expected = vec![
+            Report::Scheme { dark: false },
+            Report::Ink(Rgb {
+                r: 0x20,
+                g: 0x20,
+                b: 0x20,
+            }),
+            Report::Paper(Rgb {
+                r: 0xfa,
+                g: 0xfa,
+                b: 0xf8,
+            }),
+            Report::Scheme { dark: true },
+        ];
+        let mut framer = Framer::new(timings());
+        let start = Instant::now();
+        assert_eq!(framer.push(bytes, start), vec![char('x')]);
+        assert_eq!(framer.take_reports(), expected);
+        assert_eq!(framer.take_reports(), vec![], "taken once");
+        // Split anywhere, as they arrive over a slow link.
+        for at in 1..bytes.len() {
+            let mut framer = Framer::new(timings());
+            framer.expect_answers_until(start + Duration::from_secs(5));
+            let mut events = framer.push(&bytes[..at], start);
+            events.extend(framer.push(&bytes[at..], start + Duration::from_millis(2)));
+            events.extend(framer.expire(start + Duration::from_secs(60)));
+            assert_eq!(events, vec![char('x')], "split at {at}");
+            assert_eq!(framer.take_reports(), expected, "split at {at}");
+        }
+        // Other modes' reports, other colours and broken answers are
+        // dropped as before.
+        let mut framer = Framer::new(timings());
+        let dropped = framer.push(
+            b"\x1b[?997;3n\x1b[?996;1n\x1b]12;rgb:1/2/3\x07\x1b]11;rgb:zz/00/00\x07\x1b]4;1;rgb:1/2/3\x07",
+            start,
+        );
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(framer.take_reports(), vec![]);
+    }
+
+    #[test]
+    fn answers_the_client_asks_for_later_wait_as_long_as_a_sequence() {
+        // Without the kitty protocol `ESC ]` alone is soon Alt with `]`;
+        // once the client says answers may come, it waits for the rest.
+        let expect = Expect::default();
+        let mut framer = Framer::new(timings());
+        let start = Instant::now();
+        expect.until(start + Duration::from_secs(2));
+        if let Some(until) = expect.take() {
+            framer.expect_answers_until(until);
+        }
+        assert!(framer.push(b"\x1b]", start).is_empty());
+        let gap = timings().answer + Duration::from_millis(50);
+        assert!(framer.expire(start + gap).is_empty());
+        assert!(framer.push(b"11;rgb:1/2/3\x1b\\", start + gap).is_empty());
+        assert_eq!(framer.take_reports().len(), 1);
+        assert_eq!(expect.take(), None, "taken once");
     }
 
     #[test]

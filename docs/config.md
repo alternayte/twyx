@@ -21,6 +21,8 @@ The TUI draws its chrome on your terminal's own background and text colours. It 
 
 The variant sets the accent and the colours of agent states. `auto` asks the terminal for its background colour. A terminal that does not answer gets `dark`.
 
+The TUI follows your terminal when it switches between light and dark. A terminal that reports the switch (mode 2031, as Ghostty and kitty do) is asked for its colours again at once; any other terminal is asked again when its window gets the focus back, at most every two seconds. The chrome takes the new colours, and so do the programs in the panes: a program that asks for the background, such as Neovim choosing its `background`, gets the new one, and one that asked to hear of switches hears of this one.
+
 ```toml
 [theme]
 variant = "light"

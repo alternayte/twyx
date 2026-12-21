@@ -21,6 +21,9 @@ struct Outer {
     seen: Arc<Mutex<Vec<u8>>>,
     /// What the terminal sends the client: keys, the mouse, answers.
     input: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// The ink and paper the terminal answers OSC 10 and OSC 11 with, as
+    /// `rgb:…` specs; it answers neither while `None`.
+    colours: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl Outer {
@@ -40,6 +43,20 @@ impl Outer {
     /// As `start_with_flags`, with these variables set for the client, or
     /// removed where the value is `None`.
     fn start_with_env(sandbox: &Sandbox, flags: Option<u8>, env: &[(&str, Option<&str>)]) -> Self {
+        Self::start_coloured(sandbox, flags, env, None)
+    }
+
+    /// As `start_with_env`, answering the colour queries with this ink and
+    /// paper.
+    fn start_coloured(
+        sandbox: &Sandbox,
+        flags: Option<u8>,
+        env: &[(&str, Option<&str>)],
+        colours: Option<(&str, &str)>,
+    ) -> Self {
+        let colours = Arc::new(Mutex::new(
+            colours.map(|(ink, paper)| (ink.to_owned(), paper.to_owned())),
+        ));
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows: 30,
@@ -72,6 +89,7 @@ impl Outer {
         ));
         let writer = Arc::clone(&input);
         let sink = Arc::clone(&seen);
+        let answers = Arc::clone(&colours);
         std::thread::spawn(move || {
             let mut buffer = [0_u8; 4096];
             while let Ok(count) = reader.read(&mut buffer) {
@@ -80,6 +98,15 @@ impl Outer {
                 }
                 let bytes = &buffer[..count];
                 sink.lock().unwrap().extend_from_slice(bytes);
+                // The colours first: a terminal answers in order.
+                if let Some((ink, paper)) = answers.lock().unwrap().clone() {
+                    for (number, spec) in [(10, ink), (11, paper)] {
+                        if contains(bytes, format!("\x1b]{number};?").as_bytes()) {
+                            let answer = format!("\x1b]{number};{spec}\x1b\\");
+                            let _ = writer.lock().unwrap().write_all(answer.as_bytes());
+                        }
+                    }
+                }
                 if let Some(flags) = flags
                     && contains(bytes, b"\x1b[c")
                 {
@@ -94,7 +121,13 @@ impl Outer {
             master: Some(pair.master),
             seen,
             input,
+            colours,
         }
+    }
+
+    /// Answers the colour queries from now on with this ink and paper.
+    fn set_colours(&self, ink: &str, paper: &str) {
+        *self.colours.lock().unwrap() = Some((ink.to_owned(), paper.to_owned()));
     }
 
     /// Sends the client bytes, as the terminal would for keys and the mouse.
@@ -414,6 +447,16 @@ fn shell_ready_with(
     name: &str,
     env: impl FnOnce(&Sandbox) -> Vec<(&'static str, Option<String>)>,
 ) -> (Sandbox, Outer) {
+    shell_ready_coloured(name, env, None)
+}
+
+/// As `shell_ready_with`, on a terminal that answers the colour queries
+/// with this ink and paper.
+fn shell_ready_coloured(
+    name: &str,
+    env: impl FnOnce(&Sandbox) -> Vec<(&'static str, Option<String>)>,
+    colours: Option<(&str, &str)>,
+) -> (Sandbox, Outer) {
     let mut sandbox = Sandbox::new(name);
     let env = env(&sandbox);
     let env: Vec<(&str, Option<&str>)> = env
@@ -428,7 +471,7 @@ fn shell_ready_with(
     std::fs::write(config.join("config.toml"), "[clipboard]\nnative = false\n")
         .expect("write the config");
     sandbox.start();
-    let outer = Outer::start_with_env(&sandbox, Some(0), &env);
+    let outer = Outer::start_coloured(&sandbox, Some(0), &env, colours);
     outer.wait_for(b"\x1b[>5u");
     outer.send(b"echo ready-$((6*7))\r");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -654,4 +697,56 @@ fn over_ssh_a_ctrl_click_on_a_url_copies_it_and_says_so() {
     );
     outer.signal(rustix::process::Signal::TERM);
     outer.wait_exit();
+}
+
+/// A program that asks for the paper, as Neovim does for its background,
+/// asks again each time it hears of a scheme switch, and shows each
+/// answer.
+const PAPER_READER: &str = r#"
+import os, sys, tty
+fd = sys.stdin.fileno()
+tty.setraw(fd)
+os.write(1, b"\x1b[?2031h\x1b]11;?\x07")
+seen = b""
+while True:
+    seen += os.read(fd, 64)
+    while b"\x07" in seen or b"n" in seen:
+        cut = min(at for at in (seen.find(b"\x07"), seen.find(b"n")) if at >= 0)
+        answer, seen = seen[:cut], seen[cut + 1:]
+        if answer.startswith(b"\x1b[?997"):
+            os.write(1, b"\x1b]11;?\x07")
+        else:
+            os.write(1, b"paper " + answer[2:] + b"|\r\n")
+"#;
+
+#[test]
+fn a_switch_to_dark_reaches_the_programs_in_panes() {
+    let (sandbox, mut outer) = shell_ready_coloured(
+        "terminal-2031",
+        |_| Vec::new(),
+        Some(("rgb:2020/2020/2020", "rgb:ffff/ffff/ffff")),
+    );
+    assert!(
+        contains(&outer.seen(), b"\x1b[?2031h"),
+        "the client asks to hear of scheme switches"
+    );
+    let script = sandbox.root.join("paper.py");
+    std::fs::write(&script, PAPER_READER).expect("write the program");
+    outer.send(format!("python3 '{}'\r", script.display()).as_bytes());
+    outer.wait_for(b"paper 11;rgb:ffff/ffff/ffff|");
+
+    // The terminal switches to dark and says so.
+    outer.set_colours("rgb:e0e0/e0e0/e0e0", "rgb:1010/2020/3030");
+    let before = outer.seen().len();
+    outer.send(b"\x1b[?997;1n");
+    outer.wait_for_after(before, b"\x1b]11;?");
+    outer.wait_for_after(before, b"paper 11;rgb:1010/2020/3030|");
+
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
+    outer.wait_for_after(before, b"\x1b[?1049l");
+    assert!(
+        contains(&outer.seen()[before..], b"\x1b[?2031l"),
+        "scheme reports are off again"
+    );
 }

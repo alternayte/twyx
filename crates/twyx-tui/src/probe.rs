@@ -43,6 +43,11 @@ impl Answers {
 /// goes last: its answer means every other answer is in.
 pub const QUERIES: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[>0q\x1b[?u\x1b[?2026$p\x1b[c";
 
+/// The colour queries alone, which start [`QUERIES`]: asked again while the
+/// client runs, when the terminal's colours may have changed. Their answers
+/// come through the reader.
+pub const COLOUR_QUERIES: &[u8] = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\";
+
 /// How long to wait for the answers when the last one does not come. Over
 /// SSH, or just after a laptop wakes, answers can take a few hundred
 /// milliseconds; whatever arrives later is dropped by the reader.
@@ -82,7 +87,7 @@ pub fn parse(bytes: &[u8]) -> Answers {
 
 /// `OSC 10 ; rgb:RRRR/GGGG/BBBB ST` answers a colour query, with one to four
 /// hex digits per channel.
-fn colour_answer(text: &str, prefix: &str) -> Option<Rgb> {
+pub(crate) fn colour_answer(text: &str, prefix: &str) -> Option<Rgb> {
     let start = text.find(prefix)? + prefix.len();
     let spec = text[start..].strip_prefix("rgb:")?;
     let end = spec.find(['\x07', '\x1b'])?;
@@ -280,6 +285,11 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_colour_queries_are_the_start_of_the_probe() {
+        assert!(QUERIES.starts_with(COLOUR_QUERIES));
     }
 
     #[test]
