@@ -150,6 +150,10 @@ fn mouse_button(button: CrosstermButton) -> MouseButton {
 pub enum Route {
     /// To this pane: its release goes there too.
     Pane(u64),
+    /// To the focused pane, before the client knew which pane that is, as
+    /// keys typed while it attaches: its repeats go there too, and its
+    /// release has no pane known to go to.
+    Focused,
     /// To twyx, which would do the same again: a key held in a sticky mode,
     /// in an overlay that stays open, or in a review or document leaf.
     Again,
@@ -382,6 +386,24 @@ mod tests {
         held.pressed(j, Modifiers::empty(), Route::Pane(7), now);
         assert_eq!(held.next(&kitty(j, KeyKind::Release), now), Next::Pane(7));
         assert_eq!(held.next(&kitty(j, KeyKind::Release), now), Next::Drop);
+    }
+
+    #[test]
+    fn a_key_typed_before_the_shown_pane_was_known_is_typed_again() {
+        // Typed while the client attaches, `echo ready` went to the focused
+        // pane; an `e` typed a moment later is a new key, not a repeat.
+        let mut held = Held::default();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let e = KeyCode::Char('e');
+        let press = kitty(e, KeyKind::Press);
+        assert_eq!(held.next(&press, at(0)), Next::Press);
+        held.pressed(e, Modifiers::empty(), Route::Focused, at(0));
+        assert_eq!(held.next(&press, at(0)), Next::Press);
+        held.pressed(e, Modifiers::empty(), Route::Focused, at(0));
+        assert_eq!(held.next(&press, at(60)), Next::Press);
+        assert_eq!(held.next(&kitty(e, KeyKind::Repeat), at(70)), Next::Press);
+        assert_eq!(held.next(&kitty(e, KeyKind::Release), at(80)), Next::Drop);
     }
 
     #[test]

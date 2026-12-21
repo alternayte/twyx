@@ -1158,7 +1158,7 @@ fn run(
                             }
                             (Some(_), None) => None,
                             (None, _) => {
-                                route = follow.shown.map_or(Route::Once, Route::Pane);
+                                route = follow.shown.map_or(Route::Focused, Route::Pane);
                                 let _ = daemon.outgoing.send(ToDaemon::Input(event));
                                 None
                             }
