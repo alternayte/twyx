@@ -202,6 +202,7 @@ impl Daemon {
                 history: record.history.then(|| self.paths.pane_history(pane)),
                 after,
                 colours: self.colours_for(pane),
+                login: login_shell(&record.launch),
                 log: self.paths.pane_log(pane),
             },
             &self.build,
@@ -636,5 +637,27 @@ pub(crate) fn argv(launch: &Launch) -> Option<Vec<String>> {
         ]),
         Launch::Command(argv) if !argv.is_empty() => Some(argv.clone()),
         Launch::Command(_) | Launch::Unknown => None,
+    }
+}
+
+/// Whether a pane's shell starts as a login shell. On macOS it does, as in
+/// Terminal.app, iTerm2 and Ghostty, so that `.zprofile` and
+/// `.bash_profile` run in each pane; on Linux the login session already ran
+/// them. Only the shell of `Launch::Shell` is one: a stored record keeps
+/// that launch, not an argv, so a pane started by an older daemon starts
+/// again as a login shell too.
+pub(crate) fn login_shell(launch: &Launch) -> bool {
+    cfg!(target_os = "macos") && *launch == Launch::Shell
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_shell_on_macos_is_a_login_shell() {
+        assert_eq!(login_shell(&Launch::Shell), cfg!(target_os = "macos"));
+        assert!(!login_shell(&Launch::Command(vec!["zsh".to_owned()])));
+        assert!(!login_shell(&Launch::Unknown));
     }
 }

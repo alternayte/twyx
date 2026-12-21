@@ -17,6 +17,10 @@ pub struct Spawn {
     pub env: Vec<(String, String)>,
     pub cols: u16,
     pub rows: u16,
+    /// Start the command, a shell with no arguments, as a login shell: its
+    /// argv0 is its name with a `-` before it, as login(1) and the macOS
+    /// terminals start a shell.
+    pub login: bool,
 }
 
 /// One PTY and its child process.
@@ -41,11 +45,30 @@ impl Pty {
             .openpty(size(spec.cols, spec.rows))
             .context("open a pty")?;
 
-        let mut command = CommandBuilder::new(program);
-        command.args(args);
+        let login = spec.login && args.is_empty();
+        let mut command = if login {
+            // portable-pty starts its default program, $SHELL, with `-name`
+            // as argv0; every shell reads that as a login shell, and one
+            // that does not know the convention only sees a different $0.
+            CommandBuilder::new_default_prog()
+        } else {
+            let mut command = CommandBuilder::new(program);
+            command.args(args);
+            command
+        };
         command.cwd(&spec.cwd);
+        // The holder has the daemon's environment, which has whatever
+        // terminal or agent session started the daemon.
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(twyx_core::launch::outer_identity) {
+                command.env_remove(&name);
+            }
+        }
         for (key, value) in &spec.env {
             command.env(key, value);
+        }
+        if login {
+            command.env("SHELL", program);
         }
 
         let master = Master {
