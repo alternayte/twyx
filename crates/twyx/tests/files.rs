@@ -181,11 +181,15 @@ fn open_in_neovim_starts_neovim_then_uses_the_running_one() {
             line: None,
         })
         .unwrap();
+    // At once, while Neovim is still starting: it takes this file once its
+    // server listens, and no second Neovim starts.
+    open_file(&mut client, "b.txt", Some(3), 1);
     client.wait_until("a Neovim pane", |c| {
         c.panes.values().any(|pane| {
             matches!(&pane.launch, Launch::Command(argv) if argv.first().map(String::as_str) == Some("nvim"))
         })
     });
+    let panes = client.panes.len();
     // Neovim's default server lives in the runtime directory, named by pid.
     let deadline = Instant::now() + Duration::from_secs(10);
     let socket = loop {
@@ -203,43 +207,54 @@ fn open_in_neovim_starts_neovim_then_uses_the_running_one() {
         assert!(Instant::now() < deadline, "Neovim never listened");
         client.pump();
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while editing(&socket) != "a.txt:1" {
-        assert!(Instant::now() < deadline, "Neovim does not edit a.txt");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_editing(&mut client, &socket, "b.txt:3");
+    assert_eq!(client.panes.len(), panes, "no second Neovim");
 
-    // The daemon sees Neovim in the foreground once its holder polls.
-    let panes = client.panes.len();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        client
-            .send(&ToDaemon::OpenInEditor {
-                path: "b.txt".to_owned(),
-                line: Some(3),
-            })
-            .unwrap();
-        client.send(&ToDaemon::Sync { token: 1 }).unwrap();
+    // The running Neovim takes the next file as soon as it is asked.
+    open_file(&mut client, "a.txt", Some(1), 2);
+    wait_editing(&mut client, &socket, "a.txt:1");
+    assert_eq!(client.panes.len(), panes, "no second Neovim");
+    let servers = std::fs::read_dir(sandbox.root.join("run"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("nvim."))
+        .count();
+    assert_eq!(servers, 1, "no second Neovim");
+}
+
+/// Asks the daemon to open `path` in Neovim, and waits until it handled it.
+fn open_file(client: &mut Client, path: &str, line: Option<u32>, token: u64) {
+    client
+        .send(&ToDaemon::OpenInEditor {
+            path: path.to_owned(),
+            line,
+        })
+        .unwrap();
+    // A second sync, so the panes the open made have reached the client.
+    for token in [token * 2, token * 2 + 1] {
+        client.send(&ToDaemon::Sync { token }).unwrap();
         client.expect("the open handled", |message| match message {
-            FromDaemon::Synced { token: 1 } => Some(()),
+            FromDaemon::Synced { token: synced } if *synced == token => Some(()),
             _ => None,
         });
-        std::thread::sleep(Duration::from_millis(200));
-        if editing(&socket) == "b.txt:3" {
-            break;
+    }
+}
+
+/// Waits until the Neovim at `socket` edits `want`, as `file:line`.
+fn wait_editing(client: &mut Client, socket: &Path, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let now = editing(socket);
+        if now == want {
+            return;
         }
         assert!(
             Instant::now() < deadline,
-            "the running Neovim never opened b.txt: {} panes",
+            "Neovim edits {now:?}, not {want:?}: {} panes",
             client.panes.len()
         );
+        client.pump_before(Instant::now() + Duration::from_millis(100));
     }
-    client.send(&ToDaemon::Sync { token: 2 }).unwrap();
-    client.expect("the last open handled", |message| match message {
-        FromDaemon::Synced { token: 2 } => Some(()),
-        _ => None,
-    });
-    assert_eq!(client.panes.len(), panes, "no second Neovim");
 }
 
 /// The document leaves of the shown workspace: leaf and path.

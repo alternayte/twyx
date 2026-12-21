@@ -211,6 +211,8 @@ pub struct Daemon {
     pub(crate) busy: crate::adoption::Busy,
     /// Ticks since the daemon started.
     pub(crate) ticks: u64,
+    /// Files to open in a Neovim that is still starting, by its pane.
+    pub(crate) pending_edits: BTreeMap<PaneId, crate::files::PendingEdit>,
     /// When each leaf last had its lost shell started again.
     pub(crate) revived: crate::revive::Revived,
     /// Shells whose holder vanished, and when each starts again.
@@ -286,6 +288,7 @@ pub fn run(paths: Paths) -> Result<()> {
         loops: BTreeMap::new(),
         busy: crate::adoption::Busy::default(),
         ticks: 0,
+        pending_edits: BTreeMap::new(),
         revived: BTreeMap::new(),
         revive_due: BTreeMap::new(),
         focused: std::collections::BTreeSet::new(),
@@ -666,6 +669,7 @@ impl Daemon {
                     self.kill_overdue();
                     self.revive_due_shells();
                     self.look_for_directories();
+                    self.retry_edits();
                     self.ticks += 1;
                     if self.ticks.is_multiple_of(60) {
                         crate::logs::trim(&self.paths.daemon_log());
@@ -1556,7 +1560,12 @@ impl Daemon {
                 self.terminal(pane, Terminal::Attention);
             }
             Signal::PromptMark(mark) => self.terminal(pane, Terminal::Mark(mark)),
-            Signal::Foreground { pid, name } => self.foreground(pane, pid, &name),
+            Signal::Foreground { pid, name } => {
+                self.foreground(pane, pid, &name);
+                if self.pending_edits.contains_key(&pane) {
+                    self.retry_edits();
+                }
+            }
             Signal::Screen(found) => self.screen(pane, found),
             Signal::WorkingDirectory(url) => self.working_directory(pane, &url),
             Signal::Link(_) => {}

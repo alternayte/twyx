@@ -374,7 +374,7 @@ impl Client {
 
     /// Pumps one message, or says false when none comes before `deadline`,
     /// so a wait that fails says what it waited for.
-    fn pump_before(&mut self, deadline: Instant) -> bool {
+    pub fn pump_before(&mut self, deadline: Instant) -> bool {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return false;
