@@ -15,6 +15,10 @@ twyx has two clients: the TUI and the desktop app. Both attach to the same daemo
 | Stacked panes | full | full |
 | Floating panes: new, move, resize | full | full |
 | Zoom | full | full |
+| A zoomed pane marked on its tab and on its frame | full | partial: on its tab only |
+| Click a tab, the wheel over the tab bar, drag a tab to move it | full | full |
+| Move a tab left or right with a key | full | full |
+| Ask before closing a pane or a tab that runs a program | full | full |
 | Drag a pane by its title to split, stack or float it | none | full |
 | Drag a rule between panes to resize | full | full |
 | Copy mode with search | full | full |
