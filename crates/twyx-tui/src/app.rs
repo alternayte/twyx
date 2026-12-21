@@ -466,6 +466,7 @@ fn run(
     let mut batched = 0;
     let mut mouse = Mouse::new(config.scroll_lines, daemon.hello.minor >= 18);
     mouse.selects = daemon.hello.minor >= 20;
+    mouse.moves_tabs = daemon.hello.minor >= twyx_protocol::client::TABS_MINOR;
     // Whether a copy also goes to this machine's own clipboard tool.
     let mut native_clipboard = config.native_clipboard;
     // Whether the focused pane's holder was told to open copy mode and not
@@ -806,6 +807,7 @@ fn run(
             client_id = daemon.hello.client;
             mouse.targets = daemon.hello.minor >= 18;
             mouse.selects = daemon.hello.minor >= 20;
+            mouse.moves_tabs = daemon.hello.minor >= twyx_protocol::client::TABS_MINOR;
             keymap.reset();
             known(&mut panes, &daemon.hello.panes);
             views.clear();
@@ -1399,6 +1401,7 @@ fn run(
                                 workspaces.message = Some(note);
                             }
                         }
+                        Action::Note(note) => workspaces.message = Some(note),
                     }
                 }
             }

@@ -182,6 +182,10 @@ pub const RULES: Rules = Rules {
     cross: '┼',
 };
 
+/// The mark after the name of a tab whose pane is zoomed, as tmux marks a
+/// zoomed window.
+pub const ZOOMED: char = 'Z';
+
 /// Spacing, in cells. One cell is the unit; a field is padded by one cell
 /// and fields are kept apart by one rule with a cell on each side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

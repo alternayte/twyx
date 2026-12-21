@@ -23,7 +23,7 @@ use twyx_protocol::sidebar::Row;
 use twyx_protocol::view::View;
 
 use crate::chrome::Pen;
-use crate::chrome::bars::{HintBar, StatusBar, Tab, TabBar};
+use crate::chrome::bars::{HintBar, Slot, StatusBar, Tab, TabBar, slots};
 use crate::chrome::frames::{Frame, Frames};
 use crate::chrome::sidebar::Sidebar;
 use crate::document::{DocumentView, Documents, Tops};
@@ -88,6 +88,19 @@ pub struct SidebarScene<'a> {
 /// A pane's name: its title, else its program.
 pub fn pane_title(panes: &HashMap<u64, PaneInfo>, pane: u64) -> String {
     panes.get(&pane).map(PaneInfo::label).unwrap_or_default()
+}
+
+/// The tab bar's tabs, from their names and marks.
+fn bar_tabs<'a>(names: &'a [String], marks: &[(Option<AgentState>, bool)]) -> Vec<Tab<'a>> {
+    names
+        .iter()
+        .zip(marks)
+        .map(|(name, (agent, zoomed))| Tab {
+            name,
+            agent: *agent,
+            zoomed: *zoomed,
+        })
+        .collect()
 }
 
 /// The sidebar's width on a screen `cols` wide.
@@ -365,42 +378,71 @@ impl<'a> Scene<'a> {
         .render(area, buf);
     }
 
-    fn tab_bar(&self, buf: &mut Buffer) {
+    /// The tab bar's row, right of a docked sidebar.
+    pub fn tab_bar_area(&self) -> Rect {
+        Rect::new(self.origin(), 0, self.cols - self.origin(), 1)
+    }
+
+    /// The tab bar's tab names, and each tab's agent state and zoom.
+    fn bar_tabs(&self) -> (Vec<String>, Vec<(Option<AgentState>, bool)>) {
         let Some(workspace) = self.workspace else {
-            return;
+            return (Vec::new(), Vec::new());
         };
-        let names: Vec<String> = workspace
+        let names = workspace
             .tabs
             .iter()
             .map(|tab| tab.label(|leaf| self.leaf_title(leaf)))
             .collect();
-        let tabs: Vec<Tab<'_>> = names
+        let marks = workspace
+            .tabs
             .iter()
-            .zip(&workspace.tabs)
-            .map(|(name, tab)| Tab {
-                name,
-                agent: most_urgent(
+            .map(|tab| {
+                let agent = most_urgent(
                     tab.layout
                         .leaves()
                         .iter()
                         .filter_map(|leaf| self.mark(leaf.terminal()?.raw())),
-                ),
+                );
+                (agent, tab.layout.zoomed.is_some())
             })
             .collect();
+        (names, marks)
+    }
+
+    /// The index of the tab this client shows, in its workspace.
+    pub fn active_tab(&self) -> usize {
+        self.workspace
+            .and_then(|workspace| {
+                workspace
+                    .tabs
+                    .iter()
+                    .position(|tab| Some(tab.tab) == self.tab)
+            })
+            .unwrap_or(0)
+    }
+
+    /// The slot of the tab bar under a column, as the tab bar draws it.
+    pub fn tab_slot(&self, column: u16) -> Option<Slot> {
+        let (names, marks) = self.bar_tabs();
+        let tabs = bar_tabs(&names, &marks);
+        slots(&tabs, self.active_tab(), self.tab_bar_area())
+            .into_iter()
+            .find(|placed| placed.holds(column))
+            .map(|placed| placed.slot)
+    }
+
+    fn tab_bar(&self, buf: &mut Buffer) {
+        let Some(workspace) = self.workspace else {
+            return;
+        };
+        let (names, marks) = self.bar_tabs();
         TabBar {
             pen: self.pen,
-            tabs: &tabs,
-            active: workspace
-                .tabs
-                .iter()
-                .position(|tab| Some(tab.tab) == self.tab)
-                .unwrap_or(0),
+            tabs: &bar_tabs(&names, &marks),
+            active: self.active_tab(),
             workspace: &workspace.name,
         }
-        .render(
-            Rect::new(self.origin(), 0, self.cols - self.origin(), 1),
-            buf,
-        );
+        .render(self.tab_bar_area(), buf);
     }
 
     fn status_bar(&self, buf: &mut Buffer) {
@@ -426,11 +468,25 @@ impl<'a> Scene<'a> {
         .render(Rect::new(0, self.rows - 1, self.cols, 1), buf);
     }
 
-    /// Where a pane's viewport is while it is scrolled back into its
-    /// history, for its frame: the lines it is up from the live screen,
-    /// and the lines of history there are. Empty at the live screen, and
-    /// for a pane that ended: no holder scrolls its history any more.
+    /// The badge on a pane's frame: `zoomed` on the pane the tab zooms,
+    /// and how far the pane is scrolled back.
     fn badge(&self, placed: &Placed) -> String {
+        let scrolled = self.scrolled(placed);
+        let zoomed = self
+            .tab_info()
+            .is_some_and(|tab| tab.layout.zoomed == Some(placed.leaf.id));
+        match (zoomed, scrolled.is_empty()) {
+            (false, _) => scrolled,
+            (true, true) => "zoomed".to_owned(),
+            (true, false) => format!("zoomed {scrolled}"),
+        }
+    }
+
+    /// Where a pane's viewport is while it is scrolled back into its
+    /// history: the lines it is up from the live screen, and the lines of
+    /// history there are. Empty at the live screen, and for a pane that
+    /// ended: no holder scrolls its history any more.
+    fn scrolled(&self, placed: &Placed) -> String {
         let Some(view) = placed
             .leaf
             .terminal()

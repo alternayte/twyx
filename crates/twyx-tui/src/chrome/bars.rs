@@ -11,7 +11,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::Widget;
-use twyx_core::theme::{AgentState, RULES, SPACE, Tone};
+use twyx_core::theme::{AgentState, RULES, SPACE, Tone, ZOOMED};
 
 use super::Pen;
 
@@ -73,6 +73,114 @@ pub struct Tab<'a> {
     pub name: &'a str,
     /// The most urgent agent state in the tab, if it holds an agent session.
     pub agent: Option<AgentState>,
+    /// A pane of the tab is zoomed.
+    pub zoomed: bool,
+}
+
+/// A place on the tab bar that a click can land on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// The tab at this index.
+    Tab(usize),
+    /// How many tabs are hidden left of the shown ones.
+    Before(usize),
+    /// How many tabs are hidden right of the shown ones.
+    After(usize),
+}
+
+/// One slot of the tab bar: its first column and its width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placed {
+    pub slot: Slot,
+    pub x: u16,
+    pub width: u16,
+}
+
+impl Placed {
+    pub fn holds(&self, column: u16) -> bool {
+        column >= self.x && column - self.x < self.width
+    }
+}
+
+/// A tab's text: its number and name, the agent glyph and the zoom mark,
+/// each with whether it is a mark, which non-active tabs colour.
+fn tab_text(number: usize, tab: &Tab<'_>) -> Vec<(String, bool)> {
+    let mut text = vec![(format!(" {} {}", number + 1, tab.name), false)];
+    if let Some(state) = tab.agent {
+        text.push((format!(" {}", state.glyph()), true));
+    }
+    if tab.zoomed {
+        text.push((format!(" {ZOOMED}"), false));
+    }
+    text.push((" ".to_owned(), false));
+    text
+}
+
+fn text_width(text: &[(String, bool)]) -> u16 {
+    text.iter()
+        .map(|(text, _)| Span::raw(text.as_str()).width() as u16)
+        .sum()
+}
+
+/// The count of hidden tabs, as `+3`.
+fn more(count: usize) -> String {
+    format!("+{count}")
+}
+
+/// Where each slot of the tab bar goes in `area`, as [`TabBar`] draws it
+/// and as a click finds it. The active tab is always shown. The others are
+/// added to its right, then to its left, while they fit; the hidden ones
+/// are counted at each end. A tab that does not fit alone is cut.
+pub fn slots(tabs: &[Tab<'_>], active: usize, area: Rect) -> Vec<Placed> {
+    if tabs.is_empty() || area.width == 0 {
+        return Vec::new();
+    }
+    let widths: Vec<u16> = tabs
+        .iter()
+        .enumerate()
+        .map(|(number, tab)| text_width(&tab_text(number, tab)))
+        .collect();
+    let room = area.width.saturating_sub(2 * SPACE.pad);
+    let arrange = |first: usize, last: usize| {
+        let mut line: Vec<(Slot, u16)> = (first..=last)
+            .map(|index| (Slot::Tab(index), widths[index]))
+            .collect();
+        if first > 0 {
+            line.insert(0, (Slot::Before(first), more(first).len() as u16));
+        }
+        if last + 1 < widths.len() {
+            let hidden = widths.len() - last - 1;
+            line.push((Slot::After(hidden), more(hidden).len() as u16));
+        }
+        line
+    };
+    let total = |line: &[(Slot, u16)]| {
+        line.iter().map(|(_, width)| width).sum::<u16>()
+            + (line.len() as u16).saturating_sub(1) * SPACE.gap
+    };
+    let active = active.min(widths.len() - 1);
+    let (mut first, mut last) = (active, active);
+    while last + 1 < widths.len() && total(&arrange(first, last + 1)) <= room {
+        last += 1;
+    }
+    while first > 0 && total(&arrange(first - 1, last)) <= room {
+        first -= 1;
+    }
+    let mut line = arrange(first, last);
+    if total(&line) > room {
+        line = vec![(Slot::Tab(active), widths[active])];
+    }
+    let mut x = area.x + SPACE.pad;
+    let mut placed = Vec::new();
+    for (slot, width) in line {
+        if x >= area.right() {
+            break;
+        }
+        let width = width.min(area.right() - x);
+        placed.push(Placed { slot, x, width });
+        x = x.saturating_add(width + SPACE.gap);
+    }
+    placed
 }
 
 #[derive(Debug)]
@@ -96,65 +204,34 @@ impl Widget for TabBar<'_> {
             .bg(pen.rgb(pen.theme.accent))
             .fg(pen.rgb(pen.theme.paper))
             .add_modifier(Modifier::BOLD);
-        let fields: Vec<Field> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(number, tab)| {
-                let active = number == self.active;
-                let (text, glyph) = if active {
-                    (chip, chip)
-                } else {
-                    let tone = tab
-                        .agent
-                        .map_or(pen.paper(), |state| pen.fg(pen.theme.agent(state)));
-                    (pen.face(kind.caption), tone)
-                };
-                let mut field = vec![(format!(" {} {}", number + 1, tab.name), text)];
-                if let Some(state) = tab.agent {
-                    field.push((format!(" {}", state.glyph()), glyph));
-                }
-                field.push((" ".to_owned(), text));
-                field
-            })
-            .collect();
-        let between = vec![(blank(SPACE.gap), pen.paper())];
-        let more = |count: usize| vec![(format!("+{count}"), pen.face(kind.caption))];
-        let room = area.width.saturating_sub(2 * SPACE.pad);
-
-        if fields.is_empty() {
+        if self.tabs.is_empty() {
             return;
         }
-        // The active tab is always shown. The others are added to its right,
-        // then to its left, while they fit; the hidden ones are counted.
-        let arrange = |first: usize, last: usize| {
-            let mut line: Vec<Field> = fields[first..=last].to_vec();
-            if first > 0 {
-                line.insert(0, more(first));
-            }
-            if last + 1 < fields.len() {
-                line.push(more(fields.len() - last - 1));
-            }
-            line
+        let field = |number: usize| -> Field {
+            let tab = &self.tabs[number];
+            let (text, glyph) = if number == self.active {
+                (chip, chip)
+            } else {
+                let tone = tab
+                    .agent
+                    .map_or(pen.paper(), |state| pen.fg(pen.theme.agent(state)));
+                (pen.face(kind.caption), tone)
+            };
+            tab_text(number, tab)
+                .into_iter()
+                .map(|(part, mark)| (part, if mark { glyph } else { text }))
+                .collect()
         };
-        let total = |line: &[Field]| {
-            line.iter().map(width).sum::<u16>()
-                + (line.len() as u16).saturating_sub(1) * width(&between)
-        };
-        let active = self.active.min(fields.len() - 1);
-        let (mut first, mut last) = (active, active);
-        while last + 1 < fields.len() && total(&arrange(first, last + 1)) <= room {
-            last += 1;
+        let mut x = area.x;
+        for placed in slots(self.tabs, self.active, area) {
+            let field = match placed.slot {
+                Slot::Tab(number) => field(number),
+                Slot::Before(count) | Slot::After(count) => {
+                    vec![(more(count), pen.face(kind.caption))]
+                }
+            };
+            x = draw(buf, placed.x, area.y, placed.x + placed.width, &field);
         }
-        while first > 0 && total(&arrange(first - 1, last)) <= room {
-            first -= 1;
-        }
-        let mut shown = arrange(first, last);
-        if total(&shown) > room {
-            shown = vec![fields[active].clone()];
-        }
-        let line = fit(shown, &between, room);
-        let x = draw(buf, area.x + SPACE.pad, area.y, area.right(), &line);
 
         let workspace = vec![(self.workspace.to_owned(), pen.face(kind.caption))];
         let start = area.right().saturating_sub(width(&workspace) + SPACE.pad);
