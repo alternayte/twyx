@@ -194,6 +194,17 @@ pub enum ToHolder {
         col: u16,
         row: u16,
     },
+    /// Asks for the pane's text, for `FromHolder::Read` with the same `id`:
+    /// the live screen when `lines` is `None`, else the last `lines` lines
+    /// of the history and the screen, counted up from the last line with
+    /// text. A line the pane soft-wrapped reads as one line. `ansi` keeps
+    /// colours and styles as escape sequences. The holder answers this
+    /// after its command ended too, until `AckExit`. Since minor 8.
+    Read {
+        id: u64,
+        lines: Option<u32>,
+        ansi: bool,
+    },
 }
 
 /// What a press selects. Since minor 8.
@@ -295,6 +306,14 @@ pub enum FromHolder {
         client: u64,
         text: String,
         at: u32,
+    },
+    /// The text a `Read` asked for. `truncated` says it kept only the end
+    /// of a text longer than [`twyx_core::tuning::PANE_READ_BYTES`].
+    /// Since minor 8.
+    Read {
+        id: u64,
+        text: String,
+        truncated: bool,
     },
 }
 

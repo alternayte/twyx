@@ -20,6 +20,7 @@ mod loops;
 mod notes;
 mod outgoing;
 pub mod peer;
+mod reads;
 mod reap;
 mod recipes;
 mod review;

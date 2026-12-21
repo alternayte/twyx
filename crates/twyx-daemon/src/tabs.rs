@@ -366,6 +366,7 @@ impl Daemon {
     pub(crate) fn end_pane(&mut self, pane: PaneId) {
         // Closing a setup pane skips the rest of the setup.
         self.setup_ended(pane, None);
+        self.reads_pane_gone(pane, true);
         self.loop_pane_gone(pane);
         let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
         let entry = self.panes.remove(&pane);

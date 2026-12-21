@@ -31,6 +31,7 @@ use twyx_core::tuning;
 use super::{EngineSignal, Geometry, Links, View};
 use crate::history::Entry;
 
+mod read;
 mod select;
 
 /// What [`Ghostty::forget_program`] resets: a held frame, an open link,

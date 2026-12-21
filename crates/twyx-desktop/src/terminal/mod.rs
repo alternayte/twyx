@@ -2019,6 +2019,7 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::Recipes(_)
         | FromDaemon::RecipeOpened { .. }
         | FromDaemon::RecipeTrusted { .. }
+        | FromDaemon::PaneText { .. }
         | FromDaemon::Unsupported { .. } => {}
     }
     None

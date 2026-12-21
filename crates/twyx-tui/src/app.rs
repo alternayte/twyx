@@ -692,6 +692,7 @@ fn run(
                 | FromDaemon::Loops(_)
                 | FromDaemon::LoopSteps { .. }
                 | FromDaemon::Loop(_)
+                | FromDaemon::PaneText { .. }
                 | FromDaemon::Synced { .. } => {}
                 FromDaemon::Found(found) => {
                     if let Some(Overlay::Find(finder)) = overlay.as_mut() {

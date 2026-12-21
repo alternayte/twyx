@@ -65,6 +65,8 @@ IDs come from earlier results: `open` and `overview` give workspace, project and
 | `pane.send` | `pane`, `text`, `paste` (bool: the text as one paste, whose control characters but tab and line ends become spaces), `keys` (names such as `enter`, `ctrl-c`) | `null` |
 | `pane.focus` | `pane` | `null`; a pane without a leaf gets a tab |
 | `pane.kill` | `pane` | `null` |
+| `pane.read` | `pane`, `lines`, `scrollback` (bool), `ansi` (bool); since minor 2 | `pane`, `text`, `truncated`, see below |
+| `pane.wait` | `pane`, `text` (a regular expression), `timeout` (seconds, 30 without it), `lines` (100 without it); since minor 2 | `pane`, `line`: the newest line that matched, see below |
 | `worktree.new` | `project`, `branch`, `start` | `worktree`, `workspace`, `setup` |
 | `worktree.plan_removal` | `worktree` | what removal would lose, with a `plan` ID |
 | `worktree.remove` | `plan`, `delete_branch` (bool) | `worktree`, `branch` |
@@ -112,6 +114,16 @@ With `beside`, the new pane goes into that pane's tab, placed by `place` next to
 Without `beside`, the new pane goes into the workspace that the interactive client that last had input shows, beside the focused pane of its tab, and takes that tab's focus. Without `cwd`, it starts in the workspace's directory.
 
 `twyx pane new` run inside a pane sends the pane it runs in as `beside`. `minor` in the `hello` result says whether a daemon takes `beside`; a daemon before minor 1 refuses it as an unknown field.
+
+### pane.read and pane.wait
+
+`pane.read` gives a pane's text as twyx's terminal engine has it: the screen, without `lines`; the last `lines` lines of the history and the screen, counted up from the last line with text; or with `scrollback`, the whole history and the screen. A line the program soft-wrapped reads as one line, the blanks at the end of each line and the blank lines at the end are left out, and lines end with `\n`. With `ansi`, the text keeps colours and styles as escape sequences, and nothing else: no cursor moves, modes or palette. A read gives at most 4 MiB; a longer text keeps its end from a whole line, and `truncated` says so. It does not move the pane's viewport or selection.
+
+`pane.wait` answers once a line of the pane matches `text`, a regular expression in Rust's syntax, matched one line at a time: `^` and `$` are the line's start and end. It looks at the last `lines` lines, from 1 to 10000, the screen and the history above it, so text that is already there counts: match on what only the new output prints. It looks again each time the pane shows new output, and answers with the newest line that matched. When `timeout` passes first, from 0 to 86400 seconds, it answers with an error; so does a pane that ends, or closes, before a line matches.
+
+A pane whose command ended can still be read until it closes or the daemon stops: the daemon keeps its last 2000 lines, as plain text. A read takes from them its screen's worth of lines, or `lines`, `ansi` or not, and a wait matches against them at once. A pane lost to a reboot has no text to read.
+
+`minor` in the `hello` result says whether a daemon has them: a daemon before minor 2 answers `no method`.
 
 ## Events
 

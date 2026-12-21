@@ -217,6 +217,8 @@ pub struct Daemon {
     pub(crate) revived: crate::revive::Revived,
     /// Shells whose holder vanished, and when each starts again.
     pub(crate) revive_due: BTreeMap<PaneId, std::time::Instant>,
+    /// Pane reads and waits, and the last lines of ended panes.
+    pub(crate) reads: crate::reads::Reads,
     /// The panes last told they have focus.
     pub(crate) focused: std::collections::BTreeSet<PaneId>,
     /// Whether the input just handled changed what is written or shown
@@ -291,6 +293,7 @@ pub fn run(paths: Paths) -> Result<()> {
         pending_edits: BTreeMap::new(),
         revived: BTreeMap::new(),
         revive_due: BTreeMap::new(),
+        reads: crate::reads::Reads::default(),
         focused: std::collections::BTreeSet::new(),
         input_changed: false,
         legacy: Vec::new(),
@@ -621,7 +624,8 @@ impl Daemon {
                     message: FromHolder::Frame { .. }
                         | FromHolder::Snapshot { .. }
                         | FromHolder::Selected { .. }
-                        | FromHolder::LineAt { .. },
+                        | FromHolder::LineAt { .. }
+                        | FromHolder::Read { .. },
                     ..
                 } | Event::Tick
             );
@@ -639,7 +643,9 @@ impl Daemon {
                 Event::ClientMessage {
                     message: ToDaemon::Scroll { .. }
                         | ToDaemon::Select { .. }
-                        | ToDaemon::LineAt { .. },
+                        | ToDaemon::LineAt { .. }
+                        | ToDaemon::ReadPane { .. }
+                        | ToDaemon::WaitPane { .. },
                     ..
                 }
             );
@@ -673,6 +679,7 @@ impl Daemon {
                     self.retry_busy();
                     self.kill_overdue();
                     self.revive_due_shells();
+                    self.reads_due();
                     self.look_for_directories();
                     self.retry_edits();
                     self.ticks += 1;
@@ -1013,6 +1020,26 @@ impl Daemon {
             ToDaemon::OpenPathFrom { pane, path, line } => {
                 self.open_path_from(id, PaneId::from_raw(pane), &path, line);
             }
+            ToDaemon::ReadPane {
+                token,
+                pane,
+                lines,
+                ansi,
+            } => self.read_pane(id, token, PaneId::from_raw(pane), lines, ansi),
+            ToDaemon::WaitPane {
+                token,
+                pane,
+                pattern,
+                lines,
+                timeout_ms,
+            } => self.wait_pane(
+                id,
+                token,
+                PaneId::from_raw(pane),
+                &pattern,
+                lines,
+                std::time::Duration::from_millis(timeout_ms),
+            ),
             ToDaemon::TakeLease => {
                 if let Some(tab) = self.client(id).and_then(|client| client.tab) {
                     self.take_lease(tab, id);
@@ -1333,6 +1360,7 @@ impl Daemon {
 
     fn client_gone(&mut self, id: u64) {
         self.waiting.retain(|waiting| waiting.client != id);
+        self.reads_client_gone(id);
         let Some(gone) = self.clients.remove(&id) else {
             return;
         };
@@ -1452,6 +1480,7 @@ impl Daemon {
         match message {
             FromHolder::Welcome(_) => {}
             FromHolder::Frame { seq, body } => {
+                self.pane_output(pane);
                 self.broadcast_frames(FromDaemon::Frame {
                     pane: pane.raw(),
                     seq,
@@ -1501,6 +1530,11 @@ impl Daemon {
                 }
             }
             FromHolder::Injected { id, result } => self.injected(id, result),
+            FromHolder::Read {
+                id,
+                text,
+                truncated,
+            } => self.holder_read(id, text, truncated),
             FromHolder::Tail(tail) if self.ships(pane) => self.ship_tail(pane, tail),
             FromHolder::Tail(tail) => self.check_tail(pane, tail),
             FromHolder::Unsupported { .. } | FromHolder::Pong => {}
@@ -1529,7 +1563,7 @@ impl Daemon {
         // holder first sends the output's tail.
         let link = self.check_exited(pane, exit, link);
         if let Some(link) = self.ship_exited(pane, exit, link) {
-            link.send(ToHolder::AckExit);
+            self.keep_last_lines(pane, link, !shell);
         }
         // Process exit always ends the agent session.
         self.pane_ended(pane);
@@ -1571,6 +1605,7 @@ impl Daemon {
             crate::logs::forget_empty(&self.paths, pane);
             self.advance_removals();
         }
+        self.reads_pane_gone(pane, false);
         let Some(entry) = self.panes.get_mut(&pane) else {
             return;
         };

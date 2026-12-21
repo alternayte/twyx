@@ -213,6 +213,23 @@ pub const SHELL_REVIVE_GAP: Duration = Duration::from_secs(30);
 /// does not start new ones.
 pub const SHELL_CRASH_REVIVE_DELAY: Duration = Duration::from_secs(1);
 
+/// The most text one pane read gives, in bytes; a longer read keeps its
+/// end.
+pub const PANE_READ_BYTES: usize = 4 << 20;
+
+/// How many lines of an ended pane the daemon keeps to read after its
+/// holder is gone.
+pub const PANE_ENDED_LINES: u32 = 2_000;
+
+/// How many lines, the screen and the history above it, a wait looks at
+/// unless it says otherwise.
+pub const PANE_WAIT_LINES: u32 = 100;
+
+/// How long a pane wait waits unless it says otherwise, and the longest it
+/// may ask for.
+pub const PANE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PANE_WAIT_TIMEOUT_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// The size past which a log file is moved aside and started again.
 pub const LOG_BYTES: u64 = 2 << 20;
 

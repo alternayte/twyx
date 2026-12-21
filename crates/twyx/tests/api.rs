@@ -9,10 +9,11 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use twyx_core::layout::Axis;
 use twyx_protocol::api::Client;
-use twyx_protocol::client::{CheckRun, PaneInfo};
+use twyx_protocol::client::{CheckRun, PaneInfo, PaneState, Place};
 
-use support::Sandbox;
+use support::{Sandbox, new_pane_at, sh};
 
 fn line(reader: &mut BufReader<UnixStream>) -> Value {
     let mut text = String::new();
@@ -180,4 +181,194 @@ fn twyx_pane_send_types_text_and_keys_into_a_pane() {
         assert!(Instant::now() < deadline, "the pane did not read the line");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Runs a `twyx` command in the sandbox and gives what it printed.
+fn twyx(sandbox: &Sandbox, args: &[&str]) -> std::process::Output {
+    sandbox
+        .command(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap()
+}
+
+fn printed(output: &std::process::Output) -> String {
+    assert!(
+        output.status.success(),
+        "the command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+#[test]
+fn twyx_pane_read_prints_the_screen_the_last_lines_or_the_history() {
+    let mut sandbox = Sandbox::new("read");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh(
+            "i=1; while [ $i -le 300 ]; do echo line $i; i=$((i+1)); done; \
+            printf '\\033[31mred\\033[0m READY\\n'; exec sleep 60",
+        ),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(pane, "READY");
+    let id = pane.to_string();
+
+    let screen = printed(&twyx(&sandbox, &["pane", "read", &id]));
+    assert!(screen.contains("line 300\nred READY\n"), "{screen:?}");
+    assert!(
+        !screen.contains("line 200\n"),
+        "only the screen: {screen:?}"
+    );
+
+    let last = printed(&twyx(&sandbox, &["pane", "read", &id, "--lines", "3"]));
+    assert_eq!(last, "line 299\nline 300\nred READY\n");
+
+    let all = printed(&twyx(&sandbox, &["pane", "read", &id, "--scrollback"]));
+    assert!(all.starts_with("line 1\nline 2\n"), "{all:?}");
+    assert!(all.ends_with("line 300\nred READY\n"), "{all:?}");
+
+    // Colours, only when asked for.
+    assert!(!screen.contains('\u{1b}'));
+    let ansi = printed(&twyx(
+        &sandbox,
+        &["pane", "read", &id, "--lines", "1", "--ansi"],
+    ));
+    assert!(ansi.contains("\u{1b}[") && ansi.contains("red"), "{ansi:?}");
+
+    let json: Value = serde_json::from_str(&printed(&twyx(
+        &sandbox,
+        &["pane", "read", &id, "--lines", "1", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(
+        json,
+        json!({"pane": pane, "text": "red READY", "truncated": false})
+    );
+
+    let missing = twyx(&sandbox, &["pane", "read", "999999"]);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("no pane"),
+        "{missing:?}"
+    );
+
+    // A pane whose command ended still reads, as the lines it last showed.
+    let ended = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("echo last words"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_until("the command to end", |client| {
+        client.panes[&ended].state != PaneState::Running
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let read = twyx(&sandbox, &["pane", "read", &ended.to_string()]);
+        if read.status.success() {
+            assert_eq!(printed(&read), "last words\n");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{read:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn twyx_pane_wait_waits_for_a_matching_line_or_gives_up() {
+    let mut sandbox = Sandbox::new("wait");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("echo first; sleep 2; echo 'LATER done'; exec sleep 60"),
+        Place::Split(Axis::Row),
+    );
+    client.wait_for_text(pane, "first");
+    let id = pane.to_string();
+
+    // Output that comes later.
+    let started = Instant::now();
+    let later = twyx(
+        &sandbox,
+        &[
+            "pane",
+            "wait",
+            &id,
+            "--text",
+            r"^LATER \w+$",
+            "--timeout",
+            "20",
+        ],
+    );
+    assert_eq!(printed(&later), "LATER done\n");
+    assert!(started.elapsed() >= Duration::from_secs(1), "it waited");
+
+    // Text that is already there counts.
+    let json: Value = serde_json::from_str(&printed(&twyx(
+        &sandbox,
+        &["pane", "wait", &id, "--text", "^first$", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(json, json!({"pane": pane, "line": "first"}));
+
+    // Time runs out.
+    let started = Instant::now();
+    let never = twyx(
+        &sandbox,
+        &["pane", "wait", &id, "--text", "NEVER", "--timeout", "1"],
+    );
+    assert!(!never.status.success());
+    assert!(
+        String::from_utf8_lossy(&never.stderr).contains("no line of pane"),
+        "{never:?}"
+    );
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(5),
+        "{took:?}"
+    );
+
+    let bad = twyx(&sandbox, &["pane", "wait", &id, "--text", "(unclosed"]);
+    assert!(!bad.status.success());
+
+    // A pane that ends first ends the wait.
+    let ending = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh("sleep 1; echo bye"),
+        Place::Split(Axis::Row),
+    );
+    let started = Instant::now();
+    let ended = twyx(
+        &sandbox,
+        &[
+            "pane",
+            "wait",
+            &ending.to_string(),
+            "--text",
+            "NEVER",
+            "--timeout",
+            "30",
+        ],
+    );
+    assert!(!ended.status.success());
+    assert!(
+        String::from_utf8_lossy(&ended.stderr).contains("has ended"),
+        "{ended:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(15));
+    // Its last lines still match.
+    let bye = twyx(
+        &sandbox,
+        &["pane", "wait", &ending.to_string(), "--text", "^bye$"],
+    );
+    assert_eq!(printed(&bye), "bye\n");
 }

@@ -6235,6 +6235,7 @@ dependencies = [
  "ignore",
  "libc",
  "nix 0.29.0",
+ "regex",
  "rusqlite",
  "rustix",
  "serde",
