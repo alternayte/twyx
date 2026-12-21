@@ -947,13 +947,14 @@ fn spawn_acceptor(listener: UnixListener, events: Sender<Event>) -> Result<()> {
     thread::Builder::new()
         .name("twyx-holder-socket".to_owned())
         .spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else {
-                    continue;
-                };
-                let events = events.clone();
-                thread::spawn(move || serve_daemon(stream, events));
-            }
+            // A daemon whose thread cannot start is dropped; it dials again,
+            // and the holder goes on accepting.
+            twyx_protocol::peer::serve_each(
+                &listener,
+                "twyx-holder-daemon",
+                "twyx holder",
+                move |stream| serve_daemon(stream, events.clone()),
+            );
         })
         .context("start the holder socket")?;
     Ok(())
@@ -987,23 +988,31 @@ fn serve_daemon(stream: UnixStream, events: Sender<Event>) {
     let out = Outbox::new(sender);
     let frames = Arc::clone(&out.frames);
     let mut writer = BufWriter::new(stream);
-    thread::spawn(move || {
-        for message in queued {
-            let frame = matches!(message, FromHolder::Frame { .. });
-            let written = wire::write(&mut writer, &message).is_ok();
-            if frame {
-                frames.fetch_sub(1, Ordering::AcqRel);
+    let writing = thread::Builder::new()
+        .name("twyx-holder-writer".to_owned())
+        .spawn(move || {
+            for message in queued {
+                let frame = matches!(message, FromHolder::Frame { .. });
+                let written = wire::write(&mut writer, &message).is_ok();
+                if frame {
+                    frames.fetch_sub(1, Ordering::AcqRel);
+                }
+                if !written {
+                    break;
+                }
             }
-            if !written {
-                break;
-            }
-        }
-        frames.store(LINK_CLOSED, Ordering::Release);
-        // A daemon that cannot be written to is gone. Closing the socket
-        // both ways ends the reader below too, instead of a link that reads
-        // and never writes.
-        let _ = closer.shutdown(Shutdown::Both);
-    });
+            frames.store(LINK_CLOSED, Ordering::Release);
+            // A daemon that cannot be written to is gone. Closing the socket
+            // both ways ends the reader below too, instead of a link that reads
+            // and never writes.
+            let _ = closer.shutdown(Shutdown::Both);
+        });
+    // Without a writer the link is no use: drop it, and the daemon dials
+    // again.
+    if let Err(error) = writing {
+        eprintln!("twyx holder: start a thread for the daemon link, so it is dropped: {error}");
+        return;
+    }
 
     if events.send(Event::Attach(hello, out.clone())).is_err() {
         return;
