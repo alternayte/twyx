@@ -55,7 +55,9 @@ A click on a tab in the tab bar shows it. When the tabs do not all fit, the bar 
 
 The wheel goes to the pane under the pointer, whether it has the focus or not, and leaves the focus where it is. Over a shell or any program on the main screen, the wheel scrolls the pane back through its history, three lines a notch (`[mouse] scroll-lines` in the [config](config.md#mouse) changes that). No mode opens and the status bar does not change. The pane's frame shows how far it is scrolled, as `[lines up/lines of history]`. Output that arrives meanwhile does not pull the pane down. The wheel down brings it back, and does nothing at the bottom. A key typed or a paste into the pane brings it back to the bottom at once and reaches the program; a focus change does not, nor does what a script sends with `twyx pane send`. A pane whose program ended shows its live screen last, and the wheel does nothing over a pane whose holder is gone.
 
-A program on the alternate screen, such as `less` or Neovim, gets arrow keys from the wheel, three a notch, as most terminals send them, unless it turned that off (alternate scroll, `CSI ? 1007 l`). A program that asked for the mouse gets the wheel itself.
+A program on the alternate screen, such as `less` or Neovim, gets arrow keys from the wheel, three a notch, as most terminals send them, unless it turned that off (alternate scroll, `CSI ? 1007 l`). A program that asked for the mouse gets the wheel itself, a notch at a time.
+
+In the desktop app, a trackpad moves the text with your fingers, a line for each line's height, whatever `scroll-lines` is. A program on the alternate screen gets an arrow key for each line, and one that asked for the mouse gets the wheel once for each line.
 
 A drag over the focused pane selects text, unless the program in it asked for the mouse; with `shift` held it always selects. A double click selects a word and a triple click the whole line, and a drag after either goes on by words or lines. A word is letters, digits and `_-./~:@%+#?=&`, so a double click takes all of a path such as `src/main.rs:12` or a URL. The terminal engine in the pane's holder keeps the selection, so a line that wrapped because it was too long for the pane copies as one line, and wide characters copy as they are. A drag past the pane's top or bottom scrolls its history, faster the further past it the pointer is, for as long as the button is held. The selection stays on its text while output arrives or the pane scrolls.
 
@@ -404,6 +406,8 @@ A mouse drag in a pane selects text, unless the pane's program asked for the mou
 A program in a pane can print a link (OSC 8). In the desktop client, the link is underlined while the mouse is over it. `cmd`-click on the link (`ctrl`-click on Linux) shows its target, and `y` opens it. Only `http`, `https` and `file` links open. The TUI passes links to your terminal, which opens them in its own way.
 
 The same click on a plain URL or a file path in pane output opens the URL in your browser at once, since what the pane shows is the address, and the path in Neovim at its line. See [Open a URL or a path](#open-a-url-or-a-path).
+
+Files dropped on a pane paste their paths into it, with a space after each, and the pane gets the focus. A path with a space or another character a shell reads is in single quotes, as `'/tmp/my file'`. A name with a line break or another control character is written `$'/tmp/a\nb'`, which bash, zsh and ksh read, so a drop never runs a command by itself. A pane in copy mode and a pane that ended take nothing.
 
 ## Review view
 

@@ -6,7 +6,7 @@ use gpui::{
     MouseUpEvent, ScrollWheelEvent, Window, div, point, px, size,
 };
 use twyx_core::keys::Mode;
-use twyx_core::theme::{DESKTOP, ZOOMED};
+use twyx_core::theme::{BELL, DESKTOP, ZOOMED};
 use twyx_protocol::client::{TABS_MINOR, TOO_OLD_TO_MOVE, ToDaemon, WorkspaceInfo};
 
 use super::Terminal;
@@ -24,6 +24,17 @@ fn clip(text: &str, limit: usize) -> String {
     let mut cut: String = text.chars().take(limit.saturating_sub(1)).collect();
     cut.push('…');
     cut
+}
+
+/// What the tab bar shows of one tab.
+struct TabLabel {
+    tab: u64,
+    /// Its number and name.
+    name: String,
+    /// A pane in it rang its bell unseen.
+    bell: bool,
+    /// A pane in it is zoomed.
+    zoomed: bool,
 }
 
 /// The wheel travel, in pixels, that goes one tab along the tab bar.
@@ -90,9 +101,12 @@ impl Terminal {
         self.request(ToDaemon::MoveTab { tab, to: over });
     }
 
-    /// A tab's width: its label in the body face and a pad each side.
-    fn tab_width(&self, label: &str) -> f32 {
-        label.chars().count() as f32 * f32::from(self.metrics.cell_width) + 4.0 * DESKTOP.pad
+    /// A tab's width: its label and marks in the body face, a blank before
+    /// each mark, and a pad each side.
+    fn tab_width(&self, label: &TabLabel) -> f32 {
+        let marks = usize::from(label.bell) + usize::from(label.zoomed);
+        let cells = label.name.chars().count() + 2 * marks;
+        cells as f32 * f32::from(self.metrics.cell_width) + 4.0 * DESKTOP.pad
     }
 
     /// The tabs of the workspace, numbered; a click shows one. The pencil
@@ -100,20 +114,23 @@ impl Terminal {
     pub(super) fn tab_bar(&mut self, tones: Tones, reduced: bool, cx: &mut Context<Self>) -> Div {
         let (tabs, active, workspace) = {
             let shared = self.shared();
-            let tabs: Vec<(u64, String)> = shared
+            let tabs: Vec<TabLabel> = shared
                 .workspace
                 .iter()
                 .flat_map(|workspace| &workspace.tabs)
                 .enumerate()
                 .map(|(number, tab)| {
                     let label = tab.label(|leaf| shared.title(leaf));
-                    let mut label = format!("{} {}", number + 1, clip(&label, TAB_LABEL));
-                    // A tab whose pane is zoomed is marked, as in the TUI.
-                    if tab.layout.zoomed.is_some() {
-                        label.push(' ');
-                        label.push(ZOOMED);
+                    TabLabel {
+                        tab: tab.tab,
+                        name: format!("{} {}", number + 1, clip(&label, TAB_LABEL)),
+                        bell: tab
+                            .layout
+                            .panes()
+                            .iter()
+                            .any(|pane| shared.workspaces.bells.contains(&pane.raw())),
+                        zoomed: tab.layout.zoomed.is_some(),
                     }
-                    (tab.tab, label)
                 })
                 .collect();
             let workspace = shared
@@ -143,8 +160,10 @@ impl Terminal {
             }));
         let mut left = 0.0;
         let mut mark = None;
-        for (index, (tab, label)) in tabs.into_iter().enumerate() {
+        let blank = self.metrics.cell_width;
+        for (index, label) in tabs.into_iter().enumerate() {
             let width = self.tab_width(&label);
+            let tab = label.tab;
             let current = Some(tab) == active;
             if current {
                 mark = Some((
@@ -162,7 +181,19 @@ impl Terminal {
                     .justify_center()
                     .text_color(if current { tones.ink } else { tones.graphite })
                     .when(current, |tab| tab.font_weight(FontWeight::SEMIBOLD))
-                    .child(label)
+                    .child(label.name)
+                    // The marks and their order are the TUI's.
+                    .when(label.bell, |tab| {
+                        tab.child(
+                            div()
+                                .pl(blank)
+                                .when(!current, |mark| mark.text_color(tones.bell()))
+                                .child(BELL.to_string()),
+                        )
+                    })
+                    .when(label.zoomed, |tab| {
+                        tab.child(div().pl(blank).child(ZOOMED.to_string()))
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
