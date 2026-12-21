@@ -39,6 +39,7 @@ notes carry the measured results.
 | The wheel scrolls a shell's history without copy mode | the wheel over a shell after `seq 1 300`, down at the bottom, then a typed command | down at the bottom draws nothing; up shows older lines and the frame says how far; the status bar stays in normal mode; the typed command runs and the pane is back at the bottom (`crates/twyx/tests/terminal.rs`, `crates/twyx-holder/tests/scroll.rs`) |
 | The wheel reaches the pane under the pointer | the wheel over a pane without the focus | that pane scrolls and the focus stays; what a script sends it leaves it scrolled (`crates/twyx/tests/daemon.rs`) |
 | A scrolled pane stays where the user reads | output, focus reports and key releases in a scrolled pane; then its program ends | the viewport stays on the same text while the history grows under it; only typing brings it back; an ended pane shows its live screen last (`crates/twyx-holder/tests/scroll.rs`) |
+| Copy mode leaves the view where the wheel had it | the wheel scrolls a shell back after `seq 1 200`, copy mode opens, searches and goes to the top, then closes | the viewport is back on the lines the wheel showed, and a typed key brings it to the bottom (`crates/twyx-holder/tests/scroll.rs`) |
 
 ## Agent CLIs
 
