@@ -10,7 +10,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
-use twyx_core::theme::{RULES, SPACE};
+use twyx_core::theme::{BELL, RULES, SPACE, Tone};
 use twyx_protocol::sidebar::{Kind, Row};
 
 use super::Pen;
@@ -108,6 +108,9 @@ impl Widget for Sidebar<'_> {
             if let Some(mark) = row.mark {
                 let tone = ground(pen.fg(pen.theme.agent(mark)));
                 put(buf, left, y, right, &mark.glyph().to_string(), tone);
+            } else if row.bell {
+                let tone = ground(pen.fg(Tone::Rgb(pen.theme.needs_approval)));
+                put(buf, left, y, right, &BELL.to_string(), tone);
             }
             let x = left + 2 + 2 * u16::from(row.depth);
             let style = match (row.current && row.kind == Kind::Pane, bar, row.kind) {
@@ -199,6 +202,7 @@ mod tests {
             worktree: None,
             project: None,
             mark: None,
+            bell: false,
         }
     }
 

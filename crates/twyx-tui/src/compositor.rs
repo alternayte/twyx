@@ -4,7 +4,7 @@
 //! The layout is placed at the leaseholder's tab area. A client with another
 //! size shows it from the top left corner, cropped or padded.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -61,6 +61,8 @@ pub struct Scene<'a> {
     pub overview: Option<&'a Overview>,
     /// The inbox, newest first.
     pub inbox: &'a [InboxItem],
+    /// The panes that rang their bell unseen.
+    pub bells: &'a BTreeSet<u64>,
     /// The reviews that review leaves show.
     pub reviews: &'a Reviews,
     /// The files that document leaves show, and where each is scrolled.
@@ -394,6 +396,11 @@ impl<'a> Scene<'a> {
                         .iter()
                         .filter_map(|leaf| self.mark(leaf.terminal()?.raw())),
                 ),
+                bell: tab
+                    .layout
+                    .panes()
+                    .iter()
+                    .any(|pane| self.bells.contains(&pane.raw())),
             })
             .collect();
         TabBar {
@@ -855,6 +862,7 @@ mod tests {
         views: [View; 2],
         mode: Mode,
         overlay: Option<Overlay>,
+        bells: BTreeSet<u64>,
     }
 
     impl Default for Two {
@@ -866,6 +874,7 @@ mod tests {
                 views: [view(&["left", "wide"], 8, 2), view(&["right"], 8, 2)],
                 mode: Mode::Normal,
                 overlay: None,
+                bells: BTreeSet::new(),
             }
         }
     }
@@ -919,6 +928,7 @@ mod tests {
                 notice: None,
                 overview: None,
                 inbox: &[],
+                bells: &self.bells,
                 reviews: &Reviews::default(),
                 documents: &Documents::default(),
                 tops: &Tops::default(),
@@ -1037,6 +1047,30 @@ mod tests {
         let (_, _, visible, border) = at(60, 1, false, Mode::Normal);
         assert!(!visible);
         assert_eq!(border, "│");
+    }
+
+    #[test]
+    fn a_bell_unseen_marks_its_tab() {
+        let tab = |bells: &[u64]| {
+            texts(
+                &Two {
+                    bells: bells.iter().copied().collect(),
+                    ..Two::default()
+                }
+                .compose(40, 6, 40, 1),
+            )[0]
+            .clone()
+        };
+        assert!(!tab(&[]).contains(twyx_core::theme::BELL));
+        assert!(
+            tab(&[1]).contains(twyx_core::theme::BELL),
+            "{:?}",
+            tab(&[1])
+        );
+        assert!(
+            !tab(&[3]).contains(twyx_core::theme::BELL),
+            "another tab's pane"
+        );
     }
 
     #[test]

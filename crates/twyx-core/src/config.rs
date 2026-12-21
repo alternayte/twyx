@@ -37,6 +37,8 @@ pub struct Config {
     pub native_clipboard: bool,
     /// `[mouse] scroll-lines`: the lines one notch of the wheel scrolls.
     pub scroll_lines: u16,
+    /// `[bell] audible`: whether a pane's bell rings the outer terminal's.
+    pub bell_audible: bool,
     /// The bindings in `[keys]` that were skipped, each with its line and
     /// why. The rest of the file applies.
     pub warnings: Vec<ConfigError>,
@@ -122,6 +124,7 @@ impl Default for Config {
             osc52: Osc52::default(),
             native_clipboard: true,
             scroll_lines: SCROLL_LINES,
+            bell_audible: true,
             warnings: Vec::new(),
         }
     }
@@ -204,6 +207,13 @@ struct Raw {
     check: Vec<crate::check::RawCheck>,
     clipboard: Option<RawClipboard>,
     mouse: Option<RawMouse>,
+    bell: Option<RawBell>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBell {
+    audible: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -433,6 +443,7 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
             }
         },
     };
+    let bell_audible = raw.bell.and_then(|bell| bell.audible).unwrap_or(true);
     let (keymap, warnings) = match raw.keys {
         Some(keys) => read_keys(keys, &fail),
         None => (Keymap::default(), Vec::new()),
@@ -449,6 +460,7 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         osc52,
         native_clipboard,
         scroll_lines,
+        bell_audible,
         warnings,
     })
 }
@@ -830,6 +842,17 @@ mod tests {
                 .native_clipboard
         );
         assert!(read("[clipboard]\nnative = \"no\"\n").is_err());
+    }
+
+    #[test]
+    fn a_panes_bell_rings_unless_the_config_turns_it_off() {
+        assert!(read("").expect("a config").bell_audible);
+        assert!(
+            !read("[bell]\naudible = false\n")
+                .expect("a config")
+                .bell_audible
+        );
+        assert!(read("[bell]\nloud = true\n").is_err());
     }
 
     #[test]

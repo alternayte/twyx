@@ -511,6 +511,7 @@ fn run(
                 notice: workspaces.message.as_deref().or(notice.as_deref()),
                 overview: workspaces.overview.as_ref(),
                 inbox: &workspaces.inbox,
+                bells: &workspaces.bells,
                 reviews: &reviews,
                 documents: &documents,
                 tops: &tops,
@@ -671,6 +672,8 @@ fn run(
                         screen.write("\x07")?;
                     }
                 }
+                // The daemon rings each client at most once a second.
+                FromDaemon::Bell { .. } => screen.write("\x07")?,
                 FromDaemon::Unsupported { major, minor, .. } => {
                     anyhow::bail!("the daemon speaks client protocol {major}.{minor}");
                 }
@@ -717,7 +720,8 @@ fn run(
                 | FromDaemon::CheckEnded(_)
                 | FromDaemon::Files(_)
                 | FromDaemon::LoopStarted { .. }
-                | FromDaemon::Shipped(_)) => apply!(workspaces.answer(&answer)),
+                | FromDaemon::Shipped(_)
+                | FromDaemon::Bells { .. }) => apply!(workspaces.answer(&answer)),
             }
         }
 

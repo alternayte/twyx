@@ -92,6 +92,23 @@ No notification fires for a pane you can see in a focused client. When several c
 turn-finished = "inbox"
 ```
 
+## `[bell]`
+
+A bell from a pane with no agent session, as `printf '\a'` rings it, rings your terminal's bell through the TUI that shows the pane's workspace, else through the client you used last, at most once a second. A notification a program sends with OSC 9 or OSC 777 goes out as an agent's does, to one client and never for a pane you can see (see [`[notifications]`](#notifications)), without a sound.
+
+A bell or a notification from a pane you cannot see marks the pane with `♪` until you see it: its tab in the tab bar, and its row and the rows of its workspace, worktree and project in the sidebar. A pane counts as seen once it is in view in a focused client. An agent session's bell and notifications are the agent's: they move its state and its inbox item instead.
+
+| Key | Values | Default |
+|---|---|---|
+| `audible` | `true`, `false` | `true`: a pane's bell rings your terminal's |
+
+With `false`, a bell still marks the pane.
+
+```toml
+[bell]
+audible = false
+```
+
 ## `[clipboard]`
 
 A program in a pane can set your clipboard with the OSC 52 escape sequence. No pane can read it.

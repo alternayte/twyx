@@ -11,7 +11,7 @@ use crate::holder::{CopyAction, SelectAction};
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 3;
-pub const MINOR: u16 = 20;
+pub const MINOR: u16 = 21;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -1172,6 +1172,20 @@ pub enum FromDaemon {
         text: String,
         at: u32,
     },
+    /// A pane rang its bell: the client rings the outer terminal's. The
+    /// daemon sends it to the clients that show the pane's workspace, else
+    /// to the one used last, at most once a second each, and not at all
+    /// with `[bell] audible = false`. Since minor 21.
+    Bell {
+        pane: u64,
+    },
+    /// The panes that rang their bell or sent a notification while they
+    /// were not in view in a focused client, until they come into view.
+    /// Sent to every interactive client whenever it changes. Since minor
+    /// 21.
+    Bells {
+        panes: Vec<u64>,
+    },
 }
 
 /// A document leaf's file as the daemon read it.
@@ -1285,6 +1299,9 @@ pub struct CheckRun {
 
 /// The first minor that reads the copy actions of holder protocol minor 8.
 pub const COPY_MINOR: u16 = 20;
+
+/// The client protocol minor that brings `Bell` and `Bells`.
+pub const BELL_MINOR: u16 = 21;
 
 /// The request a keymap command makes of the daemon, for a client whose
 /// focused pane is `focused`, of a daemon that speaks client protocol

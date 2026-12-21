@@ -47,6 +47,7 @@ twyx has two clients: the TUI and the desktop app. Both attach to the same daemo
 | Inbox list: jump, mark unread, dismiss | full | full |
 | Inbox in the sidebar | none: the inbox list shows it | full |
 | Notifications | full: OSC 9 or OSC 777 and the bell | full: OS notification and sound |
+| A pane's own bell | full: rings the terminal's bell and marks the tab and the sidebar | partial: no bell, no tab or sidebar mark |
 | Following light and dark | full: mode 2031, else on focus | full: the system appearance |
 | Unread count on the Dock icon | none: a terminal has no Dock icon | full on macOS |
 | Resume agent sessions | full | full |

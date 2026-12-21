@@ -11,7 +11,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::Widget;
-use twyx_core::theme::{AgentState, RULES, SPACE, Tone};
+use twyx_core::theme::{AgentState, BELL, RULES, SPACE, Tone};
 
 use super::Pen;
 
@@ -73,6 +73,8 @@ pub struct Tab<'a> {
     pub name: &'a str,
     /// The most urgent agent state in the tab, if it holds an agent session.
     pub agent: Option<AgentState>,
+    /// A pane in the tab rang its bell unseen.
+    pub bell: bool,
 }
 
 #[derive(Debug)]
@@ -113,6 +115,14 @@ impl Widget for TabBar<'_> {
                 let mut field = vec![(format!(" {} {}", number + 1, tab.name), text)];
                 if let Some(state) = tab.agent {
                     field.push((format!(" {}", state.glyph()), glyph));
+                }
+                if tab.bell {
+                    let tone = if active {
+                        chip
+                    } else {
+                        pen.fg(Tone::Rgb(pen.theme.needs_approval))
+                    };
+                    field.push((format!(" {BELL}"), tone));
                 }
                 field.push((" ".to_owned(), text));
                 field

@@ -699,6 +699,23 @@ fn over_ssh_a_ctrl_click_on_a_url_copies_it_and_says_so() {
     outer.wait_exit();
 }
 
+/// The bells the client rang in `bytes`: BEL outside the OSC and DCS
+/// strings it ends, such as a window title.
+fn bells(bytes: &[u8]) -> usize {
+    let mut count = 0;
+    let mut string = false;
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b']' | b'P' if at > 0 && bytes[at - 1] == 0x1b => string = true,
+            b'\\' if at > 0 && bytes[at - 1] == 0x1b => string = false,
+            0x07 if string => string = false,
+            0x07 => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+
 /// A program that asks for the paper, as Neovim does for its background,
 /// asks again each time it hears of a scheme switch, and shows each
 /// answer.
@@ -749,4 +766,37 @@ fn a_switch_to_dark_reaches_the_programs_in_panes() {
         contains(&outer.seen()[before..], b"\x1b[?2031l"),
         "scheme reports are off again"
     );
+}
+
+#[test]
+fn a_bell_in_a_background_tab_rings_once_and_marks_the_tab() {
+    let (sandbox, mut outer) = shell_ready("terminal-bell");
+    let ring = sandbox.root.join("ring");
+    outer.send(
+        format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done; printf '\\a'; sleep 0.3; printf '\\a'\r",
+            ring.display()
+        )
+        .as_bytes(),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    // A new tab, whose shell shows it is there.
+    outer.send(b"\x07tn");
+    std::thread::sleep(Duration::from_millis(300));
+    outer.send(b"echo second-$((2*3))\r");
+    outer.wait_for(b"second-6");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let before = outer.seen().len();
+    std::fs::write(&ring, "").expect("ring");
+    outer.wait_for_after(before, twyx_core::theme::BELL.to_string().as_bytes());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        bells(&outer.seen()[before..]),
+        1,
+        "two bells a moment apart ring once: {:?}",
+        String::from_utf8_lossy(&outer.seen()[before..])
+    );
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
 }

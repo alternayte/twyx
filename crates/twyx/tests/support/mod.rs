@@ -159,6 +159,10 @@ pub struct Client {
     pub inbox: Vec<twyx_protocol::client::InboxItem>,
     /// The notifications the daemon sent this client: body and sound.
     pub notices: Vec<(String, bool)>,
+    /// The panes whose bells this client rang.
+    pub rung: Vec<u64>,
+    /// The panes marked for a bell unseen, as the daemon last said.
+    pub bells: Vec<u64>,
 }
 
 impl Client {
@@ -207,6 +211,8 @@ impl Client {
             leaf: None,
             inbox: Vec::new(),
             notices: Vec::new(),
+            rung: Vec::new(),
+            bells: Vec::new(),
         };
         client
             .send(&ToDaemon::Hello(ClientHello {
@@ -313,6 +319,8 @@ impl Client {
             FromDaemon::Inbox(items) => self.inbox = items.clone(),
             FromDaemon::Refused { .. } => {}
             FromDaemon::Notify { body, sound, .. } => self.notices.push((body.clone(), *sound)),
+            FromDaemon::Bell { pane } => self.rung.push(*pane),
+            FromDaemon::Bells { panes } => self.bells.clone_from(panes),
             FromDaemon::Clipboard { .. }
             | FromDaemon::TaskStarted { .. }
             | FromDaemon::Review(_)

@@ -870,6 +870,7 @@ mod tests {
                 notice: None,
                 overview: None,
                 inbox: &[],
+                bells: &std::collections::BTreeSet::new(),
                 reviews: &Reviews::default(),
                 documents: &Documents::default(),
                 tops: &Tops::default(),

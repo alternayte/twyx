@@ -2181,3 +2181,49 @@ fn pane_new_inside_a_pane_goes_beside_it_and_moves_no_client() {
     });
     assert_eq!(focused.map(|pane| pane.raw()), Some(caller));
 }
+
+#[test]
+fn a_bell_in_a_background_tab_rings_once_and_marks_the_pane_until_it_is_seen() {
+    let mut sandbox = Sandbox::new("bell");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    let cwd = sandbox.cwd();
+    let ring = sandbox.root.join("ring");
+    let notify = sandbox.root.join("notify");
+    let wait = |file: &Path| format!("while [ ! -e '{}' ]; do sleep 0.05; done", file.display());
+    let script = format!(
+        "{}; printf '\\a'; sleep 0.3; printf '\\a'; {}; printf '\\033]9;build ended\\033\\\\'; exec cat",
+        wait(&ring),
+        wait(&notify)
+    );
+    let bell = new_pane_at(&mut client, &cwd, sh(&script), Place::Split(Axis::Row));
+    client.wait_until("its tab", |c| c.tab.is_some());
+    let bell_tab = client.tab.expect("a tab");
+    new_pane_at(&mut client, &cwd, sh("exec cat"), Place::NewTab);
+    client.wait_until("the new tab shown", |c| {
+        c.tab.is_some() && c.tab != Some(bell_tab)
+    });
+
+    std::fs::write(&ring, "").expect("ring");
+    client.wait_until("the pane marked", |c| c.bells == vec![bell]);
+    // Two bells a moment apart ring the terminal once.
+    let quiet = Instant::now() + Duration::from_millis(1500);
+    while client.pump_before(quiet) {}
+    assert_eq!(client.rung, vec![bell]);
+
+    // Its notification goes out as an agent's would.
+    std::fs::write(&notify, "").expect("notify");
+    client.wait_until("the notification", |c| !c.notices.is_empty());
+    assert!(
+        client.notices[0].0.starts_with("build ended · "),
+        "{:?}",
+        client.notices
+    );
+    assert!(!client.notices[0].1, "without a sound");
+
+    // Seen, the mark goes.
+    client
+        .send(&ToDaemon::SelectTab { tab: bell_tab })
+        .expect("select the bell's tab");
+    client.wait_until("the mark gone", |c| c.bells.is_empty());
+}
