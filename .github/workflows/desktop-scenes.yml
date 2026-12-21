@@ -14,12 +14,14 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # mlugg/setup-zig has no release on Node 24 yet: run its Node 20 code there.
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
   scenes:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
       # The terminal engine, libghostty-vt, builds with Zig 0.17.
       - uses: mlugg/setup-zig@v2
@@ -42,7 +44,7 @@ jobs:
             XDG_CONFIG_HOME="$scratch/config" TWYX_BINARY="$PWD/target/debug/twyx" \
             target/debug/examples/scenes scenes
           XDG_RUNTIME_DIR="$scratch/runtime" target/debug/twyx daemon stop || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: desktop-scenes
