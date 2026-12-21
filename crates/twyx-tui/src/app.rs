@@ -1259,8 +1259,11 @@ fn run(
                             Err(why) => workspaces.message = Some(why),
                         }
                     }
-                    Some(Command::CopySearch) => {
-                        overlay = Some(Overlay::Dialog(Workspaces::copy_search()));
+                    Some(command @ (Command::CopySearch | Command::CopySearchBack)) => {
+                        overlay = Some(Overlay::Dialog(Workspaces::copy_search(
+                            command == Command::CopySearchBack,
+                            daemon.hello.minor,
+                        )));
                     }
                     Some(Command::CopyYank) => {
                         // The holder leaves copy mode once it has copied.

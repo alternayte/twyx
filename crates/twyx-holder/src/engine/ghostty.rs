@@ -7,8 +7,8 @@ use std::rc::Rc;
 use libghostty_vt::fmt::Format;
 use libghostty_vt::render::{CellIterator, CursorVisualStyle, RowIterator};
 use libghostty_vt::screen::TrackedGridRef;
-use libghostty_vt::screen::{CellContentTag, CellWide};
-use libghostty_vt::search::Search;
+use libghostty_vt::screen::{CellContentTag, CellWide, RowSemanticPrompt};
+use libghostty_vt::search::{MatchBuffer, Search};
 use libghostty_vt::selection::{FormatOptions, Selection};
 use libghostty_vt::snapshot::Decoder;
 use libghostty_vt::style::RgbColor;
@@ -21,8 +21,8 @@ use libghostty_vt::{RenderState, Terminal};
 use twyx_core::keys::CopyMotion;
 use twyx_core::theme::Rgb;
 use twyx_protocol::grid::{
-    Attrs, Cell, Colour, Cursor, CursorShape, Modes, MouseEncoding, MouseMode, Row, Underline,
-    Viewport,
+    Attrs, Cell, Colour, CopyStatus, Cursor, CursorShape, Modes, MouseEncoding, MouseMode, Row,
+    Underline, Viewport,
 };
 use twyx_protocol::holder::CopyAction;
 
@@ -64,7 +64,32 @@ pub struct Ghostty {
 struct Copy {
     cursor: TrackedGridRef,
     anchor: Option<TrackedGridRef>,
-    search: Option<Search<'static, 'static>>,
+    /// Whether the selection takes whole lines.
+    lines: bool,
+    find: Option<Find>,
+    /// The top row of the viewport the wheel had scrolled back when copy
+    /// mode opened, which leaving copy mode goes back to.
+    back: Option<TrackedGridRef>,
+    /// A note on the last key, such as why it did nothing.
+    note: Option<String>,
+}
+
+/// A copy mode search: the engine's search, which way it goes, and the
+/// match the copy cursor went to.
+struct Find {
+    search: Search<'static, 'static>,
+    needle: String,
+    /// Whether matches must have the needle's case, as one with a capital
+    /// letter asks.
+    exact: bool,
+    /// Up toward older output, as `?` searches, or down.
+    up: bool,
+    /// The start of the match the cursor went to, until the cursor moves.
+    at: Option<TrackedGridRef>,
+    /// That match's place among the matches, counted from the oldest and
+    /// from one, or zero, and how many there are.
+    matches: (u32, u32),
+    storage: MatchBuffer,
 }
 
 impl std::fmt::Debug for Ghostty {
@@ -239,6 +264,7 @@ impl Ghostty {
             scrollback: 0,
             viewport: Viewport::default(),
             links: Vec::new(),
+            copy: CopyStatus::default(),
         }
     }
 }
@@ -424,6 +450,17 @@ impl Ghostty {
                 visible: point.is_some(),
             };
         }
+        // The search's other matches on the screen are marked, black on
+        // yellow, as tmux marks them.
+        for (col, row) in self.visible_matches() {
+            if let Some(cell) = grid
+                .get_mut(usize::from(row))
+                .and_then(|line| line.cells.get_mut(usize::from(col)))
+            {
+                cell.fg = Colour::Palette(0);
+                cell.bg = Colour::Palette(3);
+            }
+        }
         View {
             cols: self.size.0,
             rows: grid,
@@ -433,6 +470,7 @@ impl Ghostty {
             scrollback: self.term.scrollback_rows().unwrap_or(0) as u32,
             viewport: self.viewport(),
             links: self.links.take_used(),
+            copy: self.copy_status(),
         }
     }
 
@@ -557,6 +595,14 @@ impl Ghostty {
         self.copy.is_some()
     }
 
+    /// Leaves copy mode and brings the viewport back to the live screen,
+    /// for a pane no client can see any more or one whose program ended.
+    pub fn release(&mut self) {
+        let _ = self.term.set_selection(None);
+        self.copy = None;
+        self.term.scroll_viewport(ScrollViewport::Bottom);
+    }
+
     /// Carries out one copy mode action. Returns the copied text on a yank.
     pub fn copy(&mut self, action: CopyAction) -> Option<String> {
         if matches!(action, CopyAction::Exit) {
@@ -565,30 +611,51 @@ impl Ghostty {
         }
         if self.copy.is_none() {
             // Copy mode starts at the pane's cursor, or, in a viewport the
-            // wheel scrolled back, on its last row, so the text stays put.
-            let start = if self.scrolled() {
-                Point::Viewport(PointCoordinate {
+            // wheel scrolled back, on its last row, so the text stays put;
+            // leaving it goes back to that viewport.
+            let top = PointCoordinate { x: 0, y: 0 };
+            let (start, back) = if self.scrolled() {
+                let last = PointCoordinate {
                     x: 0,
                     y: u32::from(self.size.1.saturating_sub(1)),
-                })
+                };
+                let back = self.term.track_grid_ref(Point::Viewport(top)).ok();
+                (Point::Viewport(last), back)
             } else {
                 let x = self.term.cursor_x().unwrap_or(0);
                 let y = self.term.cursor_y().unwrap_or(0);
-                Point::Active(PointCoordinate { x, y: u32::from(y) })
+                (Point::Active(PointCoordinate { x, y: u32::from(y) }), None)
             };
             let cursor = self.term.track_grid_ref(start).ok()?;
             self.copy = Some(Copy {
                 cursor,
                 anchor: None,
-                search: None,
+                lines: false,
+                find: None,
+                back,
+                note: None,
             });
+        }
+        if let Some(copy) = self.copy.as_mut() {
+            copy.note = None;
         }
         match action {
             CopyAction::Enter | CopyAction::Exit => {}
             CopyAction::Move(motion) => {
+                // A search's next match is found from where the cursor went.
+                if let Some(find) = self.copy.as_mut()?.find.as_mut() {
+                    find.at = None;
+                    find.matches.0 = 0;
+                }
                 let (x, y) = self.copy_point()?;
-                let (x, y) = self.motion((x, y), motion);
-                self.place_copy_cursor(x, y);
+                let to = match motion {
+                    CopyMotion::PreviousPrompt => self.prompt((x, y), true),
+                    CopyMotion::NextPrompt => self.prompt((x, y), false),
+                    motion => Some(self.motion((x, y), motion)),
+                };
+                if let Some((x, y)) = to {
+                    self.place_copy_cursor(x, y);
+                }
             }
             CopyAction::Scroll(lines) => {
                 let (x, y) = self.copy_point()?;
@@ -602,67 +669,79 @@ impl Ghostty {
             }
             CopyAction::Select => {
                 let copy = self.copy.as_mut()?;
-                if copy.anchor.take().is_none() {
-                    let (x, y) = self.copy_point()?;
-                    let anchor = self
-                        .term
-                        .track_grid_ref(Point::Screen(PointCoordinate { x, y }))
-                        .ok()?;
-                    self.copy.as_mut()?.anchor = Some(anchor);
+                match (&copy.anchor, copy.lines) {
+                    // A line selection becomes a plain one, as in vim.
+                    (Some(_), true) => copy.lines = false,
+                    (Some(_), false) => copy.anchor = None,
+                    (None, _) => self.anchor_at_cursor(false)?,
                 }
                 self.show_selection();
             }
             CopyAction::SelectLine => {
-                let (_, y) = self.copy_point()?;
-                let anchor = self
-                    .term
-                    .track_grid_ref(Point::Screen(PointCoordinate { x: 0, y }))
-                    .ok()?;
-                self.copy.as_mut()?.anchor = Some(anchor);
-                let end = self.size.0.saturating_sub(1);
-                self.place_copy_cursor(end, y);
+                let copy = self.copy.as_mut()?;
+                match (&copy.anchor, copy.lines) {
+                    (Some(_), true) => {
+                        copy.anchor = None;
+                        copy.lines = false;
+                    }
+                    (Some(_), false) => copy.lines = true,
+                    (None, _) => self.anchor_at_cursor(true)?,
+                }
+                self.show_selection();
             }
             CopyAction::Yank => {
                 let text = self.selected_text();
                 self.leave_copy();
                 return text;
             }
-            CopyAction::Search(needle) => {
-                if needle.is_empty() {
-                    return None;
-                }
-                let mut search = match self.copy.as_mut()?.search.take() {
-                    Some(search) => search,
-                    None => Search::new(&mut self.term).ok()?,
-                };
-                let _ = search.set_needle(&mut self.term, needle.as_bytes());
-                // The search reads the scrollback a chunk at a time; it has
-                // to have read all of it, or only the newest lines match.
-                let _ = search.run(&mut self.term);
-                let _ = search.select_next(&mut self.term);
-                self.copy.as_mut()?.search = Some(search);
-                self.follow_match();
-            }
+            CopyAction::Search(needle) => self.search(needle, true),
+            CopyAction::SearchDown(needle) => self.search(needle, false),
             CopyAction::Next | CopyAction::Previous => {
-                let mut search = self.copy.as_mut()?.search.take()?;
-                // Catches up with what the pane printed since.
-                let _ = search.run(&mut self.term);
-                let _ = if action == CopyAction::Next {
-                    search.select_next(&mut self.term)
-                } else {
-                    search.select_prev(&mut self.term)
+                let Some(up) = self.copy.as_ref()?.find.as_ref().map(|find| find.up) else {
+                    self.copy.as_mut()?.note = Some("no search yet".to_owned());
+                    return None;
                 };
-                self.copy.as_mut()?.search = Some(search);
-                self.follow_match();
+                // `n` goes the way the search went, `N` the other way.
+                self.jump(up == (action == CopyAction::Next));
             }
         }
         None
     }
 
+    /// Leaves copy mode, and puts the viewport back where it was when copy
+    /// mode opened: on the text the wheel had scrolled to, or else on the
+    /// live screen.
     fn leave_copy(&mut self) {
         let _ = self.term.set_selection(None);
-        self.term.scroll_viewport(ScrollViewport::Bottom);
-        self.copy = None;
+        let back = self
+            .copy
+            .take()
+            .and_then(|copy| copy.back)
+            .and_then(|top| top.point(PointSpace::Screen).ok().flatten());
+        match back {
+            Some(top) => {
+                self.term
+                    .scroll_viewport(ScrollViewport::Row(top.y as usize));
+                if !self.scrolled() {
+                    // Down at the live screen: the viewport follows it.
+                    self.term.scroll_viewport(ScrollViewport::Bottom);
+                }
+            }
+            None => self.term.scroll_viewport(ScrollViewport::Bottom),
+        }
+    }
+
+    /// Starts a selection at the copy cursor, of whole lines or not.
+    fn anchor_at_cursor(&mut self, lines: bool) -> Option<()> {
+        let (x, y) = self.copy_point()?;
+        let anchor = self
+            .term
+            .track_grid_ref(Point::Screen(PointCoordinate { x, y }))
+            .ok()?;
+        let copy = self.copy.as_mut()?;
+        copy.anchor = Some(anchor);
+        copy.lines = lines;
+        Some(())
     }
 
     /// The copy cursor in screen rows: zero is the oldest scrollback line.
@@ -698,7 +777,9 @@ impl Ghostty {
     }
 
     /// Makes the engine's selection run from the anchor to the cursor, so the
-    /// render state reports it row by row.
+    /// render state reports it row by row. A line selection runs from the
+    /// start of the first line to the end of the last, whichever way the
+    /// cursor went, and takes in the whole of a line the pane soft-wrapped.
     fn show_selection(&mut self) {
         let Some(copy) = &self.copy else {
             return;
@@ -707,6 +788,50 @@ impl Ghostty {
             let _ = self.term.set_selection(None);
             return;
         };
+        if copy.lines {
+            let (Ok(Some(from)), Ok(Some(to))) = (
+                anchor.point(PointSpace::Screen),
+                copy.cursor.point(PointSpace::Screen),
+            ) else {
+                return;
+            };
+            let row = |y: u32| {
+                self.term
+                    .grid_ref(Point::Screen(PointCoordinate { x: 0, y }))
+                    .and_then(|grid| grid.row())
+            };
+            let last = self.last_row();
+            let mut top = from.y.min(to.y);
+            while top > 0
+                && row(top)
+                    .and_then(|row| row.is_wrap_continuation())
+                    .unwrap_or(false)
+            {
+                top -= 1;
+            }
+            let mut bottom = from.y.max(to.y);
+            while bottom < last
+                && row(bottom)
+                    .and_then(|row| row.is_wrapped())
+                    .unwrap_or(false)
+            {
+                bottom += 1;
+            }
+            let right = self.size.0.saturating_sub(1);
+            let (Ok(start), Ok(end)) = (
+                self.term
+                    .grid_ref(Point::Screen(PointCoordinate { x: 0, y: top })),
+                self.term.grid_ref(Point::Screen(PointCoordinate {
+                    x: right,
+                    y: bottom,
+                })),
+            ) else {
+                return;
+            };
+            let selection = Selection::new(start, end, false);
+            let _ = self.term.set_selection(Some(&selection));
+            return;
+        }
         let (Ok(Some(start)), Ok(Some(end))) = (
             anchor.snapshot(&self.term),
             copy.cursor.snapshot(&self.term),
@@ -739,43 +864,244 @@ impl Ghostty {
         Some(String::from_utf8_lossy(&buffer).into_owned())
     }
 
-    /// Puts the copy cursor on the selected search match, and selects it.
-    fn follow_match(&mut self) {
-        let Some(mut search) = self.copy.as_mut().and_then(|copy| copy.search.take()) else {
+    /// Starts a search for `needle` from the copy cursor, up toward older
+    /// output or down toward newer output.
+    fn search(&mut self, needle: String, up: bool) {
+        if needle.is_empty() {
+            return;
+        }
+        let Some(copy) = self.copy.as_mut() else {
             return;
         };
-        let mut found = None;
-        if let Ok(snapshot) = search.snapshot(&mut self.term)
-            && let Ok(Some(selected)) = snapshot.selected_match()
+        let search = match copy.find.take() {
+            Some(find) => find.search,
+            None => match Search::new(&mut self.term) {
+                Ok(search) => search,
+                Err(_) => return,
+            },
+        };
+        let mut find = Find {
+            search,
+            // A capital letter asks for its case; the engine matches ASCII
+            // letters in either case, so such matches are sifted after.
+            exact: needle.chars().any(char::is_uppercase),
+            needle,
+            up,
+            at: None,
+            matches: (0, 0),
+            storage: MatchBuffer::new(),
+        };
+        let _ = find
+            .search
+            .set_needle(&mut self.term, find.needle.as_bytes());
+        if let Some(copy) = self.copy.as_mut() {
+            copy.find = Some(find);
+        }
+        self.jump(up);
+    }
+
+    /// Every match of the search, oldest first, in screen rows: where each
+    /// starts and ends.
+    fn find_matches(&mut self, find: &mut Find) -> Vec<(PointCoordinate, PointCoordinate)> {
+        // The search reads the scrollback a chunk at a time; it has to have
+        // read all of it, or only the newest lines match.
+        let _ = find.search.run(&mut self.term);
+        let Ok(snapshot) = find.search.snapshot(&mut self.term) else {
+            return Vec::new();
+        };
+        let Ok(matches) = snapshot.matches(&mut find.storage) else {
+            return Vec::new();
+        };
+        let term = snapshot.terminal();
+        let mut found: Vec<_> = matches
+            .filter_map(|each| {
+                let start = term
+                    .point_from_grid_ref(&each.start(), PointSpace::Screen)
+                    .ok()??;
+                let end = term
+                    .point_from_grid_ref(&each.end(), PointSpace::Screen)
+                    .ok()??;
+                Some((start, end))
+            })
+            .filter(|(start, end)| {
+                !find.exact || text_between(term, *start, *end, self.size.0) == find.needle
+            })
+            .collect();
+        found.sort_by_key(|(start, _)| (start.y, start.x));
+        found
+    }
+
+    /// Moves to the search's next match up or down from the match the
+    /// cursor is on, or from the cursor, wrapping around at the end, and
+    /// selects it.
+    fn jump(&mut self, up: bool) {
+        let Some(mut find) = self.copy.as_mut().and_then(|copy| copy.find.take()) else {
+            return;
+        };
+        let found = self.find_matches(&mut find);
+        let origin = find
+            .at
+            .as_ref()
+            .and_then(|at| at.point(PointSpace::Screen).ok().flatten())
+            .map(|at| (at.y, at.x))
+            .or_else(|| self.copy_point().map(|(x, y)| (y, x)))
+            .unwrap_or_default();
+        let key = |(start, _): &(PointCoordinate, PointCoordinate)| (start.y, start.x);
+        let ahead = if up {
+            found.iter().rposition(|each| key(each) < origin)
+        } else {
+            found.iter().position(|each| key(each) > origin)
+        };
+        let (index, wrapped) = match ahead {
+            Some(index) => (Some(index), false),
+            None if found.is_empty() => (None, false),
+            None if up => (Some(found.len() - 1), true),
+            None => (Some(0), true),
+        };
+        let total = found.len() as u32;
+        let note = match index {
+            None => Some("no match".to_owned()),
+            Some(_) if wrapped && total > 1 => Some(if up {
+                "search wrapped to the bottom".to_owned()
+            } else {
+                "search wrapped to the top".to_owned()
+            }),
+            Some(_) => None,
+        };
+        find.matches = (index.map_or(0, |index| index as u32 + 1), total);
+        let target = index.and_then(|index| found.get(index).copied());
+        find.at = target.and_then(|(start, _)| self.term.track_grid_ref(Point::Screen(start)).ok());
+        let anchor =
+            target.and_then(|(start, _)| self.term.track_grid_ref(Point::Screen(start)).ok());
+        let Some(copy) = self.copy.as_mut() else {
+            return;
+        };
+        copy.find = Some(find);
+        copy.note = note;
+        let Some((_, end)) = target else {
+            return;
+        };
+        copy.anchor = anchor;
+        copy.lines = false;
+        self.place_copy_cursor(end.x, end.y);
+    }
+
+    /// Where the matches of the search fall on the viewport, as cells to
+    /// mark, but for the match the cursor is on, which the selection shows.
+    fn visible_matches(&mut self) -> Vec<(u16, u16)> {
+        let Some(mut find) = self.copy.as_mut().and_then(|copy| copy.find.take()) else {
+            return Vec::new();
+        };
+        let current = find
+            .at
+            .as_ref()
+            .and_then(|at| at.point(PointSpace::Screen).ok().flatten());
+        let mut cells = Vec::new();
+        let cols = self.size.0;
+        let rows = u32::from(self.size.1);
+        if let Ok(offset) = self.term.scrollbar().map(|bar| bar.offset as u32)
+            && let Ok(snapshot) = find.search.snapshot(&mut self.term)
+            && let Ok(matches) = snapshot.viewport_matches(&mut find.storage)
         {
-            let start = snapshot
-                .terminal()
-                .point_from_grid_ref(&selected.start(), PointSpace::Screen);
-            let end = snapshot
-                .terminal()
-                .point_from_grid_ref(&selected.end(), PointSpace::Screen);
-            if let (Ok(Some(start)), Ok(Some(end))) = (start, end) {
-                found = Some((start, end));
+            let term = snapshot.terminal();
+            for each in matches {
+                let (Ok(Some(start)), Ok(Some(end))) = (
+                    term.point_from_grid_ref(&each.start(), PointSpace::Screen),
+                    term.point_from_grid_ref(&each.end(), PointSpace::Screen),
+                ) else {
+                    continue;
+                };
+                if current == Some(start)
+                    || (find.exact && text_between(term, start, end, cols) != find.needle)
+                {
+                    continue;
+                }
+                let mut at = (start.x, start.y);
+                loop {
+                    if at.1 >= offset && at.1 - offset < rows {
+                        cells.push((at.0, (at.1 - offset) as u16));
+                    }
+                    if at == (end.x, end.y) {
+                        break;
+                    }
+                    at = if at.0 + 1 < cols {
+                        (at.0 + 1, at.1)
+                    } else {
+                        (0, at.1 + 1)
+                    };
+                    if at.1 > end.y {
+                        break;
+                    }
+                }
             }
         }
         if let Some(copy) = self.copy.as_mut() {
-            copy.search = Some(search);
+            copy.find = Some(find);
         }
-        let Some((start, end)) = found else {
-            return;
+        cells
+    }
+
+    /// What copy mode tells the user: the search's place and count, and a
+    /// note on the last key.
+    fn copy_status(&self) -> CopyStatus {
+        let Some(copy) = &self.copy else {
+            return CopyStatus::default();
         };
-        let anchor = self.term.track_grid_ref(Point::Screen(start)).ok();
-        if let Some(copy) = self.copy.as_mut() {
-            copy.anchor = anchor;
+        CopyStatus {
+            matches: copy.find.as_ref().map(|find| find.matches),
+            note: copy.note.clone(),
         }
-        self.place_copy_cursor(end.x, end.y);
+    }
+
+    /// The row of the shell prompt above or below the copy cursor, by the
+    /// prompt marks (OSC 133) the shell sent. Without one there, the cursor
+    /// stays and a note says why.
+    fn prompt(&mut self, (_, y): (u16, u32), up: bool) -> Option<(u16, u32)> {
+        let last = self.last_row();
+        let prompt = |y: u32| {
+            self.term
+                .grid_ref(Point::Screen(PointCoordinate { x: 0, y }))
+                .and_then(|grid| grid.row())
+                .and_then(|row| row.semantic_prompt())
+                .is_ok_and(|kind| kind == RowSemanticPrompt::Prompt)
+        };
+        let found = if up {
+            (0..y).rev().find(|row| prompt(*row))
+        } else {
+            (y.saturating_add(1)..=last).find(|row| prompt(*row))
+        };
+        if let Some(row) = found {
+            return Some((0, row));
+        }
+        let note = if (0..=last).any(prompt) {
+            if up {
+                "no prompt above"
+            } else {
+                "no prompt below"
+            }
+        } else {
+            "no prompt marks: the shell sends none (OSC 133)"
+        };
+        if let Some(copy) = self.copy.as_mut() {
+            copy.note = Some(note.to_owned());
+        }
+        None
+    }
+
+    /// The last row of the screen and scrollback, in screen rows.
+    fn last_row(&self) -> u32 {
+        let total = self
+            .term
+            .scrollbar()
+            .map_or(u64::from(self.size.1), |bar| bar.total)
+            .max(1);
+        (total - 1) as u32
     }
 
     /// Where a motion takes the copy cursor.
     fn motion(&self, (x, y): (u16, u32), motion: CopyMotion) -> (u16, u32) {
         let bar = self.term.scrollbar().ok();
-        let total = bar.map_or(u64::from(self.size.1), |bar| bar.total).max(1);
-        let last = (total - 1) as u32;
+        let last = self.last_row();
         let page = bar.map_or(u64::from(self.size.1), |bar| bar.len).max(1) as u32;
         let right = self.size.0.saturating_sub(1);
         match motion {
@@ -793,71 +1119,193 @@ impl Ghostty {
             CopyMotion::LineEnd => {
                 let end = (0..=right)
                     .rev()
-                    .find(|col| !self.blank(*col, y))
+                    .find(|col| self.class((*col, y), true) != Class::Blank)
                     .unwrap_or(0);
                 (end, y)
             }
-            CopyMotion::WordForward => {
-                let mut at = (x, y);
-                // Past this word, then past the blanks after it.
-                while !self.blank(at.0, at.1) {
-                    match self.step(at, right, last) {
-                        Some(next) => at = next,
-                        None => return at,
-                    }
-                }
-                while self.blank(at.0, at.1) {
-                    match self.step(at, right, last) {
-                        Some(next) => at = next,
-                        None => return at,
-                    }
-                }
-                at
-            }
-            CopyMotion::WordBack => {
-                let back = |at: (u16, u32)| match at {
-                    (0, 0) => None,
-                    (0, y) => Some((right, y - 1)),
-                    (x, y) => Some((x - 1, y)),
-                };
-                let mut at = (x, y);
-                // Back over blanks, then to the start of the word before.
-                loop {
-                    match back(at) {
-                        Some(previous) if self.blank(previous.0, previous.1) => at = previous,
-                        _ => break,
-                    }
-                }
-                loop {
-                    match back(at) {
-                        Some(previous) if !self.blank(previous.0, previous.1) => at = previous,
-                        _ => break,
-                    }
-                }
-                at
-            }
+            CopyMotion::WordForward => self.word_forward((x, y), false),
+            CopyMotion::BigWordForward => self.word_forward((x, y), true),
+            CopyMotion::WordBack => self.word_back((x, y), false),
+            CopyMotion::BigWordBack => self.word_back((x, y), true),
+            CopyMotion::WordEnd => self.word_end((x, y), false),
+            CopyMotion::BigWordEnd => self.word_end((x, y), true),
+            // The holder finds prompts in `prompt`.
+            CopyMotion::PreviousPrompt | CopyMotion::NextPrompt => (x, y),
         }
     }
 
-    fn step(&self, (x, y): (u16, u32), right: u16, last: u32) -> Option<(u16, u32)> {
-        if x < right {
+    /// The start of the next word, or of the next WORD when `big`.
+    fn word_forward(&self, from: (u16, u32), big: bool) -> (u16, u32) {
+        let mut at = from;
+        let class = self.class(at, big);
+        // Past the rest of this word, then past the blanks after it.
+        if class != Class::Blank {
+            loop {
+                let Some(next) = self.forward(at) else {
+                    return at;
+                };
+                let broke = self.breaks(at, next);
+                at = next;
+                if broke || self.class(at, big) != class {
+                    break;
+                }
+            }
+        }
+        while self.class(at, big) == Class::Blank {
+            match self.forward(at) {
+                Some(next) => at = next,
+                None => return at,
+            }
+        }
+        at
+    }
+
+    /// The end of this word or the next, or of a WORD when `big`.
+    fn word_end(&self, from: (u16, u32), big: bool) -> (u16, u32) {
+        let Some(mut at) = self.forward(from) else {
+            return from;
+        };
+        while self.class(at, big) == Class::Blank {
+            match self.forward(at) {
+                Some(next) => at = next,
+                None => return at,
+            }
+        }
+        let class = self.class(at, big);
+        while let Some(next) = self.forward(at) {
+            if self.breaks(at, next) || self.class(next, big) != class {
+                break;
+            }
+            at = next;
+        }
+        at
+    }
+
+    /// The start of this word or the one before, or of a WORD when `big`.
+    fn word_back(&self, from: (u16, u32), big: bool) -> (u16, u32) {
+        let Some(mut at) = self.back(from) else {
+            return from;
+        };
+        while self.class(at, big) == Class::Blank {
+            match self.back(at) {
+                Some(previous) => at = previous,
+                None => return at,
+            }
+        }
+        let class = self.class(at, big);
+        while let Some(previous) = self.back(at) {
+            if self.breaks(previous, at) || self.class(previous, big) != class {
+                break;
+            }
+            at = previous;
+        }
+        at
+    }
+
+    /// The cell after this one, on through the lines below.
+    fn forward(&self, (x, y): (u16, u32)) -> Option<(u16, u32)> {
+        if x < self.size.0.saturating_sub(1) {
             Some((x + 1, y))
-        } else if y < last {
+        } else if y < self.last_row() {
             Some((0, y + 1))
         } else {
             None
         }
     }
 
-    fn blank(&self, x: u16, y: u32) -> bool {
-        let mut text = [' '; 8];
+    /// The cell before this one, on through the lines above.
+    fn back(&self, (x, y): (u16, u32)) -> Option<(u16, u32)> {
+        match (x, y) {
+            (0, 0) => None,
+            (0, y) => Some((self.size.0.saturating_sub(1), y - 1)),
+            (x, y) => Some((x - 1, y)),
+        }
+    }
+
+    /// Whether a line ends between two cells next to each other: one the
+    /// pane did not soft-wrap, which ends a word as a blank does.
+    fn breaks(&self, before: (u16, u32), after: (u16, u32)) -> bool {
+        before.1 != after.1
+            && self
+                .term
+                .grid_ref(Point::Screen(PointCoordinate { x: 0, y: before.1 }))
+                .and_then(|grid| grid.row())
+                .and_then(|row| row.is_wrapped())
+                .is_ok_and(|wrapped| !wrapped)
+    }
+
+    /// What kind of character a cell holds, for the word motions: a blank,
+    /// a word character or other punctuation, or, for a WORD, a blank or
+    /// not. The second half of a wide character is the character.
+    fn class(&self, (x, y): (u16, u32), big: bool) -> Class {
         let Ok(grid) = self.term.grid_ref(Point::Screen(PointCoordinate { x, y })) else {
-            return true;
+            return Class::Blank;
         };
+        let mut text = [' '; 8];
         let written = grid.graphemes(&mut text).unwrap_or(0);
-        text[..written.min(text.len())]
-            .iter()
-            .all(|ch| ch.is_whitespace())
+        if written == 0 {
+            let spacer = grid
+                .cell()
+                .and_then(|cell| cell.wide())
+                .is_ok_and(|wide| wide == CellWide::SpacerTail);
+            return match x {
+                1.. if spacer => self.class((x - 1, y), big),
+                _ => Class::Blank,
+            };
+        }
+        let first = text[0];
+        if first.is_whitespace() {
+            Class::Blank
+        } else if big || first.is_alphanumeric() || first == '_' {
+            Class::Word
+        } else {
+            Class::Punctuation
+        }
+    }
+}
+
+/// The kinds of character the word motions tell apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Blank,
+    Word,
+    Punctuation,
+}
+
+/// The text from one cell to another, both included, in screen rows, read
+/// across the lines between them without line breaks, as a search matches.
+fn text_between(
+    term: &Terminal<'_, '_>,
+    start: PointCoordinate,
+    end: PointCoordinate,
+    cols: u16,
+) -> String {
+    let mut text = String::new();
+    let mut at = (start.x, start.y);
+    loop {
+        let mut buffer = [' '; 8];
+        if let Ok(grid) = term.grid_ref(Point::Screen(PointCoordinate { x: at.0, y: at.1 })) {
+            let written = grid.graphemes(&mut buffer).unwrap_or(0);
+            let spacer = grid
+                .cell()
+                .and_then(|cell| cell.wide())
+                .is_ok_and(|wide| wide == CellWide::SpacerTail);
+            // A cell without text reads as a blank, as the search reads it,
+            // but the second half of a wide character adds nothing.
+            match written {
+                0 if spacer => {}
+                0 => text.push(' '),
+                _ => text.extend(&buffer[..written.min(buffer.len())]),
+            }
+        }
+        if at == (end.x, end.y) || at.1 > end.y || text.len() > 4096 {
+            return text;
+        }
+        at = if at.0 + 1 < cols {
+            (at.0 + 1, at.1)
+        } else {
+            (0, at.1 + 1)
+        };
     }
 }
 
@@ -1085,6 +1533,323 @@ mod tests {
         // "line 20 word": two words on is the "w" of "word", one right is the
         // "o", and the selection holds the cell under the cursor.
         assert_eq!(engine.copy(CopyAction::Yank).as_deref(), Some("line 20 wo"));
+    }
+
+    /// Where the copy cursor is, in screen rows.
+    fn at(engine: &Ghostty) -> (u16, u32) {
+        engine.copy_point().expect("copy mode is open")
+    }
+
+    fn walk(engine: &mut Ghostty, motion: CopyMotion, times: usize) {
+        for _ in 0..times {
+            engine.copy(CopyAction::Move(motion));
+        }
+    }
+
+    #[test]
+    fn a_line_selection_takes_whole_lines_up_and_down() {
+        for (first, then) in [
+            (CopyMotion::Up, CopyMotion::Left),
+            (CopyMotion::Down, CopyMotion::Right),
+        ] {
+            let mut engine = scrolled();
+            engine.copy(CopyAction::Enter);
+            // Up from the empty last line: three lands on line 18, five on
+            // line 16.
+            let start = if first == CopyMotion::Up { 3 } else { 5 };
+            walk(&mut engine, CopyMotion::Up, start);
+            walk(&mut engine, CopyMotion::Right, 3);
+            engine.copy(CopyAction::SelectLine);
+            walk(&mut engine, first, 2);
+            walk(&mut engine, then, 2);
+            let view = engine.view();
+            let marked: Vec<String> = view
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.cells
+                        .iter()
+                        .all(|cell| cell.attrs.contains(Attrs::REVERSE))
+                })
+                .map(|row| text_of(row).trim_end().to_owned())
+                .collect();
+            assert_eq!(
+                marked,
+                ["line 16 word", "line 17 word", "line 18 word"],
+                "{first:?}"
+            );
+            assert_eq!(
+                engine.copy(CopyAction::Yank).as_deref(),
+                Some("line 16 word\nline 17 word\nline 18 word"),
+                "{first:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_selection_takes_a_soft_wrapped_line_whole() {
+        let mut engine = engine();
+        engine.advance(b"abcdefghijklmnopqrstuvwxyz0123\r\nnext\r\n");
+        engine.copy(CopyAction::Enter);
+        // Up three from the empty line: the second half of the long line.
+        walk(&mut engine, CopyMotion::Up, 2);
+        engine.copy(CopyAction::SelectLine);
+        assert_eq!(
+            engine.copy(CopyAction::Yank).as_deref(),
+            Some("abcdefghijklmnopqrstuvwxyz0123")
+        );
+    }
+
+    #[test]
+    fn v_and_shift_v_switch_a_selection_between_lines_and_cells() {
+        let mut engine = scrolled();
+        engine.copy(CopyAction::Enter);
+        walk(&mut engine, CopyMotion::Up, 2);
+        engine.copy(CopyAction::SelectLine);
+        engine.copy(CopyAction::Select);
+        walk(&mut engine, CopyMotion::Right, 3);
+        assert_eq!(engine.copy(CopyAction::Yank).as_deref(), Some("line"));
+
+        engine.copy(CopyAction::Enter);
+        engine.copy(CopyAction::SelectLine);
+        engine.copy(CopyAction::SelectLine);
+        assert_eq!(engine.copy(CopyAction::Yank), None, "V twice drops it");
+    }
+
+    /// The text of the line the copy cursor is on.
+    fn current_line(engine: &mut Ghostty) -> String {
+        let view = engine.view();
+        text_of(&view.rows[usize::from(view.cursor.row)])
+            .trim_end()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_search_goes_up_or_down_and_n_follows_it() {
+        let mut engine = scrolled();
+        engine.copy(CopyAction::Enter);
+        // Up from the bottom, "line 1" is nearest on line 19.
+        engine.copy(CopyAction::Search("line 1".to_owned()));
+        assert_eq!(current_line(&mut engine), "line 19 word");
+        assert_eq!(engine.view().copy.matches, Some((10, 10)));
+        engine.copy(CopyAction::Next);
+        assert_eq!(current_line(&mut engine), "line 18 word");
+        assert_eq!(engine.view().copy.matches, Some((9, 10)));
+        engine.copy(CopyAction::Previous);
+        assert_eq!(current_line(&mut engine), "line 19 word");
+
+        // Down from line 19, the next "line 0" is past the end: the search
+        // wraps to the top and says so.
+        engine.copy(CopyAction::SearchDown("line 0".to_owned()));
+        assert_eq!(current_line(&mut engine), "line 01 word");
+        let status = engine.view().copy;
+        assert_eq!(status.matches, Some((1, 9)));
+        assert_eq!(status.note.as_deref(), Some("search wrapped to the top"));
+        engine.copy(CopyAction::Next);
+        assert_eq!(current_line(&mut engine), "line 02 word");
+        assert_eq!(engine.view().copy.note, None);
+        engine.copy(CopyAction::Previous);
+        assert_eq!(current_line(&mut engine), "line 01 word");
+        assert_eq!(engine.copy(CopyAction::Yank).as_deref(), Some("line 0"));
+    }
+
+    #[test]
+    fn a_search_from_a_moved_cursor_starts_there() {
+        let mut engine = scrolled();
+        engine.copy(CopyAction::Enter);
+        engine.copy(CopyAction::Search("word".to_owned()));
+        assert_eq!(current_line(&mut engine), "line 20 word");
+        walk(&mut engine, CopyMotion::Up, 10);
+        assert_eq!(engine.view().copy.matches, Some((0, 20)));
+        // The cursor is past line 10's "word", so up finds that one first.
+        engine.copy(CopyAction::Next);
+        assert_eq!(current_line(&mut engine), "line 10 word");
+        engine.copy(CopyAction::Move(CopyMotion::LineStart));
+        engine.copy(CopyAction::Next);
+        assert_eq!(current_line(&mut engine), "line 09 word");
+    }
+
+    #[test]
+    fn a_search_with_a_capital_letter_keeps_its_case() {
+        let mut engine = engine();
+        engine.advance(b"Foo foo FOO fOO\r\n");
+        engine.copy(CopyAction::Enter);
+        engine.copy(CopyAction::Search("foo".to_owned()));
+        assert_eq!(engine.view().copy.matches.map(|(_, total)| total), Some(4));
+        engine.copy(CopyAction::Search("Foo".to_owned()));
+        assert_eq!(engine.view().copy.matches, Some((1, 1)));
+        engine.copy(CopyAction::Next);
+        assert_eq!(engine.view().copy.matches, Some((1, 1)));
+        assert_eq!(engine.copy(CopyAction::Yank).as_deref(), Some("Foo"));
+
+        engine.copy(CopyAction::Search("fOO".to_owned()));
+        assert_eq!(engine.copy(CopyAction::Yank).as_deref(), Some("fOO"));
+
+        // Blanks and wide characters in the needle match as they show.
+        engine.advance("Foo  漢字 Bar\r\nfoo  漢字 bar\r\n".as_bytes());
+        engine.copy(CopyAction::Search("o  漢字 B".to_owned()));
+        assert_eq!(engine.view().copy.matches, Some((1, 1)));
+        assert_eq!(engine.copy(CopyAction::Yank).as_deref(), Some("o  漢字 B"));
+        // So do cells the pane skipped over, which hold no text.
+        engine.advance(b"Gap\x1b[2Cend gap\x1b[2Cend\r\n");
+        engine.copy(CopyAction::Search("Gap  e".to_owned()));
+        assert_eq!(engine.view().copy.matches, Some((1, 1)));
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_says_so_and_leaves_the_cursor() {
+        let mut engine = scrolled();
+        engine.copy(CopyAction::Enter);
+        walk(&mut engine, CopyMotion::Up, 2);
+        let before = at(&engine);
+        engine.copy(CopyAction::Search("nowhere".to_owned()));
+        let status = engine.view().copy;
+        assert_eq!(status.matches, Some((0, 0)));
+        assert_eq!(status.line(), "no match");
+        assert_eq!(at(&engine), before);
+        engine.copy(CopyAction::Move(CopyMotion::Up));
+        assert_eq!(engine.view().copy.note, None, "a note lasts one key");
+        engine.copy(CopyAction::Exit);
+        assert_eq!(engine.view().copy, CopyStatus::default());
+    }
+
+    #[test]
+    fn the_other_matches_on_the_screen_are_marked() {
+        let mut engine = scrolled();
+        engine.copy(CopyAction::Enter);
+        engine.copy(CopyAction::Search("word".to_owned()));
+        let view = engine.view();
+        let marked = |row: &Row| {
+            row.cells
+                .iter()
+                .filter(|cell| cell.bg == Colour::Palette(3))
+                .count()
+        };
+        let rows: Vec<usize> = view.rows.iter().map(marked).collect();
+        // Lines 17 to 19 show their "word" marked; line 20's is the one the
+        // cursor is on, which the selection shows.
+        assert_eq!(rows, [4, 4, 4, 0, 0]);
+        assert!(view.rows[3].cells[8].attrs.contains(Attrs::REVERSE));
+    }
+
+    #[test]
+    fn word_motions_tell_words_from_punctuation_and_words_from_blanks() {
+        let mut engine = engine();
+        engine.advance(b"ab.cd ef-gh  ij\r\n");
+        engine.copy(CopyAction::Enter);
+        engine.copy(CopyAction::Move(CopyMotion::Up));
+        let mut stops = |motion: CopyMotion, from: u16, times: usize| {
+            engine.copy(CopyAction::Move(CopyMotion::LineStart));
+            walk(&mut engine, CopyMotion::Right, usize::from(from));
+            (0..times)
+                .map(|_| {
+                    engine.copy(CopyAction::Move(motion));
+                    at(&engine).0
+                })
+                .collect::<Vec<u16>>()
+        };
+        assert_eq!(stops(CopyMotion::WordForward, 0, 4), [2, 3, 6, 8]);
+        assert_eq!(stops(CopyMotion::WordEnd, 0, 4), [1, 2, 4, 7]);
+        assert_eq!(stops(CopyMotion::BigWordForward, 0, 2), [6, 13]);
+        assert_eq!(stops(CopyMotion::BigWordEnd, 0, 3), [4, 10, 14]);
+        assert_eq!(stops(CopyMotion::BigWordBack, 14, 3), [13, 6, 0]);
+        assert_eq!(stops(CopyMotion::WordBack, 10, 3), [9, 8, 6]);
+    }
+
+    #[test]
+    fn a_word_motion_crosses_to_the_next_line_and_stops_at_a_line_end() {
+        let mut engine = engine();
+        engine.advance(b"one two\r\nthree\r\n");
+        engine.copy(CopyAction::Enter);
+        walk(&mut engine, CopyMotion::Up, 2);
+        walk(&mut engine, CopyMotion::Right, 4);
+        let line = at(&engine).1;
+        engine.copy(CopyAction::Move(CopyMotion::WordEnd));
+        assert_eq!(at(&engine), (6, line));
+        engine.copy(CopyAction::Move(CopyMotion::WordEnd));
+        assert_eq!(at(&engine), (4, line + 1), "on to the end of three");
+        engine.copy(CopyAction::Move(CopyMotion::BigWordBack));
+        assert_eq!(at(&engine), (0, line + 1));
+        engine.copy(CopyAction::Move(CopyMotion::BigWordBack));
+        assert_eq!(at(&engine), (4, line));
+    }
+
+    /// A shell that marks its prompts and commands with OSC 133.
+    fn shell() -> Ghostty {
+        let mut engine = engine();
+        for command in ["one", "two", "three"] {
+            engine.advance(
+                format!(
+                    "\x1b]133;A\x07$ \x1b]133;B\x07echo {command}\r\n\x1b]133;C\x07{command}\r\n\x1b]133;D;0\x07"
+                )
+                .as_bytes(),
+            );
+        }
+        engine.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        engine
+    }
+
+    #[test]
+    fn prompt_keys_jump_between_the_prompts_the_shell_marks() {
+        let mut engine = shell();
+        engine.copy(CopyAction::Enter);
+        engine.copy(CopyAction::Move(CopyMotion::PreviousPrompt));
+        assert_eq!(current_line(&mut engine), "$ echo three");
+        assert_eq!(at(&engine).0, 0);
+        engine.copy(CopyAction::Move(CopyMotion::PreviousPrompt));
+        assert_eq!(current_line(&mut engine), "$ echo two");
+        engine.copy(CopyAction::Move(CopyMotion::Down));
+        engine.copy(CopyAction::Move(CopyMotion::NextPrompt));
+        assert_eq!(current_line(&mut engine), "$ echo three");
+        engine.copy(CopyAction::Move(CopyMotion::NextPrompt));
+        assert_eq!(current_line(&mut engine), "$");
+        engine.copy(CopyAction::Move(CopyMotion::NextPrompt));
+        assert_eq!(current_line(&mut engine), "$");
+        assert_eq!(engine.view().copy.note.as_deref(), Some("no prompt below"));
+    }
+
+    #[test]
+    fn prompt_keys_in_a_shell_without_prompt_marks_stay_and_say_why() {
+        let mut engine = scrolled();
+        engine.copy(CopyAction::Enter);
+        walk(&mut engine, CopyMotion::Up, 3);
+        let before = at(&engine);
+        engine.copy(CopyAction::Move(CopyMotion::PreviousPrompt));
+        assert_eq!(at(&engine), before);
+        assert_eq!(
+            engine.view().copy.note.as_deref(),
+            Some("no prompt marks: the shell sends none (OSC 133)")
+        );
+    }
+
+    #[test]
+    fn leaving_copy_mode_goes_back_to_where_the_wheel_had_scrolled() {
+        for leave in [CopyAction::Exit, CopyAction::Yank] {
+            let mut engine = scrolled();
+            engine.scroll(-6);
+            let rows = engine.view().rows;
+            engine.copy(CopyAction::Enter);
+            walk(&mut engine, CopyMotion::PageUp, 2);
+            engine.copy(CopyAction::Select);
+            assert_ne!(engine.view().rows, rows);
+            engine.copy(leave.clone());
+            assert!(!engine.in_copy_mode());
+            assert_eq!(engine.viewport().up, 6, "{leave:?}");
+            assert_eq!(engine.view().rows, rows, "{leave:?}");
+        }
+        // Copy mode opened on the live screen leaves to it.
+        let mut engine = scrolled();
+        engine.copy(CopyAction::Enter);
+        walk(&mut engine, CopyMotion::PageUp, 2);
+        engine.copy(CopyAction::Exit);
+        assert_eq!(engine.viewport().up, 0);
+        assert!(!engine.scrolled());
+        // A pane no client sees goes back to the live screen all the same.
+        let mut engine = scrolled();
+        engine.scroll(-6);
+        engine.copy(CopyAction::Enter);
+        engine.release();
+        assert!(!engine.in_copy_mode() && !engine.scrolled());
     }
 
     #[test]

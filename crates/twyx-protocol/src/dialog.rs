@@ -62,8 +62,11 @@ pub enum Purpose {
     RenameTab {
         tab: u64,
     },
-    /// Text to find in copy mode, as typed.
-    CopySearch,
+    /// Text to find in copy mode, as typed: down toward newer output, or
+    /// up toward older output.
+    CopySearch {
+        down: bool,
+    },
     /// Send a worktree's open notes to one of these agent panes, by digit.
     SendNotes {
         worktree: u64,
@@ -99,7 +102,7 @@ impl Purpose {
 
     /// Whether a prompt's text loses the spaces at its ends.
     fn trims(&self) -> bool {
-        !matches!(self, Purpose::CopySearch)
+        !matches!(self, Purpose::CopySearch { .. })
     }
 
     /// The line a form shows above its fields.

@@ -1075,11 +1075,24 @@ impl Daemon {
                 {
                     self.release_copy(left);
                 }
-                if let Some(entry) = self.panes.get(&pane)
-                    && let Some(link) = &entry.link
-                    && link.copies()
-                {
-                    link.send(ToHolder::Copy(action));
+                let Some(link) = self
+                    .panes
+                    .get(&pane)
+                    .and_then(|entry| entry.link.as_ref())
+                    .filter(|link| link.copies())
+                else {
+                    return;
+                };
+                // A holder from before an upgrade gets the nearest action it
+                // reads; one it has no action for is not sent.
+                match action.for_holder(link.minor()) {
+                    Some(action) => link.send(ToHolder::Copy(action)),
+                    None => self.refuse(
+                        id,
+                        "this pane started before twyx was upgraded; \
+                         the copy key works in panes started since"
+                            .to_owned(),
+                    ),
                 }
             }
             ToDaemon::KillLegacy => {

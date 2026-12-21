@@ -325,7 +325,12 @@ impl<'a> Scene<'a> {
 
         if self.keymap.mode() != Mode::Normal && panes_area.height > 1 {
             let mut layer = sentinel(screen);
-            let hints = self.keymap.hints();
+            let mut hints = self.keymap.hints();
+            // Copy mode's search count or note comes first, so a narrow
+            // bar keeps it.
+            if let Some(line) = self.copy_line(&placed) {
+                hints.insert(0, (String::new(), line));
+            }
             let hints: Vec<(&str, &str)> = hints
                 .iter()
                 .map(|(key, word)| (key.as_str(), word.as_str()))
@@ -569,6 +574,17 @@ impl<'a> Scene<'a> {
         overlay_cells(grid, &layer);
     }
 
+    /// What copy mode in the focused pane says, such as `3/17` or `no
+    /// match`, while copy mode is open and it says anything.
+    fn copy_line(&self, placed: &[Placed]) -> Option<String> {
+        if self.keymap.mode() != Mode::Copy {
+            return None;
+        }
+        let focused = placed.iter().find(|p| Some(p.leaf.id) == self.focus)?;
+        let view = self.views.get(&focused.leaf.terminal()?.raw())?;
+        Some(view.copy.line()).filter(|line| !line.is_empty())
+    }
+
     fn cursor(&self, placed: &[Placed], area: Rect) -> Option<Cursor> {
         let focused = placed
             .iter()
@@ -785,6 +801,7 @@ mod tests {
             links: Vec::new(),
             scrollback: 0,
             viewport: twyx_protocol::grid::Viewport::default(),
+            copy: Default::default(),
         });
         view
     }
@@ -809,6 +826,7 @@ mod tests {
         states: [PaneState; 2],
         titles: [&'static str; 2],
         views: [View; 2],
+        mode: Mode,
     }
 
     impl Default for Two {
@@ -818,6 +836,7 @@ mod tests {
                 states: [PaneState::Running, PaneState::Running],
                 titles: ["", ""],
                 views: [view(&["left", "wide"], 8, 2), view(&["right"], 8, 2)],
+                mode: Mode::Normal,
             }
         }
     }
@@ -853,7 +872,8 @@ mod tests {
             let [left, right] = self.views;
             let views = HashMap::from([(1, left), (2, right)]);
             let pen = Pen::on_paper(Theme::sheet(Variant::Dark), Depth::Truecolor);
-            let keymap = Keymap::default();
+            let mut keymap = Keymap::default();
+            keymap.open(self.mode);
             Scene {
                 pen: &pen,
                 cols,
@@ -922,6 +942,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_hint_bar_starts_with_what_copy_mode_says() {
+        let searching = |copy: twyx_protocol::grid::CopyStatus, mode: Mode| {
+            let mut right = view(&["right"], 8, 2);
+            right.copy = copy;
+            texts(
+                &Two {
+                    views: [view(&["left"], 8, 2), right],
+                    mode,
+                    ..Two::default()
+                }
+                .compose(60, 8, 60, 1),
+            )
+            .join("\n")
+        };
+        let count = twyx_protocol::grid::CopyStatus {
+            matches: Some((3, 17)),
+            note: None,
+        };
+        assert!(searching(count.clone(), Mode::Copy).contains("3/17 "));
+        assert!(!searching(count, Mode::Pane).contains("3/17"));
+        let none = twyx_protocol::grid::CopyStatus {
+            matches: Some((0, 0)),
+            note: Some("no match".to_owned()),
+        };
+        assert!(searching(none, Mode::Copy).contains("no match"));
     }
 
     #[test]
@@ -1062,6 +1110,7 @@ mod tests {
                 links: Vec::new(),
                 scrollback: 0,
                 viewport: twyx_protocol::grid::Viewport::default(),
+                copy: Default::default(),
             });
             view
         };

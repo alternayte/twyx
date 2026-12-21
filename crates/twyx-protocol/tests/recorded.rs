@@ -50,6 +50,7 @@ fn messages() -> Vec<FromHolder> {
         links: vec![(1, "https://example.com".to_owned())],
         scrollback: 12,
         viewport: Viewport::default(),
+        copy: Default::default(),
     };
     let frame = Frame {
         seq: 8,
@@ -61,6 +62,7 @@ fn messages() -> Vec<FromHolder> {
         links: Vec::new(),
         scrollback: 13,
         viewport: Viewport::default(),
+        copy: Default::default(),
     };
     vec![
         FromHolder::Welcome(Welcome {

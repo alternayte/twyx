@@ -10,7 +10,7 @@ use twyx_core::keys::CopyMotion;
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 1;
-pub const MINOR: u16 = 7;
+pub const MINOR: u16 = 8;
 
 /// Sent by the daemon when it connects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,17 +84,51 @@ pub enum CopyAction {
     Exit,
     Move(CopyMotion),
     /// Starts a selection at the copy cursor, or drops the one there is.
+    /// A line selection becomes a plain one from the same start.
     Select,
-    /// Selects the cursor's whole line.
+    /// Selects whole lines from the cursor's line to wherever the cursor
+    /// goes, or drops the line selection there is. Before minor 8 it
+    /// selected only from the start of the cursor's line to its end.
     SelectLine,
     /// Copies the selection and leaves copy mode.
     Yank,
-    /// Finds the needle, from the newest output toward the oldest.
+    /// Finds the needle searching up from the copy cursor, toward older
+    /// output, and wraps around past the oldest match. Before minor 8 it
+    /// searched from the newest output.
     Search(String),
+    /// The next match in the direction of the last search.
     Next,
+    /// The next match against the direction of the last search.
     Previous,
     /// Scrolls by lines, up when negative; opens copy mode if it is closed.
     Scroll(i32),
+    /// Finds the needle searching down from the copy cursor, toward newer
+    /// output, and wraps around past the newest match. Since minor 8.
+    SearchDown(String),
+}
+
+impl CopyAction {
+    /// The first holder protocol minor that reads this action.
+    pub fn holder_minor(&self) -> u16 {
+        match self {
+            CopyAction::Move(motion) => motion.holder_minor(),
+            CopyAction::SearchDown(_) => 8,
+            _ => 1,
+        }
+    }
+
+    /// What a holder at protocol `minor` gets for this action: itself, the
+    /// nearest action that holder has, or nothing.
+    pub fn for_holder(self, minor: u16) -> Option<CopyAction> {
+        if minor >= self.holder_minor() {
+            return Some(self);
+        }
+        match self {
+            // The older search goes up, from the newest output.
+            CopyAction::SearchDown(needle) => Some(CopyAction::Search(needle)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,4 +225,54 @@ pub enum FromHolder {
     },
     /// The rows a `Tail` asked for, one per line. Since minor 4.
     Tail(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_holder_before_minor_8_gets_only_the_copy_actions_it_reads() {
+        let new = [
+            CopyAction::Move(CopyMotion::WordEnd),
+            CopyAction::Move(CopyMotion::BigWordForward),
+            CopyAction::Move(CopyMotion::BigWordBack),
+            CopyAction::Move(CopyMotion::BigWordEnd),
+            CopyAction::Move(CopyMotion::PreviousPrompt),
+            CopyAction::Move(CopyMotion::NextPrompt),
+        ];
+        for action in new {
+            assert_eq!(action.clone().for_holder(7), None, "{action:?}");
+            assert_eq!(action.clone().for_holder(8), Some(action));
+        }
+        let down = CopyAction::SearchDown("needle".to_owned());
+        assert_eq!(
+            down.clone().for_holder(7),
+            Some(CopyAction::Search("needle".to_owned())),
+            "the older search goes up"
+        );
+        assert_eq!(down.clone().for_holder(MINOR), Some(down));
+        for old in [
+            CopyAction::Enter,
+            CopyAction::Move(CopyMotion::PageUp),
+            CopyAction::SelectLine,
+            CopyAction::Search("needle".to_owned()),
+            CopyAction::Next,
+            CopyAction::Scroll(-3),
+        ] {
+            assert_eq!(old.clone().for_holder(1), Some(old));
+        }
+    }
+
+    #[test]
+    fn copy_actions_from_before_minor_8_keep_their_bytes() {
+        // The enums only grow at their end, so an older holder reads what
+        // it knows as it always did.
+        let bytes = |action: &CopyAction| postcard::to_stdvec(action).expect("encode");
+        assert_eq!(bytes(&CopyAction::Enter), [0]);
+        assert_eq!(bytes(&CopyAction::Move(CopyMotion::HalfPageDown)), [2, 13]);
+        assert_eq!(bytes(&CopyAction::Scroll(1)), [9, 2]);
+        assert_eq!(bytes(&CopyAction::SearchDown(String::new())), [10, 0]);
+        assert_eq!(bytes(&CopyAction::Move(CopyMotion::NextPrompt)), [2, 19]);
+    }
 }

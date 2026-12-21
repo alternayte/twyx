@@ -966,9 +966,13 @@ impl Terminal {
                 self.apply(effect);
                 cx.notify();
             }
-            Command::RenameTab | Command::CopySearch | Command::Resume | Command::Integrations => {
+            Command::RenameTab
+            | Command::CopySearch
+            | Command::CopySearchBack
+            | Command::Resume
+            | Command::Integrations => {
                 // A search keeps copy mode: the holder finds the text there.
-                if command != Command::CopySearch {
+                if !matches!(command, Command::CopySearch | Command::CopySearchBack) {
                     self.keymap.reset();
                 }
                 let offer = {
@@ -978,7 +982,12 @@ impl Terminal {
                             Workspaces::rename_tab(shared.workspace.as_ref(), shared.tab)
                                 .ok_or_else(|| "no tab to rename".to_owned())
                         }
-                        Command::CopySearch => Ok(Workspaces::copy_search()),
+                        Command::CopySearch | Command::CopySearchBack => {
+                            Ok(Workspaces::copy_search(
+                                command == Command::CopySearchBack,
+                                shared.minor,
+                            ))
+                        }
                         Command::Resume => twyx_protocol::offers::resume_offer(
                             focused_pane(&shared).and_then(|pane| shared.panes.get(&pane)),
                             shared.workspace.as_ref(),

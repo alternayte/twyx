@@ -181,3 +181,28 @@ fn a_pane_that_ends_while_scrolled_shows_its_live_screen_last() {
         pane.viewport().up == 0 && pane.text().iter().any(|line| line == "ended")
     });
 }
+
+#[test]
+fn leaving_copy_mode_goes_back_to_where_the_wheel_had_scrolled() {
+    use twyx_core::keys::CopyMotion;
+    let mut pane = numbered();
+    scroll(&mut pane, -30, 30);
+    let shown = pane.text();
+    pane.command(ToHolder::Copy(CopyAction::Enter));
+    pane.command(ToHolder::Copy(CopyAction::SearchDown("17".to_owned())));
+    pane.wait_for("the search's count", || {
+        pane.copy_status()
+            .matches
+            .is_some_and(|(_, total)| total > 10)
+    });
+    pane.command(ToHolder::Copy(CopyAction::Move(CopyMotion::Top)));
+    pane.wait_for("copy mode at the top", || pane.viewport().up > 100);
+    pane.command(ToHolder::Copy(CopyAction::Exit));
+    pane.wait_for("the wheel's view again", || {
+        pane.viewport().up == 30 && pane.text() == shown
+    });
+    assert_eq!(pane.copy_status(), Default::default());
+    // Still scrolled, out of copy mode: typing brings it to the bottom.
+    pane.type_text("x");
+    pane.wait_for("the live screen", || pane.viewport().up == 0);
+}

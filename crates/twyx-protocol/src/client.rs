@@ -11,7 +11,7 @@ use crate::holder::CopyAction;
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 3;
-pub const MINOR: u16 = 19;
+pub const MINOR: u16 = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -642,7 +642,9 @@ pub enum ToDaemon {
     },
     /// Closes the tab this client shows.
     CloseFocusedTab,
-    /// A copy mode action for the focused pane.
+    /// A copy mode action for the focused pane. The actions a holder reads
+    /// since holder protocol minor 8 are read since minor 20; a daemon
+    /// gives a holder before minor 8 the nearest action it has, or refuses.
     Copy(CopyAction),
     /// Ends every legacy holder and forgets its socket.
     KillLegacy,
@@ -1240,6 +1242,9 @@ pub struct CheckRun {
     pub stale: bool,
 }
 
+/// The first minor that reads the copy actions of holder protocol minor 8.
+pub const COPY_MINOR: u16 = 20;
+
 /// The request a keymap command makes of the daemon, for a client whose
 /// focused pane is `focused`, of a daemon that speaks client protocol
 /// minor `minor`. `None` for a command the client handles alone.
@@ -1284,6 +1289,10 @@ pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Opti
             index: usize::from(number.saturating_sub(1)),
         },
         Command::CloseTab => ToDaemon::CloseFocusedTab,
+        // A daemon before minor 20 cannot read the motions added since.
+        Command::CopyMove(motion) if minor < COPY_MINOR && motion.holder_minor() > 1 => {
+            return None;
+        }
         Command::CopyMove(motion) => ToDaemon::Copy(CopyAction::Move(motion)),
         Command::CopySelect => ToDaemon::Copy(CopyAction::Select),
         Command::CopySelectLine => ToDaemon::Copy(CopyAction::SelectLine),
@@ -1315,7 +1324,8 @@ pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Opti
         | Command::Palette
         | Command::Help
         | Command::RenameTab
-        | Command::CopySearch => {
+        | Command::CopySearch
+        | Command::CopySearchBack => {
             return None;
         }
     })
@@ -1324,6 +1334,23 @@ pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_daemon_before_minor_20_gets_no_copy_motion_added_since() {
+        use twyx_core::keys::CopyMotion;
+        let motion = |motion, minor| request(Command::CopyMove(motion), None, minor);
+        assert_eq!(motion(CopyMotion::WordEnd, 19), None);
+        assert_eq!(motion(CopyMotion::NextPrompt, 19), None);
+        assert_eq!(
+            motion(CopyMotion::WordEnd, COPY_MINOR),
+            Some(ToDaemon::Copy(CopyAction::Move(CopyMotion::WordEnd)))
+        );
+        assert_eq!(
+            motion(CopyMotion::PageUp, 1),
+            Some(ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
+        );
+        const { assert!(COPY_MINOR <= MINOR) };
+    }
 
     fn shell_in(cwd: &str) -> PaneInfo {
         PaneInfo {

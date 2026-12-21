@@ -148,6 +148,11 @@ impl HolderLink {
         self.minor >= 4
     }
 
+    /// The holder protocol minor the holder speaks.
+    pub(crate) fn minor(&self) -> u16 {
+        self.minor
+    }
+
     /// Whether the holder has copy mode.
     pub(crate) fn copies(&self) -> bool {
         self.minor >= 1

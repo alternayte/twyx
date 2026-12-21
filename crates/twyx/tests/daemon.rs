@@ -1646,6 +1646,7 @@ fn holder_at_minor(
         links: Vec::new(),
         scrollback: 0,
         viewport: Viewport::default(),
+        copy: Default::default(),
     })
     .expect("encode a snapshot");
     let (heard, hear) = std::sync::mpsc::channel();
@@ -1729,6 +1730,49 @@ fn a_holder_before_minor_7_is_not_scrolled_and_gets_what_a_script_sends_as_input
         "{heard:?}"
     );
     assert_eq!(heard.last(), Some(&ToHolder::Input(key('s'))));
+}
+
+#[test]
+fn a_holder_before_minor_8_gets_no_copy_action_added_since() {
+    let mut sandbox = Sandbox::new("oldcopykeys");
+    let pane = 7;
+    let hear = holder_at_minor(&sandbox, pane, 7);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    focus_pane(&mut client, pane);
+    settle(&mut client);
+    for action in [
+        CopyAction::Enter,
+        CopyAction::Move(CopyMotion::WordEnd),
+        CopyAction::Move(CopyMotion::PreviousPrompt),
+        CopyAction::SearchDown("needle".to_owned()),
+        CopyAction::Move(CopyMotion::PageUp),
+    ] {
+        client.send(&ToDaemon::Copy(action)).expect("send");
+    }
+    client.type_text("k");
+    let heard = heard_until_input(&hear);
+    let copies: Vec<&CopyAction> = heard
+        .iter()
+        .filter_map(|message| match message {
+            ToHolder::Copy(action) => Some(action),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        copies,
+        [
+            &CopyAction::Enter,
+            &CopyAction::Search("needle".to_owned()),
+            &CopyAction::Move(CopyMotion::PageUp),
+        ],
+        "the old holder searches up, and gets no motion it cannot read"
+    );
+    let reason = client.expect("a refusal", |message| match message {
+        FromDaemon::Refused { reason } => Some(reason.clone()),
+        _ => None,
+    });
+    assert!(reason.contains("before twyx was upgraded"), "{reason}");
 }
 
 #[test]

@@ -204,6 +204,7 @@ A binding with a wrong key or command, or one twyx cannot make, is skipped: that
 | `y` | `copy-yank` |
 | `enter` | `copy-yank` |
 | `/` | `copy-search` |
+| `?` | `copy-search-back` |
 | `n` | `copy-next` |
 | `N` | `copy-previous` |
 | `h` | `copy-left` |
@@ -216,14 +217,22 @@ A binding with a wrong key or command, or one twyx cannot make, is skipped: that
 | `right` | `copy-right` |
 | `w` | `copy-word-forward` |
 | `b` | `copy-word-back` |
+| `e` | `copy-word-end` |
+| `W` | `copy-big-word-forward` |
+| `B` | `copy-big-word-back` |
+| `E` | `copy-big-word-end` |
 | `0` | `copy-line-start` |
 | `$` | `copy-line-end` |
 | `g` | `copy-top` |
 | `G` | `copy-bottom` |
 | `ctrl-u` | `copy-half-page-up` |
 | `ctrl-d` | `copy-half-page-down` |
+| `ctrl-b` | `copy-page-up` |
+| `ctrl-f` | `copy-page-down` |
 | `pageup` | `copy-page-up` |
 | `pagedown` | `copy-page-down` |
+| `[` | `copy-previous-prompt` |
+| `]` | `copy-next-prompt` |
 
 ### workspace
 

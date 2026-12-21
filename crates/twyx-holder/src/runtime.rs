@@ -27,8 +27,7 @@ use twyx_core::agent::AgentKind;
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
 use twyx_protocol::holder::{
-    AgentRules, CopyAction, ExitState, FromHolder, Hello, MAJOR, MINOR, ScreenMatch, Signal,
-    ToHolder, Welcome,
+    AgentRules, ExitState, FromHolder, Hello, MAJOR, MINOR, ScreenMatch, Signal, ToHolder, Welcome,
 };
 use twyx_protocol::input::{InputEvent, KeyKind};
 use twyx_protocol::wire;
@@ -290,7 +289,7 @@ impl Core<'_> {
                 // The final screen is the live one: nothing scrolls an
                 // ended pane's viewport back, or closes its copy mode.
                 if self.engine.in_copy_mode() || self.engine.scrolled() {
-                    self.engine.copy(CopyAction::Exit);
+                    self.engine.release();
                 }
                 self.send(FromHolder::Exited(state.clone()));
                 self.exited = Some(state);
@@ -348,7 +347,7 @@ impl Core<'_> {
             return;
         }
         if self.engine.in_copy_mode() || self.engine.scrolled() {
-            self.engine.copy(CopyAction::Exit);
+            self.engine.release();
             self.dirty = true;
             self.watch.changed = true;
         }

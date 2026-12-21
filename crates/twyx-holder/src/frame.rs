@@ -53,6 +53,7 @@ impl FrameBuilder {
             links,
             scrollback: view.scrollback,
             viewport: view.viewport,
+            copy: view.copy.clone(),
         }
     }
 
@@ -95,6 +96,7 @@ impl FrameBuilder {
             links,
             scrollback: view.scrollback,
             viewport: view.viewport,
+            copy: view.copy.clone(),
         }
     }
 }
@@ -140,6 +142,7 @@ mod tests {
             scrollback: 0,
             viewport: Viewport::default(),
             links: Vec::new(),
+            copy: Default::default(),
         }
     }
 

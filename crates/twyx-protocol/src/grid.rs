@@ -250,16 +250,48 @@ impl Default for Viewport {
     }
 }
 
+/// What copy mode tells the user besides where its cursor is: where the
+/// last search stands and a note on the last copy mode key. Empty outside
+/// copy mode. Since holder protocol minor 8.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CopyStatus {
+    /// The search's matches: the one the copy cursor is on, counted from
+    /// the oldest and from one, zero when it is on none, and how many there
+    /// are. `None` when there is no search.
+    pub matches: Option<(u32, u32)>,
+    /// A short note on the last copy mode key, such as "no match".
+    pub note: Option<String>,
+}
+
+impl CopyStatus {
+    /// The status as one short line, such as `3/17` or `no match`; empty
+    /// when there is nothing to say.
+    pub fn line(&self) -> String {
+        let count = match self.matches {
+            Some((_, 0)) | None => None,
+            Some((0, total)) => Some(format!("{total} matches")),
+            Some((at, total)) => Some(format!("{at}/{total}")),
+        };
+        match (count, &self.note) {
+            (Some(count), Some(note)) => format!("{count} · {note}"),
+            (Some(count), None) => count,
+            (None, Some(note)) => note.clone(),
+            (None, None) => String::new(),
+        }
+    }
+}
+
 /// What a holder publishes after output settles.
 ///
 /// The daemon relays a body to every client undecoded, whatever build the
 /// client is, and a postcard decoder reads the fields it knows and ignores
 /// what follows them. So a body only ever grows at its end: after the
 /// fields comes the cursor's full shape, since holder protocol minor 6,
-/// then the [`Viewport`], since minor 7. A client from before reads the
-/// steady shape in the screen; a body from an older holder ends early and
-/// keeps that shape and a viewport at the bottom. Anything added later goes
-/// after the viewport and is read the same way.
+/// then the [`Viewport`], since minor 7, then the [`CopyStatus`], since
+/// minor 8. A client from before reads the steady shape in the screen; a
+/// body from an older holder ends early and keeps that shape, a viewport at
+/// the bottom and no copy status. Anything added later goes after the copy
+/// status and is read the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub seq: u64,
@@ -271,6 +303,7 @@ pub struct Frame {
     /// Lines of history kept above the live screen.
     pub scrollback: u32,
     pub viewport: Viewport,
+    pub copy: CopyStatus,
 }
 
 /// A complete screen, for a consumer that fell behind. Its body grows at
@@ -283,6 +316,7 @@ pub struct Snapshot {
     pub links: Vec<(u32, String)>,
     pub scrollback: u32,
     pub viewport: Viewport,
+    pub copy: CopyStatus,
 }
 
 /// The fields of a frame body as protocol 1.0 has them.
@@ -296,6 +330,8 @@ struct FrameFields {
     scrollback: u32,
     #[serde(skip)]
     viewport: Viewport,
+    #[serde(skip)]
+    copy: CopyStatus,
 }
 
 /// The fields of a snapshot body as protocol 1.0 has them.
@@ -309,6 +345,8 @@ struct SnapshotFields {
     scrollback: u32,
     #[serde(skip)]
     viewport: Viewport,
+    #[serde(skip)]
+    copy: CopyStatus,
 }
 
 /// A body whose fields are followed by what later minors added.
@@ -317,6 +355,8 @@ trait Body: Sized {
     fn shape(&self) -> CursorShape;
     fn viewport(&self) -> Viewport;
     fn set_viewport(&mut self, viewport: Viewport);
+    fn copy(&self) -> &CopyStatus;
+    fn set_copy(&mut self, copy: CopyStatus);
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
     fn deserialize_fields<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
 }
@@ -333,6 +373,12 @@ impl Body for Frame {
     }
     fn set_viewport(&mut self, viewport: Viewport) {
         self.viewport = viewport;
+    }
+    fn copy(&self) -> &CopyStatus {
+        &self.copy
+    }
+    fn set_copy(&mut self, copy: CopyStatus) {
+        self.copy = copy;
     }
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         FrameFields::serialize(self, serializer)
@@ -354,6 +400,12 @@ impl Body for Snapshot {
     }
     fn set_viewport(&mut self, viewport: Viewport) {
         self.viewport = viewport;
+    }
+    fn copy(&self) -> &CopyStatus {
+        &self.copy
+    }
+    fn set_copy(&mut self, copy: CopyStatus) {
+        self.copy = copy;
     }
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         SnapshotFields::serialize(self, serializer)
@@ -380,10 +432,11 @@ impl<'de, T: Body> Deserialize<'de> for Owned<T> {
 }
 
 fn serialize_body<T: Body, S: Serializer>(body: &T, serializer: S) -> Result<S::Ok, S::Error> {
-    let mut tuple = serializer.serialize_tuple(3)?;
+    let mut tuple = serializer.serialize_tuple(4)?;
     tuple.serialize_element(&Fields(body))?;
     tuple.serialize_element(&body.shape())?;
     tuple.serialize_element(&body.viewport())?;
+    tuple.serialize_element(body.copy())?;
     tuple.end()
 }
 
@@ -410,6 +463,10 @@ impl<'de, T: Body> Visitor<'de> for BodyVisitor<T> {
                     scrolls: true,
                     ..viewport
                 });
+                // And one before minor 8, after the viewport.
+                if let Ok(Some(copy)) = seq.next_element::<CopyStatus>() {
+                    body.set_copy(copy);
+                }
             }
         }
         Ok(body)
@@ -417,7 +474,7 @@ impl<'de, T: Body> Visitor<'de> for BodyVisitor<T> {
 }
 
 fn deserialize_body<'de, T: Body, D: Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
-    deserializer.deserialize_tuple(3, BodyVisitor(PhantomData))
+    deserializer.deserialize_tuple(4, BodyVisitor(PhantomData))
 }
 
 impl Serialize for Frame {
@@ -524,6 +581,7 @@ mod tests {
             links: vec![(1, "https://example.com".to_owned())],
             scrollback: 9,
             viewport: Viewport::default(),
+            copy: CopyStatus::default(),
         }
     }
 
@@ -537,6 +595,7 @@ mod tests {
             links: Vec::new(),
             scrollback: 2,
             viewport: Viewport::default(),
+            copy: CopyStatus::default(),
         }
     }
 
@@ -690,5 +749,58 @@ mod tests {
             "on unless the pane turned it off"
         );
         assert_eq!(read.screen.cursor.shape, CursorShape::Beam);
+    }
+
+    /// A body as a holder of minor 7 writes it: the fields, the shape and
+    /// the viewport.
+    #[derive(Serialize)]
+    struct Minor7<'a>(
+        #[serde(serialize_with = "fields")] &'a Frame,
+        CursorShape,
+        Viewport,
+    );
+
+    #[test]
+    fn a_body_carries_the_copy_status_and_one_from_before_minor_8_has_none() {
+        let searching = Frame {
+            copy: CopyStatus {
+                matches: Some((3, 17)),
+                note: Some("no prompt marks".to_owned()),
+            },
+            ..frame(CursorShape::Block)
+        };
+        let body = wire::encode_body(&searching).expect("encode");
+        assert_eq!(
+            wire::decode_body::<Frame>(&body).expect("decode"),
+            searching
+        );
+        // A client from before minor 8 reads the body up to the viewport.
+        let read: OldFrame = wire::decode_body(&body).expect("an old client reads it");
+        assert_eq!((read.seq, read.scrollback), (3, 9));
+
+        let older = Minor7(&searching, CursorShape::Block, Viewport::default());
+        let body = wire::encode_body(&older).expect("encode");
+        let read = wire::decode_body::<Frame>(&body).expect("decode");
+        assert_eq!(read.copy, CopyStatus::default());
+        assert_eq!(read.changed, searching.changed);
+    }
+
+    #[test]
+    fn the_copy_status_reads_as_a_count_and_a_note() {
+        let status = |matches, note: Option<&str>| {
+            CopyStatus {
+                matches,
+                note: note.map(str::to_owned),
+            }
+            .line()
+        };
+        assert_eq!(status(None, None), "");
+        assert_eq!(status(Some((3, 17)), None), "3/17");
+        assert_eq!(status(Some((0, 4)), None), "4 matches");
+        assert_eq!(status(Some((0, 0)), Some("no match")), "no match");
+        assert_eq!(
+            status(Some((1, 2)), Some("search wrapped")),
+            "1/2 · search wrapped"
+        );
     }
 }
