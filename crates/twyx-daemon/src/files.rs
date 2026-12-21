@@ -197,8 +197,9 @@ impl Daemon {
     }
 
     /// The workspace's Neovims whose server answers, with its address, and
-    /// the panes whose Neovim is still starting: its holder has not named
-    /// it yet, or its server is not listening yet.
+    /// the panes whose Neovim is still starting: a pane started as Neovim
+    /// whose holder does not name it in the foreground yet, or a Neovim
+    /// whose server is not listening yet.
     fn editors(&self, workspace: u64) -> (Vec<(PaneId, String)>, Vec<PaneId>) {
         let mut ready = Vec::new();
         let mut starting = Vec::new();
@@ -215,11 +216,13 @@ impl Daemon {
                     Some(address) => ready.push((*pane, address)),
                     None => starting.push(*pane),
                 },
-                Some(_) => {}
-                None if argv.first().is_some_and(|program| is_nvim(program)) => {
+                // A pane started as Neovim is still starting while its
+                // foreground is something else: the holder can see the
+                // process before it runs Neovim.
+                _ if argv.first().is_some_and(|program| is_nvim(program)) => {
                     starting.push(*pane);
                 }
-                None => {}
+                _ => {}
             }
         }
         (ready, starting)
