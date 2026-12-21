@@ -53,6 +53,8 @@ pub struct Workspaces {
     /// fits when it is not set. A trust prompt that cannot show its whole
     /// file offers no key to trust it.
     pub fits: Option<fn(&[String]) -> bool>,
+    /// Where this client was before, for the last pane, tab and workspace.
+    pub recent: crate::recent::Recent,
 }
 
 impl Workspaces {
@@ -73,6 +75,7 @@ impl Workspaces {
         focus: Option<LeafId>,
         panes: &HashMap<u64, PaneInfo>,
     ) {
+        self.recent.observe(shown, focus);
         let Some(overview) = &self.overview else {
             self.rows.clear();
             return;
@@ -204,24 +207,36 @@ impl Workspaces {
                     (at + order.len().max(1) - 1) % order.len().max(1)
                 };
                 if let Some(workspace) = order.get(next) {
-                    // The cursor goes with it: the worktree's row rather than
-                    // its project's.
-                    let target = Some(Target::Workspace(*workspace));
-                    let row = |kinds: &[Kind]| {
-                        self.rows
-                            .iter()
-                            .position(|row| row.target == target && kinds.contains(&row.kind))
-                    };
-                    if let Some(index) =
-                        row(&[Kind::Worktree, Kind::Workspace]).or_else(|| row(&[Kind::Project]))
-                    {
-                        self.cursor = index;
-                    }
-                    effect.requests.push(ToDaemon::SwitchWorkspace {
-                        workspace: *workspace,
-                    });
+                    self.show(*workspace, &mut effect);
                 }
             }
+            Command::GoToWorkspace(number) => {
+                match self.order().get(usize::from(number).saturating_sub(1)) {
+                    Some(workspace) => self.show(*workspace, &mut effect),
+                    None => self.message = Some(format!("no workspace {number}")),
+                }
+                effect.leave = true;
+            }
+            Command::LastWorkspace => {
+                let order = self.order();
+                match self
+                    .recent
+                    .last_workspace()
+                    .filter(|workspace| order.contains(workspace))
+                {
+                    Some(workspace) => self.show(workspace, &mut effect),
+                    None => self.message = Some("no workspace to go back to".to_owned()),
+                }
+                effect.leave = true;
+            }
+            Command::LastPane => match self.recent.last_pane(shown) {
+                Some(request) => effect.requests.push(request),
+                None => self.message = Some("no pane to go back to".to_owned()),
+            },
+            Command::LastTab => match self.recent.last_tab(shown) {
+                Some(request) => effect.requests.push(request),
+                None => self.message = Some("no tab to go back to".to_owned()),
+            },
             Command::NewWorktree => match self.subject(in_mode, shown) {
                 (Some(project), _) if self.git_project(project) => {
                     effect.dialog = Some(Dialog::Prompt {
@@ -256,6 +271,25 @@ impl Workspaces {
             _ => {}
         }
         effect
+    }
+
+    /// Shows a workspace, and moves the cursor to it: the worktree's row
+    /// rather than its project's.
+    fn show(&mut self, workspace: u64, effect: &mut Effect) {
+        let target = Some(Target::Workspace(workspace));
+        let row = |kinds: &[Kind]| {
+            self.rows
+                .iter()
+                .position(|row| row.target == target && kinds.contains(&row.kind))
+        };
+        if let Some(index) =
+            row(&[Kind::Worktree, Kind::Workspace]).or_else(|| row(&[Kind::Project]))
+        {
+            self.cursor = index;
+        }
+        effect
+            .requests
+            .push(ToDaemon::SwitchWorkspace { workspace });
     }
 
     /// Takes a prompt's text.
@@ -960,6 +994,76 @@ mod tests {
             workspaces.cursor, 2,
             "the worktree's row, not its project's"
         );
+    }
+
+    #[test]
+    fn the_digits_go_to_a_workspace_in_sidebar_order() {
+        let mut workspaces = workspaces();
+        // The sidebar shows app's main worktree, workspace 2, first, then
+        // the default workspace, 1.
+        let effect = workspaces.command(Command::GoToWorkspace(1), true, None);
+        assert_eq!(
+            effect.requests,
+            vec![ToDaemon::SwitchWorkspace { workspace: 2 }]
+        );
+        assert!(effect.leave);
+        assert_eq!(workspaces.cursor, 2);
+        let effect = workspaces.command(Command::GoToWorkspace(2), true, None);
+        assert_eq!(
+            effect.requests,
+            vec![ToDaemon::SwitchWorkspace { workspace: 1 }]
+        );
+        let effect = workspaces.command(Command::GoToWorkspace(3), true, None);
+        assert_eq!(effect.requests, []);
+        assert_eq!(workspaces.message.as_deref(), Some("no workspace 3"));
+    }
+
+    #[test]
+    fn last_workspace_goes_back_to_the_one_shown_before() {
+        use crate::client::TabInfo;
+        use twyx_core::layout::{Axis, Layout, Leaf};
+        use twyx_core::pane::PaneId;
+        let mut workspaces = workspaces();
+        let effect = workspaces.command(Command::LastWorkspace, false, None);
+        assert_eq!(effect.requests, []);
+        assert_eq!(
+            workspaces.message.as_deref(),
+            Some("no workspace to go back to")
+        );
+        let shown = |workspace: u64| {
+            let mut layout = Layout::default();
+            layout.split(
+                None,
+                Leaf::pane(LeafId(workspace), PaneId::from_raw(workspace)),
+                Axis::Row,
+            );
+            WorkspaceInfo {
+                workspace,
+                name: String::new(),
+                directory: String::new(),
+                worktree: None,
+                tabs: vec![TabInfo {
+                    tab: workspace,
+                    name: String::new(),
+                    layout,
+                    lease: None,
+                    cols: 80,
+                    rows: 24,
+                }],
+            }
+        };
+        let (one, two) = (shown(1), shown(2));
+        workspaces.refresh(Some(&one), Some(LeafId(1)), &HashMap::new());
+        workspaces.refresh(Some(&two), Some(LeafId(2)), &HashMap::new());
+        let effect = workspaces.command(Command::LastWorkspace, false, Some(&two));
+        assert_eq!(
+            effect.requests,
+            vec![ToDaemon::SwitchWorkspace { workspace: 1 }]
+        );
+        // The same history answers last-pane and last-tab: none here.
+        let effect = workspaces.command(Command::LastPane, false, Some(&two));
+        assert_eq!(effect.requests, []);
+        assert_eq!(workspaces.message.as_deref(), Some("no pane to go back to"));
     }
 
     #[test]

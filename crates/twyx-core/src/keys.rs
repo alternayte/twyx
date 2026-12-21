@@ -360,6 +360,14 @@ pub enum Command {
     SetupWorktree,
     /// Ask for a directory and open it as a project.
     OpenProject,
+    /// Focus the pane this tab had the focus on before.
+    LastPane,
+    /// Show the tab this workspace showed before.
+    LastTab,
+    /// Show the workspace this client showed before.
+    LastWorkspace,
+    /// Show the workspace at this place in the sidebar, from 1.
+    GoToWorkspace(u8),
     /// Run the keymap's program at this index in a new pane; see
     /// [`Keymap::run`].
     Run(u16),
@@ -439,6 +447,10 @@ impl Command {
             Command::RemoveWorktree => "remove-worktree".to_owned(),
             Command::SetupWorktree => "setup-worktree".to_owned(),
             Command::OpenProject => "open-project".to_owned(),
+            Command::LastPane => "last-pane".to_owned(),
+            Command::LastTab => "last-tab".to_owned(),
+            Command::LastWorkspace => "last-workspace".to_owned(),
+            Command::GoToWorkspace(n) => format!("go-to-workspace-{n}"),
             // A program has no name of its own; the key sheet shows it.
             Command::Run(_) => "run".to_owned(),
         }
@@ -509,6 +521,8 @@ impl Command {
             Command::RemoveWorktree => "remove".to_owned(),
             Command::SetupWorktree => "set up".to_owned(),
             Command::OpenProject => "open project".to_owned(),
+            Command::LastPane | Command::LastTab | Command::LastWorkspace => "last".to_owned(),
+            Command::GoToWorkspace(_) => "workspace".to_owned(),
             Command::Run(_) => "run".to_owned(),
         }
     }
@@ -533,6 +547,10 @@ impl Command {
                 | Command::ToggleFloating
                 | Command::ToggleZoom
                 | Command::GoToTab(_)
+                | Command::LastPane
+                | Command::LastTab
+                | Command::LastWorkspace
+                | Command::GoToWorkspace(_)
                 | Command::Run(_)
         )
     }
@@ -604,6 +622,8 @@ impl Command {
             ]);
         }
         all.extend((1..=9).map(Command::GoToTab));
+        all.extend([Command::LastPane, Command::LastTab, Command::LastWorkspace]);
+        all.extend((1..=9).map(Command::GoToWorkspace));
         all.extend(MOTIONS.iter().map(|(motion, _)| Command::CopyMove(*motion)));
         all.extend([
             Command::CopySelect,
@@ -708,6 +728,7 @@ impl Default for Keymap {
         ];
         command.extend(arrows(C::Focus));
         command.extend((1..=9).map(|n| key(char::from(b'0' + n), C::GoToTab(n))));
+        command.extend([key(';', C::LastPane), (Chord::plain(Key::Tab), C::LastTab)]);
 
         let mut pane = vec![
             key('r', C::SplitRight),
@@ -731,6 +752,7 @@ impl Default for Keymap {
             (Chord::plain(Right), C::NextTab),
         ];
         tab.extend((1..=9).map(|n| key(char::from(b'0' + n), C::GoToTab(n))));
+        tab.push((Chord::plain(Key::Tab), C::LastTab));
 
         let mut floating = vec![key('n', C::NewFloating), key('f', C::ToggleFloating)];
         floating.extend(arrows(C::MoveFloating));
@@ -782,7 +804,7 @@ impl Default for Keymap {
         ]);
 
         // The actions come first, so a narrow hint bar keeps them.
-        let workspace = vec![
+        let mut workspace = vec![
             (Chord::plain(Key::Enter), C::SidebarOpen),
             key('n', C::NewWorktree),
             key('t', C::NewTask),
@@ -800,6 +822,8 @@ impl Default for Keymap {
             key('h', C::PreviousWorkspace),
             (Chord::plain(Left), C::PreviousWorkspace),
         ];
+        workspace.push((Chord::plain(Key::Tab), C::LastWorkspace));
+        workspace.extend((1..=9).map(|n| key(char::from(b'0' + n), C::GoToWorkspace(n))));
 
         Self {
             prefix: Chord::ctrl(Char('g')),
@@ -936,6 +960,13 @@ impl Keymap {
                     hints.push(("1-9".to_owned(), "tab".to_owned()));
                     continue;
                 }
+                Command::GoToWorkspace(_) => {
+                    if !seen.iter().any(|word| word == "workspace 1-9") {
+                        seen.push("workspace 1-9".to_owned());
+                        hints.push(("1-9".to_owned(), "workspace".to_owned()));
+                    }
+                    continue;
+                }
                 Command::Run(index) => self
                     .run(*index)
                     .map_or_else(|| command.hint(), crate::runs::Run::hint),
@@ -958,7 +989,7 @@ impl Keymap {
 
     /// Every bound key, one section per mode, for the key sheet: the keys
     /// without the prefix first, when there are any. The keys of one command
-    /// share a row, and the nine tab digits share one.
+    /// share a row, and the nine tab or workspace digits share one.
     pub fn sheet(&self) -> Vec<SheetSection> {
         let prefix = self.prefix.to_string();
         let mut sections = Vec::new();
@@ -996,25 +1027,37 @@ impl Keymap {
     /// The key sheet's rows for one mode's bindings.
     fn rows(&self, mode: Mode) -> Vec<(String, String)> {
         let bindings = self.bindings(mode);
+        // The digit a command has when the nine of its kind share a row.
         let digit = |chord: &Chord, command: &Command| match command {
-            Command::GoToTab(n) => *chord == Chord::plain(Key::Char(char::from(b'0' + n))),
-            _ => false,
+            Command::GoToTab(n) | Command::GoToWorkspace(n)
+                if *chord == Chord::plain(Key::Char(char::from(b'0' + n))) =>
+            {
+                Some(matches!(command, Command::GoToTab(_)))
+            }
+            _ => None,
         };
-        let digits = bindings
-            .iter()
-            .filter(|(chord, command)| digit(chord, command))
-            .count()
-            == 9;
+        let all_nine = |tabs: bool| {
+            bindings
+                .iter()
+                .filter(|(chord, command)| digit(chord, command) == Some(tabs))
+                .count()
+                == 9
+        };
         let mut rows: Vec<(String, String)> = Vec::new();
         let mut commands: Vec<Command> = Vec::new();
         for (chord, command) in bindings {
-            if digits && digit(chord, command) {
-                if !commands
-                    .iter()
-                    .any(|seen| matches!(seen, Command::GoToTab(_)))
-                {
-                    commands.push(*command);
-                    rows.push(("1-9".to_owned(), "go to tab".to_owned()));
+            if let Some(tabs) = digit(chord, command)
+                && all_nine(tabs)
+            {
+                let first = if tabs {
+                    Command::GoToTab(1)
+                } else {
+                    Command::GoToWorkspace(1)
+                };
+                if !commands.contains(&first) {
+                    commands.push(first);
+                    let what = if tabs { "go to tab" } else { "go to workspace" };
+                    rows.push(("1-9".to_owned(), what.to_owned()));
                 }
                 continue;
             }
@@ -1358,6 +1401,69 @@ mod tests {
             let chord: Chord = key.parse().expect("a key");
             assert_eq!(chord.fits_without_prefix(), fits, "{key}");
         }
+    }
+
+    #[test]
+    fn last_pane_tab_and_workspace_and_the_workspace_digits_have_keys() {
+        let mut keymap = Keymap::default();
+        assert_eq!(
+            press(&mut keymap, "ctrl-g ; ctrl-g tab"),
+            [
+                Outcome::Consumed,
+                Outcome::Run(Command::LastPane),
+                Outcome::Consumed,
+                Outcome::Run(Command::LastTab)
+            ]
+        );
+        assert_eq!(
+            press(&mut keymap, "ctrl-g t tab"),
+            [
+                Outcome::Consumed,
+                Outcome::Consumed,
+                Outcome::Run(Command::LastTab)
+            ]
+        );
+        assert_eq!(keymap.mode(), Mode::Normal);
+        // Workspace mode's digits go to a workspace and close the mode, as
+        // command mode's go to a tab.
+        assert_eq!(
+            press(&mut keymap, "ctrl-g w 3"),
+            [
+                Outcome::Consumed,
+                Outcome::Consumed,
+                Outcome::Run(Command::GoToWorkspace(3))
+            ]
+        );
+        assert_eq!(keymap.mode(), Mode::Normal);
+        assert_eq!(
+            press(&mut keymap, "ctrl-g w tab"),
+            [
+                Outcome::Consumed,
+                Outcome::Consumed,
+                Outcome::Run(Command::LastWorkspace)
+            ]
+        );
+        press(&mut keymap, "ctrl-g w");
+        assert!(
+            keymap
+                .hints()
+                .contains(&("1-9".to_owned(), "workspace".to_owned()))
+        );
+        let sheet = keymap.sheet();
+        let workspace = sheet
+            .iter()
+            .find(|section| section.mode == "workspace")
+            .expect("a workspace section");
+        assert!(
+            workspace
+                .rows
+                .contains(&("1-9".to_owned(), "go to workspace".to_owned()))
+        );
+        assert!(
+            workspace
+                .rows
+                .contains(&("tab".to_owned(), "last workspace".to_owned()))
+        );
     }
 
     #[test]

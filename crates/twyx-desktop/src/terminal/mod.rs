@@ -996,7 +996,11 @@ impl Terminal {
             | Command::RemoveWorktree
             | Command::SetupWorktree
             | Command::OpenProject
-            | Command::Switcher) => {
+            | Command::Switcher
+            | Command::LastPane
+            | Command::LastTab
+            | Command::LastWorkspace
+            | Command::GoToWorkspace(_)) => {
                 let in_mode = self.keymap.mode() == Mode::Workspace;
                 let effect = {
                     let mut shared = self.shared();

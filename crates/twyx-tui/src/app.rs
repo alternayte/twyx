@@ -1322,6 +1322,15 @@ fn run(
                         let in_mode = keymap.mode() == Mode::Workspace;
                         apply!(workspaces.command(command, in_mode, follow.workspace.as_ref()));
                     }
+                    // The client's own history and sidebar order.
+                    Some(
+                        command @ (Command::LastPane
+                        | Command::LastTab
+                        | Command::LastWorkspace
+                        | Command::GoToWorkspace(_)),
+                    ) => {
+                        apply!(workspaces.command(command, false, follow.workspace.as_ref()));
+                    }
                     Some(Command::Run(index)) => {
                         let focused = follow.shown.and_then(|pane| panes.get(&pane));
                         if let Some(run) = keymap.run(index) {

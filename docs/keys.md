@@ -11,6 +11,7 @@ Every key goes to the focused pane, except the prefix and the [keys you bind wit
 - `ctrl-g ?` shows every bound key, by mode, with your own bindings. `j` and `k` scroll it. `esc` or `?` closes it.
 - A split, a new tab and a new floating pane start in the directory the focused pane is in now: the one its shell last reported with OSC 7, else, on Linux and macOS, the one the system reports for its foreground process, else the one the pane started in.
 - `ctrl-[` is `esc` wherever twyx takes the key, as in a terminal without the kitty keyboard protocol: it leaves a mode, copy mode, a dialog or a list. A pane still gets `ctrl-[` as your terminal sent it.
+- `ctrl-g ;` (`last-pane`) focuses the pane the tab had the focus on before, and `ctrl-g tab` (`last-tab`) shows the tab the workspace showed before. Pressed again, each goes back again, so they switch between two. Each client keeps its own history, from the time it attached; a pane or tab that has closed since is not gone back to.
 
 Copy mode (`ctrl-g c`) moves a cursor over the pane and its scrollback, up to 10,000 lines at usual widths, with vim's keys. `v` starts a selection, and `V` selects whole lines, from the line it starts on to the cursor's line whichever way the cursor goes; a line the pane wrapped is copied as one line. `v` and `V` switch a selection between the two, and pressed again drop it. `y` or `enter` copies the selection to the clipboard and leaves copy mode. `w`, `b` and `e` move by words, where letters, digits and `_` make a word and other characters one of their own; `W`, `B` and `E` move by runs of anything but blanks. `ctrl-b` and `ctrl-f` move by a page, `ctrl-u` and `ctrl-d` by half a page. `[` and `]` move to the shell prompt above and below, in a shell that marks its prompts with OSC 133, as a shell set up with a terminal's shell integration does; in a shell that does not, they stay where they are and say so.
 
@@ -18,7 +19,7 @@ Copy mode (`ctrl-g c`) moves a cursor over the pane and its scrollback, up to 10
 
 Output that arrives while copy mode is open does not move the view, so what you select stays where it is. Every client of the pane sees the same copy cursor. Copy mode opened in a pane the wheel scrolled back starts on the last row it shows, and leaving it goes back to that view; copy mode opened at the bottom leaves to the bottom. In copy mode the wheel moves the copy cursor's view. Copy mode stays in the pane it opened in when the focus moves, as with `twyx pane focus`, so `esc` still closes it there. Copy mode closes when the last client that opened it in the pane goes away, so a pane never waits in copy mode for a client that cannot leave it.
 
-Workspace mode (`ctrl-g w`) shows the sidebar while it is open and moves a cursor over it: `j` and `k` move, `enter` shows the workspace, worktree or pane under the cursor, `h` and `l` go to the previous and next workspace, `n` makes a worktree of the project under the cursor, `x` removes the worktree under the cursor after a prompt, and `u` sets it up again, and `o` opens a project: type its directory, `tab` completes it, and `enter` opens it. The desktop sidebar has an `open project` row that does the same. `ctrl-g b` keeps the sidebar open beside the panes, and `ctrl-g s` opens the workspace switcher.
+Workspace mode (`ctrl-g w`) shows the sidebar while it is open and moves a cursor over it: `j` and `k` move, `enter` shows the workspace, worktree or pane under the cursor, `h` and `l` go to the previous and next workspace, `n` makes a worktree of the project under the cursor, `x` removes the worktree under the cursor after a prompt, and `u` sets it up again, and `o` opens a project: type its directory, `tab` completes it, and `enter` opens it. The desktop sidebar has an `open project` row that does the same. `1` to `9` show the first to the ninth workspace in the sidebar's order, as `ctrl-g 1` to `9` show a tab, and `tab` (`last-workspace`) shows the workspace this client showed before; each closes workspace mode. `ctrl-g b` keeps the sidebar open beside the panes, and `ctrl-g s` opens the workspace switcher.
 
 These are all the keys twyx can take from a pane: the prefix, the keys below once the prefix has opened a mode, the keys you bind in `[keys.normal]`, and the desktop shortcuts.
 
@@ -182,6 +183,8 @@ The new pane takes the focus, and the mode closes. When the program ends, its pa
 | `7` | `go-to-tab-7` |
 | `8` | `go-to-tab-8` |
 | `9` | `go-to-tab-9` |
+| `;` | `last-pane` |
+| `tab` | `last-tab` |
 
 ### pane
 
@@ -224,6 +227,7 @@ The new pane takes the focus, and the mode closes. When the program ends, its pa
 | `7` | `go-to-tab-7` |
 | `8` | `go-to-tab-8` |
 | `9` | `go-to-tab-9` |
+| `tab` | `last-tab` |
 
 ### resize
 
@@ -325,6 +329,16 @@ The new pane takes the focus, and the mode closes. When the program ends, its pa
 | `right` | `next-workspace` |
 | `h` | `previous-workspace` |
 | `left` | `previous-workspace` |
+| `tab` | `last-workspace` |
+| `1` | `go-to-workspace-1` |
+| `2` | `go-to-workspace-2` |
+| `3` | `go-to-workspace-3` |
+| `4` | `go-to-workspace-4` |
+| `5` | `go-to-workspace-5` |
+| `6` | `go-to-workspace-6` |
+| `7` | `go-to-workspace-7` |
+| `8` | `go-to-workspace-8` |
+| `9` | `go-to-workspace-9` |
 
 
 ## Desktop shortcuts

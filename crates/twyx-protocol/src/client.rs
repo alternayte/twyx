@@ -1370,9 +1370,14 @@ pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Opti
         | Command::CopySearchBack => {
             return None;
         }
-        // The program a key runs is in the client's keymap: see
-        // [`run_request`].
-        Command::Run(_) => return None,
+        // The client keeps the history and the sidebar order these need,
+        // and the program a key runs is in its keymap: see
+        // `Workspaces::command` and [`run_request`].
+        Command::LastPane
+        | Command::LastTab
+        | Command::LastWorkspace
+        | Command::GoToWorkspace(_)
+        | Command::Run(_) => return None,
     })
 }
 
