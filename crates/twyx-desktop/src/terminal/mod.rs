@@ -274,6 +274,11 @@ pub struct Terminal {
     review_wheel: f32,
     /// Wheel travel over a pane not yet a whole line.
     pane_wheel: f32,
+    /// Wheel travel over the tab bar not yet a whole tab.
+    tab_wheel: f32,
+    /// The tab a drag along the tab bar holds, the pointer's last x, and
+    /// whether the user heard that the daemon cannot move tabs.
+    tab_drag: Option<(u64, f32, bool)>,
     highlighter: Highlighter,
     /// The unread count the Dock badge shows.
     badge: usize,
@@ -386,6 +391,8 @@ impl Terminal {
             pictures: HashMap::new(),
             review_wheel: 0.0,
             pane_wheel: 0.0,
+            tab_wheel: 0.0,
+            tab_drag: None,
             highlighter: Highlighter::default(),
             badge: 0,
             colours_sent: None,
