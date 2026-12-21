@@ -287,11 +287,12 @@ impl CopyStatus {
 /// client is, and a postcard decoder reads the fields it knows and ignores
 /// what follows them. So a body only ever grows at its end: after the
 /// fields comes the cursor's full shape, since holder protocol minor 6,
-/// then the [`Viewport`], since minor 7, then the [`CopyStatus`], since
-/// minor 8. A client from before reads the steady shape in the screen; a
-/// body from an older holder ends early and keeps that shape, a viewport at
-/// the bottom and no copy status. Anything added later goes after the copy
-/// status and is read the same way.
+/// then the [`Viewport`], since minor 7, then the [`CopyStatus`] and
+/// whether the holder selects, both since minor 8. A client from before
+/// reads the steady shape in the screen; a body from an older holder ends
+/// early and keeps that shape, a viewport at the bottom, no copy status
+/// and no selecting. Anything added later goes after whether the holder
+/// selects and is read the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub seq: u64,
@@ -304,6 +305,10 @@ pub struct Frame {
     pub scrollback: u32,
     pub viewport: Viewport,
     pub copy: CopyStatus,
+    /// Whether the pane's holder keeps the mouse selection, so a client
+    /// sends it [`crate::holder::SelectAction`]s. False in a body from a
+    /// holder before minor 8.
+    pub selects: bool,
 }
 
 /// A complete screen, for a consumer that fell behind. Its body grows at
@@ -317,6 +322,8 @@ pub struct Snapshot {
     pub scrollback: u32,
     pub viewport: Viewport,
     pub copy: CopyStatus,
+    /// As [`Frame::selects`].
+    pub selects: bool,
 }
 
 /// The fields of a frame body as protocol 1.0 has them.
@@ -332,6 +339,8 @@ struct FrameFields {
     viewport: Viewport,
     #[serde(skip)]
     copy: CopyStatus,
+    #[serde(skip)]
+    selects: bool,
 }
 
 /// The fields of a snapshot body as protocol 1.0 has them.
@@ -347,6 +356,8 @@ struct SnapshotFields {
     viewport: Viewport,
     #[serde(skip)]
     copy: CopyStatus,
+    #[serde(skip)]
+    selects: bool,
 }
 
 /// A body whose fields are followed by what later minors added.
@@ -357,6 +368,8 @@ trait Body: Sized {
     fn set_viewport(&mut self, viewport: Viewport);
     fn copy(&self) -> &CopyStatus;
     fn set_copy(&mut self, copy: CopyStatus);
+    fn selects(&self) -> bool;
+    fn set_selects(&mut self, selects: bool);
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
     fn deserialize_fields<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
 }
@@ -379,6 +392,12 @@ impl Body for Frame {
     }
     fn set_copy(&mut self, copy: CopyStatus) {
         self.copy = copy;
+    }
+    fn selects(&self) -> bool {
+        self.selects
+    }
+    fn set_selects(&mut self, selects: bool) {
+        self.selects = selects;
     }
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         FrameFields::serialize(self, serializer)
@@ -406,6 +425,12 @@ impl Body for Snapshot {
     }
     fn set_copy(&mut self, copy: CopyStatus) {
         self.copy = copy;
+    }
+    fn selects(&self) -> bool {
+        self.selects
+    }
+    fn set_selects(&mut self, selects: bool) {
+        self.selects = selects;
     }
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         SnapshotFields::serialize(self, serializer)
@@ -437,6 +462,7 @@ fn serialize_body<T: Body, S: Serializer>(body: &T, serializer: S) -> Result<S::
     tuple.serialize_element(&body.shape())?;
     tuple.serialize_element(&body.viewport())?;
     tuple.serialize_element(body.copy())?;
+    tuple.serialize_element(&body.selects())?;
     tuple.end()
 }
 
@@ -467,6 +493,9 @@ impl<'de, T: Body> Visitor<'de> for BodyVisitor<T> {
                 if let Ok(Some(copy)) = seq.next_element::<CopyStatus>() {
                     body.set_copy(copy);
                 }
+                if let Ok(Some(selects)) = seq.next_element::<bool>() {
+                    body.set_selects(selects);
+                }
             }
         }
         Ok(body)
@@ -474,7 +503,7 @@ impl<'de, T: Body> Visitor<'de> for BodyVisitor<T> {
 }
 
 fn deserialize_body<'de, T: Body, D: Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
-    deserializer.deserialize_tuple(4, BodyVisitor(PhantomData))
+    deserializer.deserialize_tuple(5, BodyVisitor(PhantomData))
 }
 
 impl Serialize for Frame {
@@ -582,6 +611,7 @@ mod tests {
             scrollback: 9,
             viewport: Viewport::default(),
             copy: CopyStatus::default(),
+            selects: false,
         }
     }
 
@@ -596,6 +626,7 @@ mod tests {
             scrollback: 2,
             viewport: Viewport::default(),
             copy: CopyStatus::default(),
+            selects: false,
         }
     }
 
@@ -751,8 +782,7 @@ mod tests {
         assert_eq!(read.screen.cursor.shape, CursorShape::Beam);
     }
 
-    /// A body as a holder of minor 7 writes it: the fields, the shape and
-    /// the viewport.
+    /// A body as a holder of minor 7 writes it: up to the viewport.
     #[derive(Serialize)]
     struct Minor7<'a>(
         #[serde(serialize_with = "fields")] &'a Frame,
@@ -802,5 +832,43 @@ mod tests {
             status(Some((1, 2)), Some("search wrapped")),
             "1/2 · search wrapped"
         );
+    }
+
+    #[test]
+    fn a_body_says_its_holder_selects_and_one_from_before_minor_8_does_not() {
+        let selecting = Frame {
+            selects: true,
+            viewport: Viewport {
+                up: 4,
+                alternate_scroll: true,
+                scrolls: true,
+            },
+            ..frame(CursorShape::Block)
+        };
+        let body = wire::encode_body(&selecting).expect("encode");
+        let read = wire::decode_body::<Frame>(&body).expect("decode");
+        assert!(read.selects);
+        assert_eq!(read, selecting);
+        let snapshot = Snapshot {
+            selects: true,
+            ..snapshot(CursorShape::Block)
+        };
+        let body = wire::encode_body(&snapshot).expect("encode");
+        assert!(
+            wire::decode_body::<Snapshot>(&body)
+                .expect("decode")
+                .selects
+        );
+        // A client from before minor 8 reads the body up to the shape.
+        let body = wire::encode_body(&selecting).expect("encode");
+        let read: OldFrame = wire::decode_body(&body).expect("an old client reads it");
+        assert_eq!((read.seq, read.scrollback), (3, 9));
+
+        let body = wire::encode_body(&Minor7(&selecting, CursorShape::Block, selecting.viewport))
+            .expect("encode");
+        let read = wire::decode_body::<Frame>(&body).expect("decode");
+        assert!(!read.selects, "an older holder keeps no selection");
+        assert_eq!(read.viewport.up, 4);
+        assert!(read.viewport.scrolls);
     }
 }

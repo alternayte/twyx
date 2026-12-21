@@ -18,6 +18,7 @@ pub mod palette;
 pub mod pane;
 pub mod paths;
 pub mod recipe;
+pub mod select;
 pub mod setup;
 pub mod specimen;
 pub mod task;

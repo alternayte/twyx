@@ -44,6 +44,9 @@ pub struct View {
     pub viewport: Viewport,
     /// What copy mode in the pane says, such as a search's match count.
     pub copy: CopyStatus,
+    /// Whether the pane's holder keeps the mouse selection: see
+    /// [`crate::grid::Frame::selects`].
+    pub selects: bool,
     links: HashMap<u32, String>,
     /// Rows whose cells changed since the last draw.
     dirty: Vec<bool>,
@@ -53,7 +56,10 @@ pub struct View {
 
 impl View {
     /// The text a selection covers, a line per row, without the blanks at
-    /// the end of each line.
+    /// the end of each line: only what the client can tell from its cells,
+    /// so a soft-wrapped line copies as several. For a pane whose holder
+    /// keeps no selection ([`View::selects`] is false); one that does
+    /// gives the engine's own text.
     pub fn selected_text(&self, selection: &Selection) -> String {
         let ((start_col, start_row), (end_col, end_row)) = selection.span();
         let mut lines = Vec::new();
@@ -94,6 +100,7 @@ impl View {
             scrollback: 0,
             viewport: Viewport::default(),
             copy: CopyStatus::default(),
+            selects: false,
             links: HashMap::new(),
             dirty: vec![true; rows as usize],
             fresh: true,
@@ -111,6 +118,7 @@ impl View {
         self.scrollback = snapshot.scrollback;
         self.viewport = snapshot.viewport;
         self.copy = snapshot.copy;
+        self.selects = snapshot.selects;
         // A snapshot names every link its cells carry, and the frames after
         // it name any link they bring again: the links of the old screen
         // would only pile up.
@@ -145,6 +153,7 @@ impl View {
         self.scrollback = frame.scrollback;
         self.viewport = frame.viewport;
         self.copy = frame.copy;
+        self.selects = frame.selects;
     }
 
     /// Link target of a cell, if it has one.
@@ -246,6 +255,7 @@ mod tests {
             scrollback: 3,
             viewport: Viewport::default(),
             copy: Default::default(),
+            selects: false,
         });
         assert_eq!(view.cells[1][0].text, "e");
         assert_eq!(view.title, "nvim");
@@ -275,6 +285,7 @@ mod tests {
             scrollback: 0,
             viewport: Viewport::default(),
             copy: Default::default(),
+            selects: false,
         });
         view.apply_frame(Frame {
             seq: 2,
@@ -287,6 +298,7 @@ mod tests {
             scrollback: 0,
             viewport: Viewport::default(),
             copy: Default::default(),
+            selects: false,
         });
         assert_eq!(view.link(&view.cells[0][0]), Some("https://one.example"));
         assert_eq!(view.link(&view.cells[1][0]), Some("https://two.example"));
@@ -298,6 +310,7 @@ mod tests {
             scrollback: 0,
             viewport: Viewport::default(),
             copy: Default::default(),
+            selects: false,
         });
         assert_eq!(view.links.len(), 1);
         assert_eq!(view.link(&view.cells[1][0]), Some("https://two.example"));
@@ -314,6 +327,7 @@ mod tests {
             scrollback: 0,
             viewport: Viewport::default(),
             copy: Default::default(),
+            selects: false,
         });
         view.take_dirty();
         view.apply_frame(Frame {
@@ -327,6 +341,7 @@ mod tests {
             scrollback: 0,
             viewport: Viewport::default(),
             copy: Default::default(),
+            selects: false,
         });
         let (fresh, dirty) = view.take_dirty();
         assert!(!fresh);
@@ -345,6 +360,7 @@ mod tests {
             scrollback: 0,
             viewport: Viewport::default(),
             copy: Default::default(),
+            selects: false,
         });
         assert_eq!(view.cells[0].len(), 4);
         assert_eq!(view.cells[0][3].text, " ");

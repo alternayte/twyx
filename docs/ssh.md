@@ -33,4 +33,4 @@ Each login points the link at the new connection's agent, and panes, old and new
 
 ## Clipboard
 
-A copy in twyx (a mouse selection or a copy-mode yank) reaches your local clipboard through OSC 52, a request that twyx writes to the terminal on your side of the connection. Your local terminal must allow programs to set the clipboard. Ghostty, kitty, WezTerm and iTerm2 do, some after a setting. Inside tmux on either side, set `set-clipboard on`.
+A copy in twyx (a mouse selection or a copy-mode yank) reaches your local clipboard through OSC 52, a request that twyx writes to the terminal on your side of the connection. Your local terminal must allow programs to set the clipboard. Ghostty, kitty, WezTerm and iTerm2 do, some after a setting. Inside tmux on either side, set `set-clipboard on`. On your own machine the TUI also copies with the system's own tool, for terminals without OSC 52; see [the config](config.md#clipboard).

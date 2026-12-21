@@ -14,7 +14,7 @@ use twyx_core::layout::Axis;
 use twyx_protocol::client::{
     FromDaemon, Launch, MAJOR, MINOR, PaneState, Place, ServerHello, ToDaemon,
 };
-use twyx_protocol::holder::{CopyAction, PaneColours, ToHolder};
+use twyx_protocol::holder::{CopyAction, PaneColours, SelectAction, SelectUnit, ToHolder};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 use twyx_protocol::wire;
 
@@ -1332,6 +1332,90 @@ fn the_wheel_scrolls_a_pane_without_the_focus_and_typing_into_it_brings_it_back(
 }
 
 #[test]
+fn a_selection_is_the_panes_and_its_text_goes_to_the_client_that_copied_it() {
+    let mut sandbox = Sandbox::new("select");
+    sandbox.start();
+    let mut first = sandbox.connect(30, 8);
+    let cwd = sandbox.cwd();
+    let long = "a-path/that/is/longer/than/one/row/of/the/pane.txt";
+    let pane = new_pane_at(
+        &mut first,
+        &cwd,
+        sh(&format!("printf '%s\\n' '{long}'; exec cat")),
+        Place::NewTab,
+    );
+    first.wait_for_text(pane, "pane.txt");
+    assert_eq!(first.selects.get(&pane), Some(&true));
+    let mut second = sandbox.connect(30, 8);
+    first
+        .send(&ToDaemon::Select {
+            pane,
+            action: SelectAction::Start {
+                col: 3,
+                row: 1,
+                unit: SelectUnit::Word,
+            },
+        })
+        .expect("a double click");
+    first
+        .send(&ToDaemon::Select {
+            pane,
+            action: SelectAction::Copy,
+        })
+        .expect("copy");
+    let text = first.expect("the selection's text", |message| match message {
+        FromDaemon::Selected { pane: from, text } if *from == pane => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(text, long, "the wrapped path, as one line");
+    // The other client hears nothing of it.
+    second
+        .send(&ToDaemon::Sync { token: 7 })
+        .expect("send a sync");
+    let mut heard = Vec::new();
+    second.expect("the sync", |message| {
+        heard.push(message.clone());
+        matches!(message, FromDaemon::Synced { token: 7 }).then_some(())
+    });
+    assert!(
+        !heard
+            .iter()
+            .any(|message| matches!(message, FromDaemon::Selected { .. })),
+        "{heard:?}"
+    );
+}
+
+#[test]
+fn a_holder_before_minor_8_gets_no_selection() {
+    let mut sandbox = Sandbox::new("oldselect");
+    let pane = 7;
+    let hear = holder_at_minor(&sandbox, pane, 7);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    focus_pane(&mut client, pane);
+    settle(&mut client);
+    assert_eq!(
+        client.selects.get(&pane),
+        Some(&false),
+        "its frames say it does not select"
+    );
+    client
+        .send(&ToDaemon::Select {
+            pane,
+            action: SelectAction::Clear,
+        })
+        .expect("send");
+    client.send(&ToDaemon::Input(key('s'))).expect("a key");
+    let heard = heard_until_input(&hear);
+    assert!(
+        !heard
+            .iter()
+            .any(|message| matches!(message, ToHolder::Select { .. })),
+        "{heard:?}"
+    );
+}
+
+#[test]
 fn a_client_that_goes_away_leaves_no_pane_in_copy_mode_or_scrolled() {
     let mut sandbox = Sandbox::new("copygone");
     sandbox.start();
@@ -1647,6 +1731,7 @@ fn holder_at_minor(
         scrollback: 0,
         viewport: Viewport::default(),
         copy: Default::default(),
+        selects: false,
     })
     .expect("encode a snapshot");
     let (heard, hear) = std::sync::mpsc::channel();

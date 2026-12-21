@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod chrome;
+pub mod clipboard;
 pub mod compositor;
 pub mod document;
 pub mod emitter;

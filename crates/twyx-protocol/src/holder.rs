@@ -178,6 +178,54 @@ pub enum ToHolder {
     /// send` sends: it reaches the pane as `Input` does and leaves a
     /// scrolled viewport where it is. Since minor 7.
     Scripted(InputEvent),
+    /// Changes the pane's mouse selection for `client`, which hears the
+    /// text of a `Copy` as `FromHolder::Selected`. The holder drops it in
+    /// copy mode, which has the selection then. Since minor 8.
+    Select {
+        client: u64,
+        action: SelectAction,
+    },
+}
+
+/// What a press selects. Since minor 8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectUnit {
+    /// The cell, and then what a drag covers.
+    Cell,
+    /// The word under the pointer, as [`twyx_core::select::is_word_char`]
+    /// has words, across a soft wrap; a drag extends it by words.
+    Word,
+    /// The whole line, every row a soft wrap made of it; a drag extends
+    /// it by lines.
+    Line,
+}
+
+/// The mouse selection, one per pane. The holder keeps it as the engine's
+/// own selection, so its text is the engine's (a soft-wrapped line copies
+/// as one line, a wide character as itself), it stays on its text while
+/// the viewport scrolls and output arrives, and frames show it as reverse
+/// video. Points are cells of the viewport. A key or a paste the user
+/// sends the pane clears it, and so does losing its text to the history's
+/// limit. Since minor 8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SelectAction {
+    /// Selects the unit at a point, in place of any selection there was.
+    Start {
+        col: u16,
+        row: u16,
+        unit: SelectUnit,
+    },
+    /// Scrolls the viewport by `scroll` lines first, up when negative, as
+    /// `ToHolder::Scroll` does, then moves the selection's free end to a
+    /// point: from the start's unit to the unit at the point.
+    Extend {
+        col: u16,
+        row: u16,
+        scroll: i32,
+    },
+    /// Sends the selection's text, and keeps the selection.
+    Copy,
+    Clear,
 }
 
 /// A client's paper and ink, as red, green and blue.
@@ -225,6 +273,12 @@ pub enum FromHolder {
     },
     /// The rows a `Tail` asked for, one per line. Since minor 4.
     Tail(String),
+    /// The text of the mouse selection, for the client that sent `Copy`.
+    /// Since minor 8.
+    Selected {
+        client: u64,
+        text: String,
+    },
 }
 
 #[cfg(test)]

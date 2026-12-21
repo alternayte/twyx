@@ -27,7 +27,11 @@ pub struct Seen {
     pub rows: Vec<Row>,
     pub viewport: Viewport,
     pub copy: CopyStatus,
+    /// Whether the last frame or snapshot said the holder selects.
+    pub selects: bool,
     pub clipboard: Vec<String>,
+    /// The text of each mouse selection copied, with the client it was for.
+    pub selected: Vec<(u64, String)>,
     pub exited: bool,
 }
 
@@ -251,6 +255,7 @@ fn follow(mut reader: BufReader<UnixStream>, seen: &Mutex<Seen>) {
                 seen.rows = snapshot.rows;
                 seen.viewport = snapshot.viewport;
                 seen.copy = snapshot.copy;
+                seen.selects = snapshot.selects;
             }
             FromHolder::Frame { body, .. } => {
                 let frame: Frame = wire::decode_body(&body).expect("decode a frame");
@@ -264,8 +269,10 @@ fn follow(mut reader: BufReader<UnixStream>, seen: &Mutex<Seen>) {
                 seen.screen = Some(frame.screen);
                 seen.viewport = frame.viewport;
                 seen.copy = frame.copy;
+                seen.selects = frame.selects;
             }
             FromHolder::Signal(Signal::ClipboardWrite(text)) => seen.clipboard.push(text),
+            FromHolder::Selected { client, text } => seen.selected.push((client, text)),
             FromHolder::Exited(_) => seen.exited = true,
             _ => {}
         }

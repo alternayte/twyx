@@ -51,6 +51,7 @@ fn messages() -> Vec<FromHolder> {
         scrollback: 12,
         viewport: Viewport::default(),
         copy: Default::default(),
+        selects: false,
     };
     let frame = Frame {
         seq: 8,
@@ -63,6 +64,7 @@ fn messages() -> Vec<FromHolder> {
         scrollback: 13,
         viewport: Viewport::default(),
         copy: Default::default(),
+        selects: false,
     };
     vec![
         FromHolder::Welcome(Welcome {

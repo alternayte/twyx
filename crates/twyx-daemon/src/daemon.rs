@@ -618,7 +618,9 @@ impl Daemon {
             let screens = matches!(
                 &event,
                 Event::Holder {
-                    message: FromHolder::Frame { .. } | FromHolder::Snapshot { .. },
+                    message: FromHolder::Frame { .. }
+                        | FromHolder::Snapshot { .. }
+                        | FromHolder::Selected { .. },
                     ..
                 } | Event::Tick
             );
@@ -634,7 +636,7 @@ impl Daemon {
             ) || matches!(
                 &event,
                 Event::ClientMessage {
-                    message: ToDaemon::Scroll { .. },
+                    message: ToDaemon::Scroll { .. } | ToDaemon::Select { .. },
                     ..
                 }
             );
@@ -976,6 +978,18 @@ impl Daemon {
                     && link.scrolls()
                 {
                     link.send(ToHolder::Scroll { lines });
+                }
+            }
+            // As a scroll: only a pane of the tab the client shows, and
+            // the selection is the pane's.
+            ToDaemon::Select { pane, action } => {
+                let pane = PaneId::from_raw(pane);
+                if self.shows(id, pane)
+                    && let Some(entry) = self.panes.get(&pane)
+                    && let Some(link) = &entry.link
+                    && link.selects()
+                {
+                    link.send(ToHolder::Select { client: id, action });
                 }
             }
             ToDaemon::TakeLease => {
@@ -1440,6 +1454,18 @@ impl Daemon {
                     pane: pane.raw(),
                     text,
                 });
+            }
+            // Only for the client that asked.
+            FromHolder::Selected { client, text } => {
+                if let Some(entry) = self.clients.get(&client) {
+                    self.post(
+                        &entry.out,
+                        FromDaemon::Selected {
+                            pane: pane.raw(),
+                            text,
+                        },
+                    );
+                }
             }
             FromHolder::Injected { id, result } => self.injected(id, result),
             FromHolder::Tail(tail) if self.ships(pane) => self.ship_tail(pane, tail),

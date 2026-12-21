@@ -7,7 +7,7 @@ use twyx_core::keys::Command;
 use twyx_core::layout::{Axis, Drop, Fractions, Layout, Leaf, LeafId, Side};
 use twyx_core::theme::AgentState as Mark;
 
-use crate::holder::CopyAction;
+use crate::holder::{CopyAction, SelectAction};
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 3;
@@ -973,6 +973,14 @@ pub enum ToDaemon {
         place: Place,
         history: bool,
     },
+    /// Changes the mouse selection of a pane of the tab this client
+    /// shows; the holder keeps it, so its text is the engine's. A `Copy`
+    /// is answered with `Selected`. Only for a pane whose frames say it
+    /// selects ([`crate::grid::Frame::selects`]). Since minor 20.
+    Select {
+        pane: u64,
+        action: SelectAction,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1131,6 +1139,12 @@ pub enum FromDaemon {
     },
     /// A loop changed; every client gets it. Since minor 17.
     Loop(LoopInfo),
+    /// The text of a pane's mouse selection, for this client's `Select`
+    /// `Copy` only. Since minor 20.
+    Selected {
+        pane: u64,
+        text: String,
+    },
 }
 
 /// A document leaf's file as the daemon read it.

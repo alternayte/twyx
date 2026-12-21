@@ -802,6 +802,7 @@ mod tests {
             scrollback: 0,
             viewport: twyx_protocol::grid::Viewport::default(),
             copy: Default::default(),
+            selects: false,
         });
         view
     }
@@ -1111,6 +1112,7 @@ mod tests {
                 scrollback: 0,
                 viewport: twyx_protocol::grid::Viewport::default(),
                 copy: Default::default(),
+                selects: false,
             });
             view
         };

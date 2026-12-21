@@ -54,6 +54,7 @@ impl FrameBuilder {
             scrollback: view.scrollback,
             viewport: view.viewport,
             copy: view.copy.clone(),
+            selects: true,
         }
     }
 
@@ -97,6 +98,7 @@ impl FrameBuilder {
             scrollback: view.scrollback,
             viewport: view.viewport,
             copy: view.copy.clone(),
+            selects: true,
         }
     }
 }
