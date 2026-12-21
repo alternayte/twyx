@@ -618,7 +618,9 @@ impl Daemon {
             let screens = matches!(
                 &event,
                 Event::Holder {
-                    message: FromHolder::Frame { .. } | FromHolder::Snapshot { .. },
+                    message: FromHolder::Frame { .. }
+                        | FromHolder::Snapshot { .. }
+                        | FromHolder::Selected { .. },
                     ..
                 } | Event::Tick
             );
@@ -634,7 +636,7 @@ impl Daemon {
             ) || matches!(
                 &event,
                 Event::ClientMessage {
-                    message: ToDaemon::Scroll { .. },
+                    message: ToDaemon::Scroll { .. } | ToDaemon::Select { .. },
                     ..
                 }
             );
@@ -978,6 +980,18 @@ impl Daemon {
                     link.send(ToHolder::Scroll { lines });
                 }
             }
+            // As a scroll: only a pane of the tab the client shows, and
+            // the selection is the pane's.
+            ToDaemon::Select { pane, action } => {
+                let pane = PaneId::from_raw(pane);
+                if self.shows(id, pane)
+                    && let Some(entry) = self.panes.get(&pane)
+                    && let Some(link) = &entry.link
+                    && link.selects()
+                {
+                    link.send(ToHolder::Select { client: id, action });
+                }
+            }
             ToDaemon::TakeLease => {
                 if let Some(tab) = self.client(id).and_then(|client| client.tab) {
                     self.take_lease(tab, id);
@@ -1075,11 +1089,24 @@ impl Daemon {
                 {
                     self.release_copy(left);
                 }
-                if let Some(entry) = self.panes.get(&pane)
-                    && let Some(link) = &entry.link
-                    && link.copies()
-                {
-                    link.send(ToHolder::Copy(action));
+                let Some(link) = self
+                    .panes
+                    .get(&pane)
+                    .and_then(|entry| entry.link.as_ref())
+                    .filter(|link| link.copies())
+                else {
+                    return;
+                };
+                // A holder from before an upgrade gets the nearest action it
+                // reads; one it has no action for is not sent.
+                match action.for_holder(link.minor()) {
+                    Some(action) => link.send(ToHolder::Copy(action)),
+                    None => self.refuse(
+                        id,
+                        "this pane started before twyx was upgraded; \
+                         the copy key works in panes started since"
+                            .to_owned(),
+                    ),
                 }
             }
             ToDaemon::KillLegacy => {
@@ -1427,6 +1454,18 @@ impl Daemon {
                     pane: pane.raw(),
                     text,
                 });
+            }
+            // Only for the client that asked.
+            FromHolder::Selected { client, text } => {
+                if let Some(entry) = self.clients.get(&client) {
+                    self.post(
+                        &entry.out,
+                        FromDaemon::Selected {
+                            pane: pane.raw(),
+                            text,
+                        },
+                    );
+                }
             }
             FromHolder::Injected { id, result } => self.injected(id, result),
             FromHolder::Tail(tail) if self.ships(pane) => self.ship_tail(pane, tail),

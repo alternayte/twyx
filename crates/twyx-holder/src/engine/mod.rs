@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use twyx_protocol::grid::{Cursor, Modes, Row, Viewport};
+use twyx_protocol::grid::{CopyStatus, Cursor, Modes, Row, Viewport};
 
 pub mod ghostty;
 
@@ -31,6 +31,8 @@ pub struct View {
     pub viewport: Viewport,
     /// The link targets the rows above refer to.
     pub links: Vec<(u32, String)>,
+    /// What copy mode says, such as a search's match count.
+    pub copy: CopyStatus,
 }
 
 #[derive(Debug, Clone, Copy)]

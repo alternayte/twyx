@@ -32,6 +32,9 @@ pub struct Config {
     pub checks: Vec<crate::check::Check>,
     /// `[clipboard] osc52`: which panes may set the clipboard.
     pub osc52: Osc52,
+    /// `[clipboard] native`: whether a client on this machine also copies
+    /// with the system's own tool, for a terminal without OSC 52.
+    pub native_clipboard: bool,
     /// `[mouse] scroll-lines`: the lines one notch of the wheel scrolls.
     pub scroll_lines: u16,
     /// The bindings in `[keys]` that were skipped, each with its line and
@@ -117,6 +120,7 @@ impl Default for Config {
             notifications: Notifications::default(),
             checks: Vec::new(),
             osc52: Osc52::default(),
+            native_clipboard: true,
             scroll_lines: SCROLL_LINES,
             warnings: Vec::new(),
         }
@@ -212,6 +216,7 @@ struct RawMouse {
 #[serde(deny_unknown_fields)]
 struct RawClipboard {
     osc52: Option<Spanned<String>>,
+    native: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -397,6 +402,11 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         };
     }
     let checks = crate::check::read(raw.check, fail)?;
+    let native_clipboard = raw
+        .clipboard
+        .as_ref()
+        .and_then(|clipboard| clipboard.native)
+        .unwrap_or(true);
     let osc52 = match raw.clipboard.and_then(|clipboard| clipboard.osc52) {
         None => Osc52::default(),
         Some(value) => match value.get_ref().as_str() {
@@ -437,6 +447,7 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         notifications,
         checks,
         osc52,
+        native_clipboard,
         scroll_lines,
         warnings,
     })
@@ -808,6 +819,17 @@ mod tests {
             .resolve(Some(Rgb::hex(0x000000)), None);
         assert_eq!(theme.variant, Variant::Light);
         assert_eq!(theme.accent, Rgb::hex(0xCC3311));
+    }
+
+    #[test]
+    fn the_native_clipboard_is_on_unless_the_config_turns_it_off() {
+        assert!(read("").expect("a config").native_clipboard);
+        assert!(
+            !read("[clipboard]\nnative = false\n")
+                .expect("a config")
+                .native_clipboard
+        );
+        assert!(read("[clipboard]\nnative = \"no\"\n").is_err());
     }
 
     #[test]

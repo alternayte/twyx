@@ -389,3 +389,72 @@ fn the_wheel_scrolls_a_shell_back_without_copy_mode_and_typing_reaches_it() {
     outer.signal(rustix::process::Signal::TERM);
     outer.wait_exit();
 }
+
+/// A client on a sandbox whose pane is a shell that has run a command: no
+/// offer over the pane, and no copy with this machine's own clipboard tool.
+fn shell_ready(name: &str) -> (Sandbox, Outer) {
+    let mut sandbox = Sandbox::new(name);
+    let state = sandbox.root.join("state/twyx");
+    std::fs::create_dir_all(&state).expect("create the state directory");
+    std::fs::write(state.join("integrations-offered"), "").expect("write the marker");
+    let config = sandbox.root.join("config/twyx");
+    std::fs::create_dir_all(&config).expect("create the config directory");
+    std::fs::write(config.join("config.toml"), "[clipboard]\nnative = false\n")
+        .expect("write the config");
+    sandbox.start();
+    let outer = Outer::start(&sandbox);
+    outer.wait_for(b"\x1b[>5u");
+    outer.send(b"echo ready-$((6*7))\r");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !contains(&outer.seen(), b"ready-42") {
+        let seen = outer.seen();
+        assert!(
+            Instant::now() < deadline,
+            "the shell never ran a command; the terminal last got:\n{}",
+            String::from_utf8_lossy(&seen[seen.len().saturating_sub(2000)..])
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (sandbox, outer)
+}
+
+/// A left button event at a cell of the outer terminal, as an SGR mouse
+/// report: a press, a drag or a release.
+fn left(outer: &Outer, code: u8, col: u16, row: u16, release: bool) {
+    let end = if release { 'm' } else { 'M' };
+    outer.send(format!("\x1b[<{code};{};{}{end}", col + 1, row + 1).as_bytes());
+}
+
+#[test]
+fn a_drag_across_a_wrapped_line_copies_it_as_one_line() {
+    let (_sandbox, mut outer) = shell_ready("terminal-select");
+    // The pane's cells start at column 1, row 2, and are 98 wide: the
+    // address takes the first row and 52 cells of the second.
+    let address = format!("https://example.com/{}", "0".repeat(130));
+    outer.send(b"printf '\\033[H\\033[2J'; printf 'https://example.com/%0130d\\n' 0\r");
+    outer.wait_for(b"0000000000000");
+    std::thread::sleep(Duration::from_millis(300));
+    let before = outer.seen().len();
+    left(&outer, 0, 1, 2, false);
+    left(&outer, 32, 20, 2, false);
+    left(&outer, 32, 52, 3, false);
+    left(&outer, 0, 52, 3, true);
+    outer.wait_for_after(before, twyx_tui::clipboard::osc52(&address).as_bytes());
+    outer.wait_for_after(before, b"copied 150 characters");
+
+    // A double click on a path takes all of it, line number too.
+    outer.send(b"printf '\\033[H\\033[2J'; echo 'see (src/engine/ghostty.rs:742) there'\r");
+    outer.wait_for(b"see (src/");
+    std::thread::sleep(Duration::from_millis(300));
+    let before = outer.seen().len();
+    for _ in 0..2 {
+        left(&outer, 0, 10, 2, false);
+        left(&outer, 0, 10, 2, true);
+    }
+    outer.wait_for_after(
+        before,
+        twyx_tui::clipboard::osc52("src/engine/ghostty.rs:742").as_bytes(),
+    );
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
+}

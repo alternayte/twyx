@@ -280,12 +280,13 @@ impl Workspaces {
                 name: text.clone(),
             });
         }
-        if purpose == Purpose::CopySearch {
-            effect
-                .requests
-                .push(ToDaemon::Copy(crate::holder::CopyAction::Search(
-                    text.clone(),
-                )));
+        if let Purpose::CopySearch { down } = purpose {
+            let action = if down {
+                crate::holder::CopyAction::SearchDown(text.clone())
+            } else {
+                crate::holder::CopyAction::Search(text.clone())
+            };
+            effect.requests.push(ToDaemon::Copy(action));
         }
         if let Purpose::Commit { worktree } = purpose {
             effect.requests.push(ToDaemon::Commit {
@@ -359,7 +360,7 @@ impl Workspaces {
             | Purpose::PullRequest { .. }
             | Purpose::Integrations
             | Purpose::RenameTab { .. }
-            | Purpose::CopySearch
+            | Purpose::CopySearch { .. }
             | Purpose::OpenLink { .. }
             | Purpose::OpenProject
             | Purpose::NewTask { .. }
@@ -728,12 +729,15 @@ impl Workspaces {
         })
     }
 
-    /// The prompt for a copy mode search.
-    pub fn copy_search() -> Dialog {
+    /// The prompt for a copy mode search, `up` toward older output or
+    /// else down, of a daemon at client protocol `minor`. A daemon before
+    /// [`crate::client::COPY_MINOR`] knows only the search up.
+    pub fn copy_search(up: bool, minor: u16) -> Dialog {
+        let down = !up && minor >= crate::client::COPY_MINOR;
         Dialog::Prompt {
-            title: "search".to_owned(),
+            title: if up { "search up" } else { "search" }.to_owned(),
             text: String::new(),
-            purpose: Purpose::CopySearch,
+            purpose: Purpose::CopySearch { down },
         }
     }
 
@@ -955,6 +959,29 @@ mod tests {
         assert_eq!(
             workspaces.cursor, 2,
             "the worktree's row, not its project's"
+        );
+    }
+
+    #[test]
+    fn a_copy_search_goes_down_or_up_and_only_up_for_an_older_daemon() {
+        use crate::holder::CopyAction;
+        let search = |up: bool, minor: u16| {
+            let Dialog::Prompt { purpose, .. } = Workspaces::copy_search(up, minor) else {
+                panic!("no prompt");
+            };
+            workspaces().prompted(purpose, " text ".to_owned()).requests
+        };
+        assert_eq!(
+            search(false, crate::client::MINOR),
+            [ToDaemon::Copy(CopyAction::SearchDown(" text ".to_owned()))]
+        );
+        assert_eq!(
+            search(true, crate::client::MINOR),
+            [ToDaemon::Copy(CopyAction::Search(" text ".to_owned()))]
+        );
+        assert_eq!(
+            search(false, 19),
+            [ToDaemon::Copy(CopyAction::Search(" text ".to_owned()))]
         );
     }
 

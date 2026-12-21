@@ -6,7 +6,6 @@ use std::io::{BufWriter, Write};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use base64::Engine;
 use crossterm::event::{Event, MouseButton, MouseEventKind};
 
 use twyx_core::config::{Config, ThemeConfig};
@@ -466,6 +465,9 @@ fn run(
     // Terminal events handled since the screen was last drawn.
     let mut batched = 0;
     let mut mouse = Mouse::new(config.scroll_lines, daemon.hello.minor >= 18);
+    mouse.selects = daemon.hello.minor >= 20;
+    // Whether a copy also goes to this machine's own clipboard tool.
+    let mut native_clipboard = config.native_clipboard;
     // Whether the focused pane's holder was told to open copy mode and not
     // yet to close it. A keymap that leaves copy mode any other way, as on
     // a reconnect or a config reload, closes it there too.
@@ -634,8 +636,13 @@ fn run(
                     }
                 }
                 FromDaemon::Clipboard { text, .. } => {
-                    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-                    screen.write(&format!("\x1b]52;c;{encoded}\x1b\\"))?;
+                    copy(screen, &text, native_clipboard)?;
+                }
+                FromDaemon::Selected { text, .. } => {
+                    if !text.is_empty() {
+                        copy(screen, &text, native_clipboard)?;
+                        workspaces.message = Some(crate::clipboard::copied_note(&text));
+                    }
                 }
                 FromDaemon::Review(info) => reviews.answer(info),
                 FromDaemon::Document(text) => documents.answer(text),
@@ -788,6 +795,7 @@ fn run(
             sidebar_told = false;
             client_id = daemon.hello.client;
             mouse.targets = daemon.hello.minor >= 18;
+            mouse.selects = daemon.hello.minor >= 20;
             keymap.reset();
             known(&mut panes, &daemon.hello.panes);
             views.clear();
@@ -853,6 +861,7 @@ fn run(
                     notice = config.notice();
                     keymap = config.keymap;
                     mouse.notch = config.scroll_lines;
+                    native_clipboard = config.native_clipboard;
                     screen.retheme(config.theme);
                     screen.emitter.invalidate();
                 }
@@ -894,9 +903,21 @@ fn run(
             screen.set_title(&focused_title)?;
         }
 
+        // A drag held past a pane's edge scrolls it at a steady rate.
+        for action in mouse.tick(Instant::now()) {
+            if let Action::Send(request) = action {
+                let _ = daemon.outgoing.send(request);
+            }
+        }
+        let tick = mouse
+            .next_scroll()
+            .map_or(twyx_core::tuning::CLIENT_TICK, |due| {
+                due.saturating_duration_since(Instant::now())
+                    .min(twyx_core::tuning::CLIENT_TICK)
+            });
         let woken = match from_terminal.pop_front() {
             Some(woken) => woken,
-            None => match wake.recv_timeout(twyx_core::tuning::CLIENT_TICK) {
+            None => match wake.recv_timeout(tick) {
                 Ok(Wake::Daemon(Some(message))) => {
                     from_daemon.push_back(*message);
                     continue;
@@ -1259,8 +1280,11 @@ fn run(
                             Err(why) => workspaces.message = Some(why),
                         }
                     }
-                    Some(Command::CopySearch) => {
-                        overlay = Some(Overlay::Dialog(Workspaces::copy_search()));
+                    Some(command @ (Command::CopySearch | Command::CopySearchBack)) => {
+                        overlay = Some(Overlay::Dialog(Workspaces::copy_search(
+                            command == Command::CopySearchBack,
+                            daemon.hello.minor,
+                        )));
                     }
                     Some(Command::CopyYank) => {
                         // The holder leaves copy mode once it has copied.
@@ -1351,9 +1375,8 @@ fn run(
                             let _ = daemon.outgoing.send(request);
                         }
                         Action::Copy(text) => {
-                            let encoded =
-                                base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-                            screen.write(&format!("\x1b]52;c;{encoded}\x1b\\"))?;
+                            copy(screen, &text, native_clipboard)?;
+                            workspaces.message = Some(crate::clipboard::copied_note(&text));
                         }
                     }
                 }
@@ -1437,9 +1460,18 @@ fn browse(screen: &mut Screen, address: &str) -> Result<String> {
             return Ok(format!("opened {address}"));
         }
     }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(address.as_bytes());
-    screen.write(&format!("\x1b]52;c;{encoded}\x1b\\"))?;
+    screen.write(&crate::clipboard::osc52(address))?;
     Ok(format!("copied {address}"))
+}
+
+/// Puts text on the clipboard: through the outer terminal, and on this
+/// machine with its own tool too unless the config turned that off.
+fn copy(screen: &mut Screen, text: &str, native: bool) -> Result<()> {
+    screen.write(&crate::clipboard::osc52(text))?;
+    if native {
+        crate::clipboard::copy_natively(text);
+    }
+    Ok(())
 }
 
 /// The outer terminal, from raw mode to the restored screen.
