@@ -62,6 +62,7 @@ impl Holder {
                 env: Vec::new(),
                 cols: COLS,
                 rows: ROWS,
+                login: false,
             },
             scrollback_lines: 1000,
             exit_grace: Duration::from_secs(5),

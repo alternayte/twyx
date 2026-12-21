@@ -70,9 +70,16 @@ impl Sandbox {
     }
 
     pub fn start(&mut self) {
+        self.start_with(&[]);
+    }
+
+    /// Starts the daemon with these variables over the test's own, as a
+    /// terminal that started it would leave them.
+    pub fn start_with(&mut self, env: &[(&str, &str)]) {
         let log = std::fs::File::create(self.root.join("daemon.log")).expect("create the log");
         let child = self
             .command(&["daemon", "run"])
+            .envs(env.iter().copied())
             .stderr(Stdio::from(log))
             .spawn()
             .expect("start the daemon");

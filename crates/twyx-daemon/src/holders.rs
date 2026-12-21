@@ -303,6 +303,8 @@ pub(crate) struct Start<'a> {
     pub after: Option<PathBuf>,
     /// The paper and ink the command reads from the start.
     pub colours: Option<twyx_protocol::holder::PaneColours>,
+    /// Start the command, a shell alone, as a login shell.
+    pub login: bool,
     /// Where the holder writes its errors.
     pub log: PathBuf,
 }
@@ -329,6 +331,9 @@ pub(crate) fn start(
         command
             .arg("--colours")
             .arg(format!("{}:{}", hex(colours.paper), hex(colours.ink)));
+    }
+    if start.login {
+        command.arg("--login");
     }
     // Values go in the holder's environment, not its argv, which any user
     // can read with ps.

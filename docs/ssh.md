@@ -18,6 +18,19 @@ When the connection drops, the TUI on the host ends and the panes keep running; 
 
 If the daemon goes away, the TUI shows `reconnecting to the daemon…` and starts a new one, which takes over the running panes. It keeps trying for a minute, and the detach key (`ctrl-g d`) leaves at any time.
 
+## The SSH agent
+
+A pane's `git push` reaches your SSH agent through `SSH_AUTH_SOCK`, which the daemon takes from the `twyx` that started it. With agent forwarding, each SSH connection has an agent socket of its own, so after you reconnect, panes still name the socket of the connection that started the daemon, which is gone. To keep one path for every connection, put this in your shell's startup file on the host, such as `~/.profile`:
+
+```sh
+if [ -S "$SSH_AUTH_SOCK" ] && [ "$SSH_AUTH_SOCK" != "$HOME/.ssh/agent.sock" ]; then
+  ln -sfn "$SSH_AUTH_SOCK" "$HOME/.ssh/agent.sock"
+  export SSH_AUTH_SOCK="$HOME/.ssh/agent.sock"
+fi
+```
+
+Each login points the link at the new connection's agent, and panes, old and new, use the link.
+
 ## Clipboard
 
 A copy in twyx (a mouse selection or a copy-mode yank) reaches your local clipboard through OSC 52, a request that twyx writes to the terminal on your side of the connection. Your local terminal must allow programs to set the clipboard. Ghostty, kitty, WezTerm and iTerm2 do, some after a setting. Inside tmux on either side, set `set-clipboard on`.

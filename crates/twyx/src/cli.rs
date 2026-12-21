@@ -21,8 +21,20 @@ use twyx_protocol::connection as client;
 use crate::projects::{Connection, print_json};
 
 #[derive(Debug, Parser)]
-#[command(name = "twyx", version, about = "A developer workspace")]
+#[command(
+    name = "twyx",
+    version,
+    about = "A developer workspace",
+    args_conflicts_with_subcommands = true,
+    after_help = "Run with no command, twyx attaches this terminal: in a Git repository to its \
+                  workspace, elsewhere to the one used last. Inside a twyx pane it refuses, \
+                  as the pane is already in twyx; the commands work there."
+)]
 struct Cli {
+    /// Attach even inside a twyx pane, as a client of the daemon that runs
+    /// the pane. The client can show its own pane.
+    #[arg(long)]
+    nested: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -203,6 +215,9 @@ enum Command {
         /// The paper and ink the command reads, as RRGGBB:RRGGBB.
         #[arg(long)]
         colours: Option<String>,
+        /// Start the command, a shell alone, as a login shell.
+        #[arg(long)]
+        login: bool,
         /// The command and its arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         argv: Vec<String>,
@@ -362,7 +377,18 @@ enum PaneCommand {
 }
 
 pub fn run() -> Result<()> {
-    let Some(command) = Cli::parse().command else {
+    let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        let paths = Paths::discover()?;
+        // A client inside one of its own daemon's panes can show the very
+        // tab it sits in, and fights the client outside for the size lease.
+        if !cli.nested && in_own_pane(&paths) {
+            bail!(
+                "this terminal is already a twyx pane: use the prefix keys here, `twyx open <path>` \
+                 or `twyx workspace switch` to show another workspace, or `twyx --nested` to \
+                 attach a client anyway"
+            );
+        }
         // In a repository, twyx shows that directory's workspace; elsewhere,
         // and inside a twyx pane, the last one.
         if std::env::var_os("TWYX_PANE_ID").is_none()
@@ -371,7 +397,6 @@ pub fn run() -> Result<()> {
         {
             return crate::projects::open(&here, false, false);
         }
-        let paths = Paths::discover()?;
         return twyx_tui::app::attach(&paths, None);
     };
     match command {
@@ -441,6 +466,7 @@ pub fn run() -> Result<()> {
             after,
             env,
             colours,
+            login,
             argv,
         } => holder(HolderArgs {
             pane,
@@ -453,9 +479,40 @@ pub fn run() -> Result<()> {
             after,
             env,
             colours,
+            login,
             argv,
         }),
     }
+}
+
+/// Whether this process runs in a pane of the daemon at `paths`: a pane
+/// sets `TWYX_PANE_ID`, and `TWYX_SOCKET` to its daemon's socket. A pane of
+/// another daemon, as one with its own runtime directory, does not count.
+fn in_own_pane(paths: &Paths) -> bool {
+    in_pane_of(
+        std::env::var_os("TWYX_PANE_ID").as_deref(),
+        std::env::var_os("TWYX_SOCKET").as_deref(),
+        &paths.socket(),
+    )
+}
+
+fn in_pane_of(
+    pane: Option<&std::ffi::OsStr>,
+    socket: Option<&std::ffi::OsStr>,
+    daemon: &std::path::Path,
+) -> bool {
+    let (Some(pane), Some(socket)) = (pane, socket) else {
+        return false;
+    };
+    if pane.is_empty() || socket.is_empty() {
+        return false;
+    }
+    let socket = std::path::Path::new(socket);
+    socket == daemon
+        || matches!(
+            (socket.canonicalize(), daemon.canonicalize()),
+            (Ok(socket), Ok(daemon)) if socket == daemon
+        )
 }
 
 fn daemon(command: DaemonCommand) -> Result<()> {
@@ -857,6 +914,7 @@ struct HolderArgs {
     after: Option<PathBuf>,
     env: Vec<String>,
     colours: Option<String>,
+    login: bool,
     argv: Vec<String>,
 }
 
@@ -872,6 +930,7 @@ fn holder(args: HolderArgs) -> Result<()> {
         after,
         env: overrides,
         colours,
+        login,
         argv,
     } = args;
     let colours = colours
@@ -912,6 +971,13 @@ fn holder(args: HolderArgs) -> Result<()> {
         ),
         ("TERM".to_owned(), "xterm-256color".to_owned()),
         ("COLORTERM".to_owned(), "truecolor".to_owned()),
+        // The pane's terminal is twyx; the holder drops the variables of
+        // the terminal that started the daemon.
+        ("TERM_PROGRAM".to_owned(), "twyx".to_owned()),
+        (
+            "TERM_PROGRAM_VERSION".to_owned(),
+            env!("CARGO_PKG_VERSION").to_owned(),
+        ),
     ]);
 
     let spawn = Spawn {
@@ -920,6 +986,7 @@ fn holder(args: HolderArgs) -> Result<()> {
         env,
         cols,
         rows,
+        login,
     };
     let scrollback_lines = scrollback_lines.unwrap_or_else(|| {
         twyx_holder::session::lines(twyx_core::tuning::PANE_SCROLLBACK_BYTES, cols)
@@ -955,4 +1022,27 @@ fn holder(args: HolderArgs) -> Result<()> {
         }
         Ok(engine)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    use super::in_pane_of;
+
+    #[test]
+    fn a_pane_of_the_same_daemon_is_its_own_pane() {
+        let daemon = Path::new("/run/user/1000/twyx/twyx.sock");
+        let socket = Some(OsStr::new("/run/user/1000/twyx/twyx.sock"));
+        assert!(in_pane_of(Some(OsStr::new("4")), socket, daemon));
+        assert!(!in_pane_of(None, socket, daemon));
+        assert!(!in_pane_of(Some(OsStr::new("")), socket, daemon));
+        assert!(!in_pane_of(Some(OsStr::new("4")), None, daemon));
+        assert!(!in_pane_of(
+            Some(OsStr::new("4")),
+            Some(OsStr::new("/tmp/other/twyx/twyx.sock")),
+            daemon
+        ));
+    }
 }

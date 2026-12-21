@@ -54,6 +54,7 @@ impl Pane {
             ],
             cols,
             rows,
+            login: false,
         };
         let config = Config {
             socket: socket.clone(),

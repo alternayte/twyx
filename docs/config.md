@@ -118,6 +118,25 @@ A program on the alternate screen gets that many arrow keys a notch. A program t
 scroll-lines = 5
 ```
 
+## A pane's environment
+
+A pane's process starts with the environment of the daemon, which has the environment of the `twyx` that started it, and these variables over it:
+
+| Variable | Value |
+|---|---|
+| `TERM` | `xterm-256color` |
+| `COLORTERM` | `truecolor` |
+| `TERM_PROGRAM` | `twyx` |
+| `TERM_PROGRAM_VERSION` | the version of twyx, such as `0.3.0` |
+| `TWYX_PANE_ID` | the pane's id |
+| `TWYX_SOCKET` | the daemon's socket |
+
+A program in a pane runs in twyx, not in the terminal that started the daemon, so a pane does not inherit the variables by which a terminal, a multiplexer or an agent CLI names itself: `TERM_SESSION_ID`, `COLORFGBG`, `ITERM_SESSION_ID`, `ITERM_PROFILE`, `LC_TERMINAL`, `LC_TERMINAL_VERSION`, `KITTY_WINDOW_ID`, `KITTY_PID`, `KITTY_PUBLIC_KEY`, `KITTY_LISTEN_ON`, `KITTY_INSTALLATION_DIR`, `VTE_VERSION`, `GNOME_TERMINAL_SCREEN`, `GNOME_TERMINAL_SERVICE`, `TILIX_ID`, `TERMINATOR_UUID`, `WT_SESSION`, `WT_PROFILE_ID`, `TERMINAL_EMULATOR`, `XTERM_VERSION`, `TMUX`, `TMUX_PANE`, `STY`, `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID`, `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_CHILD_SESSION`, `CODEX_THREAD_ID`, and every variable that starts with `GHOSTTY_`, `WEZTERM_`, `ALACRITTY_` or `KONSOLE_`. A recipe pane's `env` can still set any of them.
+
+On macOS, a shell pane starts your shell as a login shell, as Terminal.app, iTerm2 and Ghostty do, so `~/.zprofile` and `~/.bash_profile` run in each pane. On Linux it starts an interactive shell that is not a login shell, as most Linux terminals do.
+
+On Linux with a systemd user manager, the daemon runs as a systemd unit, which starts with the user manager's environment. Of the `twyx` that started it, the daemon keeps `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`, every `LC_` variable, `TZ`, `TMPDIR`, the `XDG_` directories, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `DBUS_SESSION_BUS_ADDRESS`, `BROWSER`, `EDITOR`, `VISUAL`, `PAGER`, `TERMINFO_DIRS`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and the proxy variables, such as `https_proxy`. A proxy URL with a password in it stays out, as the values pass on a command line that other users can read. Set any other variable in your shell's startup file. The daemon keeps these values until it stops, so after you log in again, a new pane still has the `SSH_AUTH_SOCK` of the session that started the daemon; see [Over SSH](ssh.md#the-ssh-agent).
+
 ## `[[check]]`
 
 A check is a command whose result twyx ties to the source it ran on. Your checks in `config.toml` apply to every worktree. A repository can add its own in `.twyx/checks.toml`, with the same table. Repository checks run only after you trust that file as it is; a change to the file asks again. A repository check with the name of one of yours does not show.

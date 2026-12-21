@@ -41,7 +41,7 @@ This puts `twyx` and `twyx-desktop` in `~/.cargo/bin`. Install both from the sam
 
 ## Start
 
-Run `twyx` in your terminal. It starts the daemon when none runs, and it attaches the TUI. In a Git repository it shows that repository's workspace. Elsewhere it shows the workspace you used last.
+Run `twyx` in your terminal. It starts the daemon when none runs, and it attaches the TUI. In a Git repository it shows that repository's workspace. Elsewhere it shows the workspace you used last. Inside a twyx pane, `twyx` alone refuses, as the pane is already in twyx: use the prefix keys there, or a command such as `twyx open <path>`. `twyx --nested` attaches a client inside the pane anyway.
 
 Run `twyx-desktop` to open the desktop app. It attaches to the same daemon, so it shows the same panes. Like `twyx`, it shows the workspace of the repository it starts in.
 
