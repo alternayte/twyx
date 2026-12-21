@@ -365,7 +365,7 @@ fn with_the_setting_on_an_agent_resumes_by_itself_where_it_ran_and_leaves_a_shel
     drop(client);
 
     restart_host(&mut sandbox, pane, &agent);
-    let mut client = sandbox.connect(60, 10);
+    let mut client = sandbox.connect(100, 24);
     // Nobody asks: the agent resumes by itself, in its leaf.
     client.wait_until("a resumed pane in the leaf", |client| {
         !client.panes.contains_key(&pane) && client.panes.len() == 1
@@ -380,7 +380,7 @@ fn with_the_setting_on_an_agent_resumes_by_itself_where_it_ran_and_leaves_a_shel
             .is_some_and(|agent| agent.kind == "fakeagent")
     });
     client.type_text("pwd\r");
-    client.wait_for_text(resumed, &deep);
+    client.wait_for_wrapped(resumed, &deep);
 
     // When the agent ends, a shell takes its place there, its output above.
     client.type_text("quit\r");
@@ -396,7 +396,7 @@ fn with_the_setting_on_an_agent_resumes_by_itself_where_it_ran_and_leaves_a_shel
     assert_eq!(client.panes[&shell].cwd, deep);
     client.wait_for_text(shell, "resumed s-42");
     client.type_text("echo shell-in-$PWD\r");
-    client.wait_for_text(shell, &format!("shell-in-{deep}"));
+    client.wait_for_wrapped(shell, &format!("shell-in-{deep}"));
 }
 
 #[test]

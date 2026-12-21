@@ -104,7 +104,7 @@ fn a_shell_pane_runs_the_configured_shell_with_the_configured_scrollback() {
         Launch::Shell,
         Place::Split(Axis::Row),
     );
-    client.wait_for_text(pane, &format!("first shell, SHELL={first}"));
+    client.wait_for_wrapped(pane, &format!("first shell, SHELL={first}"));
 
     // The pane keeps about a hundred lines, not three thousand.
     let output = sandbox

@@ -466,6 +466,14 @@ impl Client {
         }
     }
 
+    /// Waits for text that may wrap onto the next row, such as a path in
+    /// the temporary directory, which is long on macOS.
+    pub fn wait_for_wrapped(&mut self, pane: u64, needle: &str) {
+        self.wait_until(&format!("{needle:?} in pane {pane}"), |client| {
+            client.text(pane).replace('\n', "").contains(needle)
+        });
+    }
+
     pub fn screen_size(&self, pane: u64) -> (usize, usize) {
         match self.screens.get(&pane) {
             Some(rows) if !rows.is_empty() => (rows[0].len(), rows.len()),
