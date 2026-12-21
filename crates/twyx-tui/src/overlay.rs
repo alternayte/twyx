@@ -156,14 +156,13 @@ impl Overlay {
         }
     }
 
-    /// Pasted text goes into the line, without its line breaks.
+    /// Pasted text goes into the line, as one line.
     pub fn paste(&mut self, text: &str) {
-        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
         match self {
-            Overlay::Picker(picker) => picker.paste(&text),
-            Overlay::Dialog(dialog) => dialog.paste(&text),
+            Overlay::Picker(picker) => picker.paste(text),
+            Overlay::Dialog(dialog) => dialog.paste(text),
             Overlay::Find(finder) => {
-                finder.paste(&text);
+                finder.paste(text);
             }
             Overlay::Inbox { .. } | Overlay::Checks { .. } | Overlay::Keys { .. } => {}
         }
@@ -203,7 +202,7 @@ impl Overlay {
                 Palette {
                     pen: scene.pen,
                     title: picker.scope.title(),
-                    query: &picker.query,
+                    query: picker.query.as_str(),
                     entries: &shown[skip.min(shown.len())..],
                     selected: selected - skip.min(selected),
                 }
@@ -247,7 +246,7 @@ impl Overlay {
                 Palette {
                     pen: scene.pen,
                     title: "find in files",
-                    query: &finder.query,
+                    query: finder.query.as_str(),
                     entries: &entries[skip.min(entries.len())..],
                     selected: selected - skip.min(selected),
                 }
@@ -345,7 +344,7 @@ impl Overlay {
             Overlay::Dialog(Dialog::Prompt { title, text, .. }) => Palette {
                 pen: scene.pen,
                 title,
-                query: text,
+                query: text.as_str(),
                 entries: &[],
                 selected: 0,
             }
@@ -369,7 +368,7 @@ impl Overlay {
                     } else {
                         (" ", "")
                     };
-                    format!("{marker} {label:width$}  {value}{cursor}")
+                    format!("{marker} {label:width$}  {}{cursor}", value.as_str())
                 }));
                 let keys = vec![
                     ("tab".to_owned(), "next".to_owned()),

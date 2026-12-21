@@ -11,6 +11,7 @@ use crate::client::{
     ChecksInfo, FromDaemon, InboxItem, Overview, PaneInfo, RemovalPlan, ToDaemon, WorkspaceInfo,
 };
 use crate::dialog::{Dialog, Purpose};
+use crate::field::Field;
 use crate::lists::{CheckKey, InboxKey};
 use crate::sidebar::{self, Kind, Row, Target};
 
@@ -226,7 +227,7 @@ impl Workspaces {
                 (Some(project), _) if self.git_project(project) => {
                     effect.dialog = Some(Dialog::Prompt {
                         title: "new worktree: branch".to_owned(),
-                        text: String::new(),
+                        text: Field::new(),
                         purpose: Purpose::NewWorktree { project },
                     });
                 }
@@ -235,7 +236,7 @@ impl Workspaces {
             Command::OpenProject => {
                 effect.dialog = Some(Dialog::Prompt {
                     title: "open project".to_owned(),
-                    text: "~/".to_owned(),
+                    text: Field::with("~/"),
                     purpose: Purpose::OpenProject,
                 });
                 effect.leave = true;
@@ -527,14 +528,14 @@ impl Workspaces {
                 effect.dialog = Some(Dialog::Form {
                     title: "new task".to_owned(),
                     fields: vec![
-                        ("name".to_owned(), String::new()),
-                        ("from".to_owned(), String::new()),
+                        ("name".to_owned(), Field::new()),
+                        ("from".to_owned(), Field::new()),
                         (
                             "agents".to_owned(),
-                            default_agent.unwrap_or("shell").to_owned(),
+                            Field::filled(default_agent.unwrap_or("shell")),
                         ),
-                        ("count".to_owned(), "1".to_owned()),
-                        ("prompt".to_owned(), String::new()),
+                        ("count".to_owned(), Field::filled("1")),
+                        ("prompt".to_owned(), Field::new()),
                     ],
                     at: 4,
                     purpose: Purpose::NewTask {
@@ -559,10 +560,13 @@ impl Workspaces {
                 effect.dialog = Some(Dialog::Form {
                     title: "new loop".to_owned(),
                     fields: vec![
-                        ("agent".to_owned(), default_agent.unwrap_or("").to_owned()),
-                        ("cap".to_owned(), String::new()),
-                        ("checks".to_owned(), String::new()),
-                        ("prompt".to_owned(), String::new()),
+                        (
+                            "agent".to_owned(),
+                            Field::filled(default_agent.unwrap_or("")),
+                        ),
+                        ("cap".to_owned(), Field::new()),
+                        ("checks".to_owned(), Field::new()),
+                        ("prompt".to_owned(), Field::new()),
                     ],
                     at: 3,
                     purpose: Purpose::NewLoop {
@@ -587,7 +591,7 @@ impl Workspaces {
             InboxKey::Answer(id) => {
                 effect.dialog = Some(Dialog::Prompt {
                     title: format!("answer for loop {id}"),
-                    text: String::new(),
+                    text: Field::new(),
                     purpose: Purpose::LoopAnswer { id },
                 });
             }
@@ -724,7 +728,7 @@ impl Workspaces {
             .unwrap_or_default();
         Some(Dialog::Prompt {
             title: "rename tab".to_owned(),
-            text: name,
+            text: Field::filled(name),
             purpose: Purpose::RenameTab { tab },
         })
     }
@@ -736,7 +740,7 @@ impl Workspaces {
         let down = !up && minor >= crate::client::COPY_MINOR;
         Dialog::Prompt {
             title: if up { "search up" } else { "search" }.to_owned(),
-            text: String::new(),
+            text: Field::new(),
             purpose: Purpose::CopySearch { down },
         }
     }
@@ -963,6 +967,74 @@ mod tests {
     }
 
     #[test]
+    fn rename_tab_fills_in_the_name_that_typing_replaces() {
+        use twyx_core::keys::{Chord, Key};
+
+        use crate::client::TabInfo;
+        use crate::dialog::Answer;
+        let shown = WorkspaceInfo {
+            workspace: 1,
+            name: String::new(),
+            directory: String::new(),
+            worktree: None,
+            tabs: vec![TabInfo {
+                tab: 7,
+                name: "build logs".to_owned(),
+                layout: twyx_core::layout::Layout::default(),
+                lease: None,
+                cols: 80,
+                rows: 24,
+            }],
+        };
+        let rename = || Workspaces::rename_tab(Some(&shown), Some(7)).unwrap();
+        let typed = |dialog: &mut Dialog, text: &str| {
+            for ch in text.chars() {
+                dialog.key(Chord::plain(Key::Char(ch)));
+            }
+        };
+        let enter = |dialog: &mut Dialog| dialog.key(Chord::plain(Key::Enter));
+        let named = |text: &str| Answer::Prompted {
+            purpose: Purpose::RenameTab { tab: 7 },
+            text: text.to_owned(),
+        };
+
+        let mut dialog = rename();
+        typed(&mut dialog, "tests");
+        assert_eq!(
+            enter(&mut dialog),
+            named("tests"),
+            "typing replaces the name"
+        );
+
+        let mut dialog = rename();
+        dialog.key(Chord::ctrl(Key::Char('w')));
+        typed(&mut dialog, "tests");
+        assert_eq!(enter(&mut dialog), named("build tests"));
+
+        let mut dialog = rename();
+        dialog.key(Chord::plain(Key::Home));
+        typed(&mut dialog, "old ");
+        assert_eq!(enter(&mut dialog), named("old build logs"));
+
+        let mut dialog = rename();
+        dialog.key(Chord::plain(Key::Left));
+        dialog.key(Chord::ctrl(Key::Char('u')));
+        assert_eq!(
+            enter(&mut dialog),
+            named("s"),
+            "ctrl-u deletes to the start"
+        );
+
+        let mut dialog = rename();
+        dialog.key(Chord::plain(Key::Backspace));
+        assert_eq!(
+            enter(&mut dialog),
+            named(""),
+            "backspace clears the name, which gives the tab its pane's title"
+        );
+    }
+
+    #[test]
     fn a_copy_search_goes_down_or_up_and_only_up_for_an_older_daemon() {
         use crate::holder::CopyAction;
         let search = |up: bool, minor: u16| {
@@ -1025,7 +1097,8 @@ mod tests {
         let Some(Dialog::Prompt { text, purpose, .. }) = effect.dialog else {
             panic!("no prompt");
         };
-        assert_eq!(text, "~/");
+        assert_eq!(text.as_str(), "~/");
+        assert!(!text.selected(), "the path goes on from home");
         let home = std::env::var("HOME").unwrap();
         let effect = workspaces.prompted(purpose, "~/code/app/".to_owned());
         assert_eq!(

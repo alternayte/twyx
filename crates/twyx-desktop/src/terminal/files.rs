@@ -252,7 +252,7 @@ impl Terminal {
             None => Some("finding".to_owned()),
             Some(found) => found.error.clone().or_else(|| {
                 if found.hits.is_empty() {
-                    (found.query == finder.query).then(|| "nothing found".to_owned())
+                    (found.query == finder.query.as_str()).then(|| "nothing found".to_owned())
                 } else {
                     found
                         .truncated
@@ -288,7 +288,7 @@ impl Terminal {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .child(finder.query.clone())
+                            .child(finder.query.as_str().to_owned())
                             .child(
                                 div()
                                     .w(px(DESKTOP.rule * 2.0))

@@ -68,7 +68,7 @@ impl Terminal {
                         .flex_row()
                         .gap(px(DESKTOP.unit * 2.0))
                         .child(div().text_color(tones.accent).child("›"))
-                        .child(line(text, true)),
+                        .child(line(text.as_str(), true)),
                 )
                 .child(keys(vec![
                     ("enter".to_owned(), "ok".to_owned()),
@@ -116,7 +116,7 @@ impl Terminal {
                                     .text_color(tones.graphite)
                                     .child(label.clone()),
                             )
-                            .child(line(value, active)),
+                            .child(line(value.as_str(), active)),
                     );
                 }
                 form.child(keys(vec![

@@ -4,6 +4,8 @@
 
 use twyx_core::keys::{Chord, Key};
 
+use crate::field::Field;
+
 /// What a prompt or a confirmation is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Purpose {
@@ -133,14 +135,14 @@ pub enum Dialog {
     /// One line of text, such as a branch name.
     Prompt {
         title: String,
-        text: String,
+        text: Field,
         purpose: Purpose,
     },
-    /// Fields to fill: label and value. Tab and the arrows move, enter
-    /// submits, esc declines.
+    /// Fields to fill: label and value. Tab, up and down move between
+    /// them, enter submits, esc declines.
     Form {
         title: String,
-        fields: Vec<(String, String)>,
+        fields: Vec<(String, Field)>,
         at: usize,
         purpose: Purpose,
     },
@@ -181,31 +183,26 @@ impl Dialog {
             _ => None,
         };
         match self {
-            Dialog::Prompt { text, purpose, .. } => match (chord.key, typed) {
-                (Key::Escape, _) => Answer::Close,
-                (Key::Enter, _) if purpose.takes_empty() || !text.trim().is_empty() => {
+            Dialog::Prompt { text, purpose, .. } => match chord.key {
+                Key::Escape => Answer::Close,
+                Key::Enter if purpose.takes_empty() || !text.as_str().trim().is_empty() => {
                     Answer::Prompted {
                         purpose: purpose.clone(),
                         text: if purpose.trims() {
-                            text.trim().to_owned()
+                            text.as_str().trim().to_owned()
                         } else {
-                            text.clone()
+                            text.as_str().to_owned()
                         },
                     }
                 }
-                (Key::Tab, _) if *purpose == Purpose::OpenProject => {
-                    *text = crate::files::complete_directory(text);
+                Key::Tab if *purpose == Purpose::OpenProject => {
+                    text.set(crate::files::complete_directory(text.as_str()));
                     Answer::Stay
                 }
-                (Key::Backspace, _) => {
-                    text.pop();
+                _ => {
+                    text.key(chord);
                     Answer::Stay
                 }
-                (_, Some(ch)) => {
-                    text.push(ch);
-                    Answer::Stay
-                }
-                _ => Answer::Stay,
             },
             Dialog::Confirm { keys, purpose, .. } => match (chord.key, typed) {
                 (Key::Escape, _) => Answer::Close,
@@ -220,51 +217,46 @@ impl Dialog {
                 at,
                 purpose,
                 ..
-            } => match (chord.key, typed) {
-                (Key::Escape, _) => Answer::Close,
-                (Key::Enter, _) => Answer::Submitted {
+            } => match chord.key {
+                Key::Escape => Answer::Close,
+                Key::Enter => Answer::Submitted {
                     purpose: purpose.clone(),
                     values: fields
                         .iter()
-                        .map(|(_, value)| value.trim().to_owned())
+                        .map(|(_, value)| value.as_str().trim().to_owned())
                         .collect(),
                 },
-                (Key::Tab, _) if chord.shift => {
+                Key::Tab if chord.shift => {
                     *at = (*at + fields.len() - 1) % fields.len().max(1);
                     Answer::Stay
                 }
-                (Key::Tab | Key::Down, _) => {
+                Key::Tab | Key::Down => {
                     *at = (*at + 1) % fields.len().max(1);
                     Answer::Stay
                 }
-                (Key::Up, _) => {
+                Key::Up => {
                     *at = (*at + fields.len() - 1) % fields.len().max(1);
                     Answer::Stay
                 }
-                (Key::Backspace, _) => {
+                _ => {
                     if let Some((_, value)) = fields.get_mut(*at) {
-                        value.pop();
+                        value.key(chord);
                     }
                     Answer::Stay
                 }
-                (_, Some(ch)) => {
-                    if let Some((_, value)) = fields.get_mut(*at) {
-                        value.push(ch);
-                    }
-                    Answer::Stay
-                }
-                _ => Answer::Stay,
             },
         }
     }
 
-    /// Pasted text goes where typing would.
+    /// Pasted text goes where typing would, as one line.
     pub fn paste(&mut self, pasted: &str) {
         match self {
-            Dialog::Prompt { text, .. } => text.push_str(pasted),
+            Dialog::Prompt { text, .. } => {
+                text.paste(pasted);
+            }
             Dialog::Form { fields, at, .. } => {
                 if let Some((_, value)) = fields.get_mut(*at) {
-                    value.push_str(pasted);
+                    value.paste(pasted);
                 }
             }
             Dialog::Confirm { .. } => {}
@@ -277,6 +269,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn each_form_field_is_a_text_field_and_a_value_filled_in_is_replaced() {
+        let mut form = Dialog::Form {
+            title: String::new(),
+            fields: vec![
+                ("name".to_owned(), Field::new()),
+                ("count".to_owned(), Field::filled("1")),
+            ],
+            at: 0,
+            purpose: Purpose::NewTask { workspace: 1 },
+        };
+        let typed = |form: &mut Dialog, text: &str| {
+            for ch in text.chars() {
+                form.key(Chord::plain(Key::Char(ch)));
+            }
+        };
+        typed(&mut form, "fix it");
+        form.key(Chord::ctrl(Key::Char('w')));
+        typed(&mut form, "bug");
+        form.key(Chord::ctrl(Key::Char('a')));
+        form.key(Chord::ctrl(Key::Char('d')));
+        typed(&mut form, "F");
+        form.key(Chord::plain(Key::Tab));
+        typed(&mut form, "3");
+        form.key(Chord::plain(Key::Up));
+        form.key(Chord::plain(Key::End));
+        form.paste("\tnow\n");
+        assert_eq!(
+            form.key(Chord::plain(Key::Enter)),
+            Answer::Submitted {
+                purpose: Purpose::NewTask { workspace: 1 },
+                values: vec!["Fix bug now".to_owned(), "3".to_owned()],
+            }
+        );
+    }
+
+    #[test]
     fn tab_in_the_open_project_prompt_completes_directories() {
         let root = std::env::temp_dir().join(format!("twyx-complete-{}", std::process::id()));
         for directory in ["alpha", "alpine", "beta", ".hidden"] {
@@ -287,14 +315,14 @@ mod tests {
         let tab = |text: &str| {
             let mut dialog = Dialog::Prompt {
                 title: String::new(),
-                text: text.to_owned(),
+                text: Field::with(text),
                 purpose: Purpose::OpenProject,
             };
             assert_eq!(dialog.key(Chord::plain(Key::Tab)), Answer::Stay);
             let Dialog::Prompt { text, .. } = dialog else {
                 unreachable!()
             };
-            text
+            text.as_str().to_owned()
         };
         assert_eq!(
             tab(&format!("{root}/b")),

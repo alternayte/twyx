@@ -763,14 +763,12 @@ impl Terminal {
                 && let Some(text) = item.text()
             {
                 if let Some(picker) = self.picker.as_mut() {
-                    picker.paste(&text.replace(['\n', '\r'], ""));
+                    picker.paste(&text);
                     cx.notify();
                     return;
                 }
                 if let Some(finder) = self.finder.as_mut() {
-                    if let twyx_protocol::files::FindKey::Send(request) =
-                        finder.paste(&text.replace(['\n', '\r'], ""))
-                    {
+                    if let twyx_protocol::files::FindKey::Send(request) = finder.paste(&text) {
                         self.request(request);
                     }
                     cx.notify();
@@ -779,7 +777,6 @@ impl Terminal {
                 let mut shared = self.shared();
                 match shared.dialog.as_mut() {
                     Some(dialog) => {
-                        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
                         dialog.paste(&text);
                         cx.notify();
                     }

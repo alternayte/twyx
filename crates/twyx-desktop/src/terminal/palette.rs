@@ -120,7 +120,7 @@ impl Terminal {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .child(picker.query.clone())
+                            .child(picker.query.as_str().to_owned())
                             .child(
                                 div()
                                     .w(px(DESKTOP.rule * 2.0))
