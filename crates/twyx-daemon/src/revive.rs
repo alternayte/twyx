@@ -145,11 +145,44 @@ impl Daemon {
             .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".to_owned()))
     }
 
-    /// A pane's shell reported its directory with OSC 7.
+    /// A pane's shell reported its directory with OSC 7. A directory on
+    /// another machine, as from a shell over SSH, means nothing here.
     pub(crate) fn working_directory(&mut self, pane: PaneId, url: &str) {
-        if let Some(directory) = file_url_path(url) {
-            self.seen_in(pane, directory);
+        let Some((host, directory)) = file_url(url) else {
+            return;
+        };
+        if !this_machine(host) {
+            return;
         }
+        if let Some(entry) = self.panes.get_mut(&pane) {
+            entry.agent.reported_directory = Some(directory.clone());
+        }
+        self.seen_in(pane, directory);
+    }
+
+    /// The directory a pane is in now, where a pane started beside it
+    /// starts: the one its foreground process last reported with OSC 7,
+    /// else the one the system reports for that process, else the one it
+    /// was last seen in, else the one it started in. Only a directory that
+    /// exists counts.
+    pub(crate) fn current_directory(&self, pane: PaneId) -> String {
+        let Some(entry) = self.panes.get(&pane) else {
+            return String::new();
+        };
+        let running = entry.state == PaneState::Running;
+        let reported = running
+            .then(|| entry.agent.reported_directory.clone())
+            .flatten();
+        let foreground = running
+            .then(|| entry.agent.foreground())
+            .flatten()
+            .and_then(|(pid, _)| directory_of(pid));
+        reported
+            .into_iter()
+            .chain(foreground)
+            .chain(entry.last_cwd.clone())
+            .find(|directory| Path::new(directory).is_dir())
+            .unwrap_or_else(|| entry.cwd.clone())
     }
 
     /// Reads where the foreground process of each shell pane is, where the
@@ -234,10 +267,30 @@ fn directory_of(_pid: u32) -> Option<String> {
     None
 }
 
-/// The path of a `file://host/path` URL, with its escapes decoded.
-fn file_url_path(url: &str) -> Option<String> {
+/// Whether a `file://` URL's host names this machine: no host,
+/// `localhost`, or this machine's name, with or without its domain.
+fn this_machine(host: &str) -> bool {
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let short = |name: &str| {
+        name.split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
+    let uname = rustix::system::uname();
+    let ours = uname.nodename().to_string_lossy();
+    short(host) == short(&ours)
+}
+
+/// The host and path of a `file://host/path` URL, the path with its
+/// escapes decoded.
+fn file_url(url: &str) -> Option<(&str, String)> {
     let rest = url.strip_prefix("file://")?;
-    let path = &rest[rest.find('/')?..];
+    let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    let path = &rest[slash..];
     let bytes = path.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -257,7 +310,7 @@ fn file_url_path(url: &str) -> Option<String> {
             }
         }
     }
-    String::from_utf8(decoded).ok()
+    Some((host, String::from_utf8(decoded).ok()?))
 }
 
 #[cfg(test)]
@@ -265,14 +318,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_file_url_gives_its_decoded_path_without_the_host() {
+    fn a_file_url_gives_its_host_and_decoded_path() {
         assert_eq!(
-            file_url_path("file://laptop/home/n/my%20src").as_deref(),
-            Some("/home/n/my src")
+            file_url("file://laptop/home/n/my%20src"),
+            Some(("laptop", "/home/n/my src".to_owned()))
         );
-        assert_eq!(file_url_path("file:///tmp").as_deref(), Some("/tmp"));
-        assert_eq!(file_url_path("file://host/a%2"), Some("/a%2".to_owned()));
-        assert_eq!(file_url_path("http://host/tmp"), None);
-        assert_eq!(file_url_path("file://host"), None);
+        assert_eq!(file_url("file:///tmp"), Some(("", "/tmp".to_owned())));
+        assert_eq!(
+            file_url("file://host/a%2"),
+            Some(("host", "/a%2".to_owned()))
+        );
+        assert_eq!(file_url("http://host/tmp"), None);
+        assert_eq!(file_url("file://host"), None);
+    }
+
+    #[test]
+    fn only_a_url_of_this_machine_is_a_directory_here() {
+        let uname = rustix::system::uname();
+        let ours = uname.nodename().to_string_lossy().into_owned();
+        assert!(this_machine(""));
+        assert!(this_machine("localhost"));
+        assert!(this_machine(&ours));
+        assert!(this_machine(&ours.to_ascii_uppercase()));
+        assert!(this_machine(&format!("{ours}.example.org")));
+        assert!(!this_machine("twyx-test-elsewhere"));
     }
 }

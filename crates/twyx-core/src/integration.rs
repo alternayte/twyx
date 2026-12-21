@@ -20,7 +20,10 @@ pub const VERSION: u32 = 2;
 
 const MARK: &str = "twyx integration ";
 
-/// Claude Code's hook events and what each reports.
+/// Claude Code's hook events and what each reports. `twyx notify` reads the
+/// hook's event from its stdin and takes a post-tool `working` as
+/// `tool-finished`, which only an approval turns into working; the hooks of
+/// integration version 2 say `working` and work as they are.
 const CLAUDE_EVENTS: &[(&str, &str)] = &[
     ("SessionStart", "session"),
     ("UserPromptSubmit", "working"),

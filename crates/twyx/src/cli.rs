@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use twyx_core::agent::AgentKinds;
 use twyx_core::pane::PaneId;
 use twyx_core::paths::Paths;
 use twyx_core::theme::Variant;
@@ -247,6 +248,8 @@ enum NotifyEvent {
     Error,
     /// Only the session reference.
     Session,
+    /// A tool ran: working, if the agent waited for an approval.
+    ToolFinished,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -322,20 +325,26 @@ enum DaemonCommand {
 
 #[derive(Debug, Subcommand)]
 enum PaneCommand {
-    /// Start a pane.
+    /// Start a pane. Run inside a pane, it goes beside that pane, in its
+    /// tab; elsewhere, beside the focused pane of the tab the user last
+    /// looked at.
     New {
         /// Directory the command starts in.
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Where the pane goes, next to the tab's focused pane.
+        /// Where the pane goes, next to the pane it goes beside.
         #[arg(long, value_enum, default_value_t = PanePlace::Right)]
         place: PanePlace,
+        /// The pane it goes beside, in that pane's tab. No client changes
+        /// tab or focus for it. Inside a pane, the default is that pane.
+        #[arg(long, value_name = "PANE")]
+        beside: Option<u64>,
         /// Keep no history of this pane on disk.
         #[arg(long)]
         no_history: bool,
-        /// The command and its arguments. The login shell when empty.
         #[arg(long)]
         json: bool,
+        /// The command and its arguments. The login shell when empty.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
@@ -427,9 +436,18 @@ pub fn run() -> Result<()> {
             session,
             session_from_stdin,
         } => {
-            let session = match session_from_stdin {
+            let (session, hook) = match session_from_stdin {
                 Some(field) => from_stdin(&field)?,
-                None => session,
+                None => (session, None),
+            };
+            // Claude Code's post-tool hooks of integration version 2 and
+            // earlier report `working`; the hook's own event says what it
+            // means.
+            let event = match (event, hook.as_deref()) {
+                (NotifyEvent::Working, Some("PostToolUse" | "PostToolUseFailure")) => {
+                    NotifyEvent::ToolFinished
+                }
+                (event, _) => event,
             };
             notify(event, agent, session)
         }
@@ -750,6 +768,7 @@ fn pane(command: PaneCommand) -> Result<()> {
         PaneCommand::New {
             cwd,
             place,
+            beside,
             no_history,
             json,
             argv,
@@ -757,6 +776,13 @@ fn pane(command: PaneCommand) -> Result<()> {
             let cwd = match cwd {
                 Some(cwd) => cwd,
                 None => std::env::current_dir().context("current directory")?,
+            };
+            let beside = match beside {
+                Some(_) if connection.welcome.minor < 1 => bail!(
+                    "this daemon is too old for --beside; `twyx daemon stop` ends it and the next command starts the new one"
+                ),
+                Some(pane) => Some(pane),
+                None => calling_pane(&mut connection)?,
             };
             let info: PaneInfo = connection.call(
                 "pane.new",
@@ -771,6 +797,7 @@ fn pane(command: PaneCommand) -> Result<()> {
                         PanePlace::Tab => api::PanePlace::Tab,
                     },
                     history: !no_history,
+                    beside,
                 },
             )?;
             if json {
@@ -829,6 +856,25 @@ fn pane(command: PaneCommand) -> Result<()> {
     }
 }
 
+/// The pane this command runs in, when this daemon has it and can place a
+/// new pane beside it.
+fn calling_pane(connection: &mut Connection) -> Result<Option<u64>> {
+    let Some(pane) = std::env::var("TWYX_PANE_ID")
+        .ok()
+        .and_then(|pane| pane.parse::<PaneId>().ok())
+    else {
+        return Ok(None);
+    };
+    if connection.welcome.minor < 1 {
+        return Ok(None);
+    }
+    let panes: Vec<PaneInfo> = connection.call("pane.list", &Value::Null)?;
+    Ok(panes
+        .iter()
+        .any(|info| info.pane == pane.raw())
+        .then_some(pane.raw()))
+}
+
 /// Sends an integration's event to the daemon of the pane this runs in. It
 /// never starts or replaces a daemon: a hook must not.
 fn notify(event: NotifyEvent, agent: Option<String>, session: Option<String>) -> Result<()> {
@@ -837,8 +883,9 @@ fn notify(event: NotifyEvent, agent: Option<String>, session: Option<String>) ->
     let pane: PaneId = pane.parse().context("TWYX_PANE_ID")?;
     let socket =
         std::env::var_os("TWYX_SOCKET").context("not in a twyx pane: TWYX_SOCKET is not set")?;
+    let agents = Paths::discover()?.config.join("agents");
     if let Some(kind) = &agent {
-        let known = twyx_core::agent::names_in(&Paths::discover()?.config.join("agents"));
+        let known = twyx_core::agent::names_in(&agents);
         if !known.contains(kind) {
             bail!(
                 "{kind:?} is not an agent kind; the kinds are {}",
@@ -846,6 +893,18 @@ fn notify(event: NotifyEvent, agent: Option<String>, session: Option<String>) ->
             );
         }
     }
+    // An agent that the pane's agent started, such as `claude -p` run as
+    // a tool, inherits the pane's variables and runs its hooks too. Its
+    // reports are not the pane's agent's: they would replace its session
+    // and its state.
+    let kinds = AgentKinds::load(&agents).unwrap_or_else(|_| AgentKinds::built_in());
+    if let Some(chain) = twyx_holder::process::up_to_holder(std::process::id(), &pane.to_string())
+        && kinds.nested(&chain)
+    {
+        eprintln!("twyx: not reported: an agent that pane {pane}'s agent started runs this");
+        return Ok(());
+    }
+    let mut connection = api::Client::connect(std::path::Path::new(&socket))?;
     let event = match event {
         NotifyEvent::Working => AgentEvent::Working,
         NotifyEvent::AwaitingApproval => AgentEvent::AwaitingApproval,
@@ -853,8 +912,10 @@ fn notify(event: NotifyEvent, agent: Option<String>, session: Option<String>) ->
         NotifyEvent::TurnFinished => AgentEvent::TurnFinished,
         NotifyEvent::Error => AgentEvent::Error,
         NotifyEvent::Session => AgentEvent::Session,
+        NotifyEvent::ToolFinished if connection.welcome.minor >= 1 => AgentEvent::ToolFinished,
+        // A daemon before API minor 1 knows only working.
+        NotifyEvent::ToolFinished => AgentEvent::Working,
     };
-    let mut connection = api::Client::connect(std::path::Path::new(&socket))?;
     connection.call(
         "notify",
         &api::Notify {
@@ -900,15 +961,19 @@ fn inbox(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// A string field of the JSON object on stdin.
-fn from_stdin(field: &str) -> Result<Option<String>> {
+/// A string field of the JSON object on stdin, and the hook event it is
+/// for, when a Claude Code hook names it.
+fn from_stdin(field: &str) -> Result<(Option<String>, Option<String>)> {
     let value: Value =
         serde_json::from_reader(std::io::stdin().lock()).context("read JSON from stdin")?;
-    Ok(value
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|reference| !reference.is_empty())
-        .map(str::to_owned))
+    let text = |field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    Ok((text(field), text("hook_event_name")))
 }
 
 fn agent(agent: Option<&AgentInfo>) -> String {

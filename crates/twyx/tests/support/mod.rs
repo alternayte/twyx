@@ -151,6 +151,8 @@ pub struct Client {
     pub panes: HashMap<u64, PaneInfo>,
     pub workspace: Option<WorkspaceInfo>,
     pub tab: Option<u64>,
+    /// The focused leaf, as the last focus message said.
+    pub leaf: Option<twyx_core::layout::LeafId>,
     /// The inbox, once the daemon sent it.
     pub inbox: Vec<twyx_protocol::client::InboxItem>,
     /// The notifications the daemon sent this client: body and sound.
@@ -199,6 +201,7 @@ impl Client {
             panes: HashMap::new(),
             workspace: None,
             tab: None,
+            leaf: None,
             inbox: Vec::new(),
             notices: Vec::new(),
         };
@@ -292,7 +295,10 @@ impl Client {
                 }
             }
             FromDaemon::Workspace(workspace) => self.workspace = Some(workspace.clone()),
-            FromDaemon::Focus { tab, .. } => self.tab = *tab,
+            FromDaemon::Focus { tab, leaf } => {
+                self.tab = *tab;
+                self.leaf = *leaf;
+            }
             FromDaemon::Pane(info) => {
                 self.panes.insert(info.pane, info.clone());
             }

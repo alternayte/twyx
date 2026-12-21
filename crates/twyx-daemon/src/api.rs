@@ -459,17 +459,29 @@ impl Session {
             "pane.new" => {
                 let asked: api::NewPane = params(value)?;
                 let known: Vec<u64> = self.panes.keys().copied().collect();
-                Start::Send(
-                    vec![ToDaemon::NewPane {
-                        launch: if asked.argv.is_empty() {
-                            Launch::Shell
-                        } else {
-                            Launch::Command(asked.argv)
-                        },
-                        cwd: asked.cwd,
-                        place: asked.place.place(),
+                let launch = if asked.argv.is_empty() {
+                    Launch::Shell
+                } else {
+                    Launch::Command(asked.argv)
+                };
+                let place = asked.place.place();
+                let request = match asked.beside {
+                    Some(pane) => ToDaemon::NewPaneBeside {
+                        pane,
+                        launch,
+                        cwd: Some(asked.cwd).filter(|cwd| !cwd.is_empty()),
+                        place,
                         history: asked.history,
-                    }],
+                    },
+                    None => ToDaemon::NewPane {
+                        launch,
+                        cwd: asked.cwd,
+                        place,
+                        history: asked.history,
+                    },
+                };
+                Start::Send(
+                    vec![request],
                     reply(move |message| match message {
                         FromDaemon::Pane(info) if !known.contains(&info.pane) => Some(info.clone()),
                         _ => None,

@@ -11,7 +11,7 @@ use crate::holder::CopyAction;
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 3;
-pub const MINOR: u16 = 18;
+pub const MINOR: u16 = 19;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -89,6 +89,11 @@ pub enum AgentEvent {
     Error,
     /// Only the native session reference, with no change of state.
     Session,
+    /// A tool ran, as a post-tool hook says. It means an approval the
+    /// agent waited for was granted, so it moves only a pane awaiting
+    /// approval to working; a late one, such as from a subagent or after
+    /// the turn ended, changes nothing. Since minor 19.
+    ToolFinished,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -952,6 +957,20 @@ pub enum ToDaemon {
         pane: u64,
         event: InputEvent,
     },
+    /// A new pane placed by `place` beside pane `pane`, in that pane's tab
+    /// and workspace, rather than at the client's focus. Without `cwd` it
+    /// starts in the directory `pane` is in now: the one its foreground
+    /// process last reported with OSC 7, else the one the system reports
+    /// for that process, else the one `pane` started in. A client that
+    /// shows `pane`'s tab moves its focus to the new pane, and to a new
+    /// tab; no other client changes tab. Since minor 19.
+    NewPaneBeside {
+        pane: u64,
+        launch: Launch,
+        cwd: Option<String>,
+        place: Place,
+        history: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1222,14 +1241,25 @@ pub struct CheckRun {
 }
 
 /// The request a keymap command makes of the daemon, for a client whose
-/// focused pane is `focused`. `None` for a command the client handles alone.
-pub fn request(command: Command, focused: Option<&PaneInfo>) -> Option<ToDaemon> {
-    let cwd = || focused.map(|pane| pane.cwd.clone()).unwrap_or_default();
-    let new_pane = |place| ToDaemon::NewPane {
-        launch: Launch::Shell,
-        cwd: cwd(),
-        place,
-        history: true,
+/// focused pane is `focused`, of a daemon that speaks client protocol
+/// minor `minor`. `None` for a command the client handles alone.
+pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Option<ToDaemon> {
+    // A new pane starts where the focused pane's shell is now; a daemon
+    // before minor 19 knows only where it started.
+    let new_pane = |place| match focused {
+        Some(pane) if minor >= 19 => ToDaemon::NewPaneBeside {
+            pane: pane.pane,
+            launch: Launch::Shell,
+            cwd: None,
+            place,
+            history: true,
+        },
+        _ => ToDaemon::NewPane {
+            launch: Launch::Shell,
+            cwd: focused.map(|pane| pane.cwd.clone()).unwrap_or_default(),
+            place,
+            history: true,
+        },
     };
     Some(match command {
         Command::SplitRight => new_pane(Place::Split(Axis::Row)),
@@ -1289,4 +1319,58 @@ pub fn request(command: Command, focused: Option<&PaneInfo>) -> Option<ToDaemon>
             return None;
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell_in(cwd: &str) -> PaneInfo {
+        PaneInfo {
+            pane: 7,
+            cols: 80,
+            rows: 24,
+            state: PaneState::Running,
+            launch: Launch::Shell,
+            cwd: cwd.to_owned(),
+            title: String::new(),
+            agent: None,
+            resume: None,
+        }
+    }
+
+    #[test]
+    fn a_new_pane_goes_beside_the_focused_pane_where_the_daemon_knows_how() {
+        let focused = shell_in("/src");
+        assert_eq!(
+            request(Command::SplitRight, Some(&focused), 19),
+            Some(ToDaemon::NewPaneBeside {
+                pane: 7,
+                launch: Launch::Shell,
+                cwd: None,
+                place: Place::Split(Axis::Row),
+                history: true,
+            })
+        );
+        // A daemon before minor 19 knows only where the pane started.
+        assert_eq!(
+            request(Command::NewTab, Some(&focused), 18),
+            Some(ToDaemon::NewPane {
+                launch: Launch::Shell,
+                cwd: "/src".to_owned(),
+                place: Place::NewTab,
+                history: true,
+            })
+        );
+        // With no pane focused, the daemon picks the workspace's directory.
+        assert_eq!(
+            request(Command::NewFloating, None, 19),
+            Some(ToDaemon::NewPane {
+                launch: Launch::Shell,
+                cwd: String::new(),
+                place: Place::Floating,
+                history: true,
+            })
+        );
+    }
 }
