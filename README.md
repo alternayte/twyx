@@ -41,7 +41,7 @@ This puts `twyx` and `twyx-desktop` in `~/.cargo/bin`. Install both from the sam
 
 ## Start
 
-Run `twyx` in your terminal. It starts the daemon when none runs, and it attaches the TUI. In a Git repository it shows that repository's workspace. Elsewhere it shows the workspace you used last.
+Run `twyx` in your terminal. It starts the daemon when none runs, and it attaches the TUI. In a Git repository it shows that repository's workspace. Elsewhere it shows the workspace you used last. Inside a twyx pane, `twyx` alone refuses, as the pane is already in twyx: use the prefix keys there, or a command such as `twyx open <path>`. `twyx --nested` attaches a client inside the pane anyway.
 
 Run `twyx-desktop` to open the desktop app. It attaches to the same daemon, so it shows the same panes. Like `twyx`, it shows the workspace of the repository it starts in.
 
@@ -80,6 +80,7 @@ twyx knows Claude Code, Codex, Cursor CLI, OpenCode and Pi. It reads each agent'
 - `twyx task new --agent claude --prompt "..."` makes a worktree on a new branch and starts the agent there with the prompt. `ctrl-g w t` does the same from the TUI.
 - `ctrl-g i` opens the inbox: the agents that need you, finished turns, failed panes and check results. `twyx inbox` lists it.
 - twyx notifies you through your terminal when an agent needs you, except for a pane you can see.
+- An agent that a pane's agent starts as a tool, such as `claude -p` or `codex exec`, reports nothing for the pane: the pane keeps its own agent's state and session.
 
 ![The inbox over a workspace: a failed check, a passed check, an agent that needs approval and an idle agent](docs/images/inbox.png)
 
@@ -112,7 +113,7 @@ Install twyx on the remote host and run `twyx` there. [docs/ssh.md](docs/ssh.md)
 - `twyx doctor` prints what your terminal supports.
 - `twyx daemon status` tells you if the daemon runs, and where its log is.
 - `twyx daemon log` prints the end of the daemon's log, and `twyx daemon log --pane ID` the log of one pane's holder. The logs are in `~/.local/state/twyx/logs`; each is moved aside to a `.1` file past 2 MiB.
-- `twyx daemon stop` stops the daemon. The panes keep running, and the next `twyx` starts a new daemon.
+- `twyx daemon stop` stops the daemon and returns once it has exited. The panes keep running, and the next `twyx` starts a new daemon.
 - The daemon keeps its database and pane history in `~/.local/state/twyx`.
 - Only one daemon runs at a time. When several terminal tabs start `twyx` at once, as after a reboot, they all attach to the same daemon.
 

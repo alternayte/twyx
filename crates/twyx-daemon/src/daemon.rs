@@ -211,6 +211,8 @@ pub struct Daemon {
     pub(crate) busy: crate::adoption::Busy,
     /// Ticks since the daemon started.
     pub(crate) ticks: u64,
+    /// Files to open in a Neovim that is still starting, by its pane.
+    pub(crate) pending_edits: BTreeMap<PaneId, crate::files::PendingEdit>,
     /// When each leaf last had its lost shell started again.
     pub(crate) revived: crate::revive::Revived,
     /// Shells whose holder vanished, and when each starts again.
@@ -286,6 +288,7 @@ pub fn run(paths: Paths) -> Result<()> {
         loops: BTreeMap::new(),
         busy: crate::adoption::Busy::default(),
         ticks: 0,
+        pending_edits: BTreeMap::new(),
         revived: BTreeMap::new(),
         revive_due: BTreeMap::new(),
         focused: std::collections::BTreeSet::new(),
@@ -347,10 +350,19 @@ fn lock(path: &Path) -> Result<Option<std::fs::File>> {
         .mode(0o600)
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
-    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {}
-        Err(rustix::io::Errno::WOULDBLOCK) => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("lock {}", path.display())),
+    // `twyx daemon stop` takes the lock for a moment to see that the last
+    // daemon let it go; a daemon starting just then tries again.
+    let mut tries = 0;
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::WOULDBLOCK) if tries < 10 => {
+                tries += 1;
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("lock {}", path.display())),
+        }
     }
     let _ = file
         .set_len(0)
@@ -657,6 +669,7 @@ impl Daemon {
                     self.kill_overdue();
                     self.revive_due_shells();
                     self.look_for_directories();
+                    self.retry_edits();
                     self.ticks += 1;
                     if self.ticks.is_multiple_of(60) {
                         crate::logs::trim(&self.paths.daemon_log());
@@ -977,6 +990,13 @@ impl Daemon {
                 place,
                 history,
             } => self.new_pane(id, launch, cwd, place, history),
+            ToDaemon::NewPaneBeside {
+                pane,
+                launch,
+                cwd,
+                place,
+                history,
+            } => self.new_pane_beside(id, PaneId::from_raw(pane), launch, cwd, place, history),
             ToDaemon::PurgeHistory => {
                 // Running holders write a new history from their next
                 // checkpoint.
@@ -1540,7 +1560,12 @@ impl Daemon {
                 self.terminal(pane, Terminal::Attention);
             }
             Signal::PromptMark(mark) => self.terminal(pane, Terminal::Mark(mark)),
-            Signal::Foreground { pid, name } => self.foreground(pane, pid, &name),
+            Signal::Foreground { pid, name } => {
+                self.foreground(pane, pid, &name);
+                if self.pending_edits.contains_key(&pane) {
+                    self.retry_edits();
+                }
+            }
             Signal::Screen(found) => self.screen(pane, found),
             Signal::WorkingDirectory(url) => self.working_directory(pane, &url),
             Signal::Link(_) => {}
@@ -1754,19 +1779,49 @@ pub(crate) fn area_cells((cols, rows): (u16, u16)) -> Cells {
     }
 }
 
+/// Runs `work` on a thread of its own named `name`. When no thread can
+/// start, as when the process is out of threads or memory, the work runs
+/// here instead, late but not lost, and the daemon's loop goes on.
+pub(crate) fn run_aside(name: &str, work: impl FnOnce() + Send + 'static) {
+    run_aside_on(thread::Builder::new().name(name.to_owned()), name, work);
+}
+
+fn run_aside_on(builder: thread::Builder, name: &str, work: impl FnOnce() + Send + 'static) {
+    use std::sync::{Arc, Mutex, PoisonError};
+    let slot = Arc::new(Mutex::new(Some(work)));
+    let theirs = Arc::clone(&slot);
+    let started = builder.spawn(move || {
+        let work = theirs.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(work) = work {
+            work();
+        }
+    });
+    if let Err(error) = started {
+        eprintln!(
+            "twyx daemon: start a thread for {name}, so it runs on the daemon's own: {error}"
+        );
+        let work = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(work) = work {
+            work();
+        }
+    }
+}
+
 fn spawn_acceptor(listener: UnixListener, events: Sender<Event>) -> Result<()> {
     thread::Builder::new()
         .name("twyx-daemon-accept".to_owned())
         .spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else {
-                    continue;
-                };
-                let events = events.clone();
-                // Each client needs its own reader, or a quiet client blocks
-                // every other one.
-                thread::spawn(move || serve_client(stream, events));
-            }
+            // Each client needs its own reader, or a quiet client blocks
+            // every other one. A client whose thread cannot start is
+            // dropped, and the daemon goes on accepting the next.
+            peer::serve_each(
+                &listener,
+                "twyx-daemon-client",
+                "twyx daemon",
+                move |stream| {
+                    serve_client(stream, events.clone());
+                },
+            );
         })
         .context("start the daemon acceptor")?;
     Ok(())
@@ -1837,4 +1892,32 @@ fn serve_client(stream: UnixStream, events: Sender<Event>) {
         }
     }
     let _ = events.send(Event::ClientGone { client });
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn work_whose_thread_cannot_start_runs_here_and_is_not_lost() {
+        let (done, ran) = mpsc::channel();
+        let here = thread::current().id();
+        // No thread can start with a stack larger than the address space.
+        let builder = thread::Builder::new().stack_size(1 << 60);
+        run_aside_on(builder, "test", move || {
+            let _ = done.send(thread::current().id());
+        });
+        assert_eq!(ran.try_recv(), Ok(here));
+
+        let (done, ran) = mpsc::channel();
+        run_aside("test", move || {
+            let _ = done.send(thread::current().id());
+        });
+        let there = ran
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the work ran");
+        assert_ne!(there, here);
+    }
 }

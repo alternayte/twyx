@@ -72,17 +72,7 @@ impl Daemon {
             .projects
             .get(&entry.project)
             .and_then(|project| project.base_branch.clone());
-        let events = self.events.clone();
-        let queue = self.review_queues.entry(worktree).or_insert_with(|| {
-            let (queue, jobs) = mpsc::channel::<Job>();
-            std::thread::spawn(move || {
-                for job in jobs {
-                    let _ = events.send(Event::Git(job()));
-                }
-            });
-            queue
-        });
-        let _ = queue.send(Box::new(move || {
+        let job: Job = Box::new(move || {
             let (failed, shipped) = match change {
                 Some(change) => apply(&path, &name, base_branch.as_deref(), worktree, change),
                 None => (None, None),
@@ -105,7 +95,36 @@ impl Daemon {
                 review,
                 shipped,
             }
-        }));
+        });
+        // One worktree's reviews run in order, on a thread of their own.
+        if !self.review_queues.contains_key(&worktree) {
+            let (queue, jobs) = mpsc::channel::<Job>();
+            let events = self.events.clone();
+            let started = std::thread::Builder::new()
+                .name("twyx-daemon-review".to_owned())
+                .spawn(move || {
+                    for job in jobs {
+                        let _ = events.send(Event::Git(job()));
+                    }
+                });
+            match started {
+                Ok(_) => {
+                    self.review_queues.insert(worktree, queue);
+                }
+                // Without a thread this review runs here; the next one
+                // tries to start the thread again.
+                Err(error) => {
+                    eprintln!(
+                        "twyx daemon: start a thread for the review of worktree {worktree}, so it runs on the daemon's own: {error}"
+                    );
+                    let _ = self.events.send(Event::Git(job()));
+                    return;
+                }
+            }
+        }
+        if let Some(queue) = self.review_queues.get(&worktree) {
+            let _ = queue.send(job);
+        }
     }
 }
 

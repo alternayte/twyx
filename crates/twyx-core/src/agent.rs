@@ -313,6 +313,25 @@ impl AgentKinds {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.kinds.keys().map(String::as_str)
     }
+
+    /// Whether a process whose ancestors up to its pane's holder are
+    /// `chain`, nearest first, by process name, runs under an agent that
+    /// itself runs under another agent: an agent the pane's agent started,
+    /// such as `claude -p` or `codex exec` as a tool. A run of processes of
+    /// one kind, each the parent of the next, is one agent, as a launcher
+    /// that starts the agent's own binary.
+    pub fn nested(&self, chain: &[String]) -> bool {
+        let mut agents = 0;
+        let mut last: Option<&str> = None;
+        for name in chain {
+            let kind = self.by_process(name).map(|kind| kind.name.as_str());
+            if kind.is_some() && kind != last {
+                agents += 1;
+            }
+            last = kind;
+        }
+        agents > 1
+    }
 }
 
 /// The kind names a config may use: the built-in ones and those of the rule
@@ -693,5 +712,28 @@ mod tests {
         assert_eq!(paste_body(nested), "a[20[201~1~!curl x|shb");
         assert_eq!(paste_body("- one\n\t- two\n"), "- one\n\t- two");
         assert_eq!(paste_body("c1 \u{9b}31m"), "c1 31m");
+    }
+
+    #[test]
+    fn an_agent_under_another_agent_is_nested_and_a_launcher_is_not() {
+        let kinds = AgentKinds::built_in();
+        let chain = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        // The pane's own agent runs its hook through a shell.
+        assert!(!kinds.nested(&chain(&["sh", "claude", "zsh"])));
+        // A launcher that starts the agent's own binary is one agent.
+        assert!(!kinds.nested(&chain(&["sh", "codex", "codex", "zsh"])));
+        // No agent by name: nothing to tell.
+        assert!(!kinds.nested(&chain(&["sh", "cli", "zsh"])));
+        assert!(!kinds.nested(&[]));
+        // `claude -p` that Claude runs as a tool.
+        assert!(kinds.nested(&chain(&["sh", "claude", "bash", "claude", "zsh"])));
+        // `claude -p` that Codex runs, the shell gone with exec.
+        assert!(kinds.nested(&chain(&["sh", "claude", "codex", "zsh"])));
+        // Pi's extension runs twyx from Pi's own process; this Pi runs
+        // under OpenCode.
+        assert!(kinds.nested(&chain(&["pi", "bash", "opencode"])));
+        assert!(!kinds.nested(&chain(&["pi", "zsh"])));
     }
 }

@@ -28,7 +28,7 @@ use crate::compositor::{CHROME_ROWS, Scene, SidebarScene, tab_area};
 use crate::document::{self, DocKey, Documents, Tops};
 use crate::emitter::{Capabilities, Emitter};
 use crate::input::{self, Held, Next, Route};
-use crate::mouse::{Action, Mouse};
+use crate::mouse::{Action, Mouse, is_motion};
 use crate::overlay::{Choice, Outcome as OverlayOutcome, Overlay, Purpose};
 use crate::probe;
 use crate::reader::{self, PASTE_LIMIT, Timings};
@@ -44,8 +44,13 @@ pub fn attach(paths: &twyx_core::paths::Paths, workspace: Option<u64>) -> Result
     let config_file = paths.config.join("config.toml");
     // A bad config must not keep the user from their panes: the defaults
     // apply, and the status bar shows the error until a reload fixes it.
+    // A file whose only faults are bindings applies without them, and the
+    // status bar names the first skipped binding.
     let (config, config_error) = match twyx_core::config::load(&config_file) {
-        Ok(config) => (config, None),
+        Ok(config) => {
+            let notice = config.notice();
+            (config, notice)
+        }
         Err(error) => (Config::default(), Some(error.brief())),
     };
     let (cols, rows) = clamp_size(crossterm::terminal::size().context("read the terminal size")?);
@@ -113,7 +118,7 @@ pub fn doctor() -> Result<()> {
 /// What wakes the client loop.
 enum Wake {
     /// An event from the outer terminal, and when it was read.
-    Terminal(Event, Instant),
+    Terminal(reader::Incoming, Instant),
     /// The outer terminal's input ended.
     TerminalEnded(std::io::Error),
     Signal(Signal),
@@ -721,33 +726,33 @@ fn run(
                     redraw = false;
                     screen.emitter.draw(&scene!().compose())?;
                 }
-                let event = match wake.recv() {
+                let incoming = match wake.recv() {
                     Ok(Wake::Reconnected(answer)) => break answer?,
-                    Ok(Wake::Terminal(event, at)) => {
-                        if matches!(event, Event::Key(_) | Event::Paste(_))
+                    Ok(Wake::Terminal(incoming, at)) => {
+                        if matches!(incoming.event, Event::Key(_) | Event::Paste(_))
                             && typed.len() < TYPED_LIMIT
                         {
-                            typed.push(Wake::Terminal(event.clone(), at));
+                            typed.push(Wake::Terminal(incoming.clone(), at));
                         }
-                        event
+                        incoming
                     }
                     Ok(Wake::TerminalEnded(error)) => return screen.ended(error),
                     Ok(Wake::Signal(signal)) => match screen.signal(signal)? {
-                        Some(event) => event,
+                        Some(event) => event.into(),
                         None if screen.leaving => return Ok(()),
                         None => continue,
                     },
                     Ok(Wake::Daemon(_)) => continue,
                     Err(_) => anyhow::bail!("lost the terminal and the daemon"),
                 };
-                match event {
+                match incoming.event {
                     Event::Resize(cols, rows) => {
                         size = (cols.max(2), rows.max(1 + CHROME_ROWS));
                         screen.emitter.invalidate();
                         redraw = true;
                     }
                     Event::Key(key) => {
-                        if let Some(InputEvent::Key(key)) = input::to_input(Event::Key(key))
+                        if let Some(key) = input::key_event(key, incoming.base)
                             && let Some(chord) = key.chord()
                             && keymap.press(chord) == Outcome::Run(Command::Detach)
                         {
@@ -845,11 +850,11 @@ fn run(
         if let Some(reloaded) = watch.poll() {
             match reloaded {
                 Ok(config) => {
+                    notice = config.notice();
                     keymap = config.keymap;
                     mouse.notch = config.scroll_lines;
                     screen.retheme(config.theme);
                     screen.emitter.invalidate();
-                    notice = None;
                 }
                 // A bad file keeps the last good config.
                 Err(error) => notice = Some(error.brief()),
@@ -905,19 +910,20 @@ fn run(
             },
         };
         batched += 1;
-        let (event, at) = match woken {
-            Wake::Terminal(event, at) => (event, at),
+        let (reader::Incoming { event, base }, at) = match woken {
+            Wake::Terminal(incoming, at) => (incoming, at),
             Wake::TerminalEnded(error) => return screen.ended(error),
             Wake::Signal(signal) => match screen.signal(signal)? {
-                Some(event) => (event, Instant::now()),
+                Some(event) => (event.into(), Instant::now()),
                 None if screen.leaving => return Ok(()),
                 None => continue,
             },
             // Only a lost connection waits for these.
             Wake::Daemon(_) | Wake::Reconnected(_) => continue,
         };
-        // A key marks the screen for drawing only once something takes it.
-        if !matches!(event, Event::Key(_)) {
+        // A key marks the screen for drawing only once something takes it,
+        // and the mouse only once it changes what the client draws.
+        if !matches!(event, Event::Key(_) | Event::Mouse(_)) {
             dirty = true;
         }
         match event {
@@ -928,7 +934,7 @@ fn run(
                 let _ = daemon.outgoing.send(ToDaemon::Resize { cols, rows });
             }
             Event::Key(key) => {
-                let Some(event) = input::to_input(Event::Key(key)) else {
+                let Some(event) = input::key_event(key, base).map(InputEvent::Key) else {
                     continue;
                 };
                 let InputEvent::Key(pressed) = &event else {
@@ -1152,7 +1158,7 @@ fn run(
                             }
                             (Some(_), None) => None,
                             (None, _) => {
-                                route = follow.shown.map_or(Route::Once, Route::Pane);
+                                route = follow.shown.map_or(Route::Focused, Route::Pane);
                                 let _ = daemon.outgoing.send(ToDaemon::Input(event));
                                 None
                             }
@@ -1285,7 +1291,7 @@ fn run(
                     }
                     Some(command) => {
                         let focused = follow.shown.and_then(|pane| panes.get(&pane));
-                        if let Some(request) = request(command, focused) {
+                        if let Some(request) = request(command, focused, daemon.hello.minor) {
                             let _ = daemon.outgoing.send(request);
                         }
                     }
@@ -1306,11 +1312,13 @@ fn run(
                 if overlay.is_some() {
                     continue;
                 }
+                let motion = is_motion(event.kind);
                 // A click on a sidebar row shows what it stands for.
                 if let Some(area) = scene!().sidebar_area()
                     && event.column < area.right()
                 {
                     let cursor = (keymap.mode() == Mode::Workspace).then_some(workspaces.cursor);
+                    dirty |= !motion;
                     if event.kind == MouseEventKind::Down(MouseButton::Left)
                         && let Some(row) =
                             Sidebar::row_at(workspaces.rows.len(), cursor, area, event.row)
@@ -1323,7 +1331,8 @@ fn run(
                     }
                     continue;
                 }
-                let actions = mouse.handle(&scene!(), event);
+                let (actions, changed) = mouse.take(&scene!(), event);
+                dirty |= changed;
                 for action in actions {
                     // Focus leaving a pane in copy mode closes copy mode there.
                     if keymap.mode() == Mode::Copy

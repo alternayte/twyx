@@ -114,10 +114,12 @@ impl Outer {
     fn wait_for_after(&self, skip: usize, needle: &[u8]) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !contains(&self.seen()[skip..], needle) {
+            let seen = self.seen();
             assert!(
                 Instant::now() < deadline,
-                "the client never wrote {:?}",
-                String::from_utf8_lossy(needle)
+                "the client never wrote {:?}; it last wrote:\n{:?}",
+                String::from_utf8_lossy(needle),
+                String::from_utf8_lossy(&seen[seen.len().saturating_sub(1500)..])
             );
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -345,10 +347,17 @@ fn the_wheel_scrolls_a_shell_back_without_copy_mode_and_typing_reaches_it() {
     sandbox.start();
     let mut outer = Outer::start(&sandbox);
     outer.wait_for(b"\x1b[>5u");
-    // The shell's prompt: `$ `, or `# ` for root.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !contains(&outer.seen(), b"$ ") && !contains(&outer.seen(), b"# ") {
-        assert!(Instant::now() < deadline, "the shell never prompted");
+    // The shell runs a command once it has started: a login shell's prompt
+    // can be anything, so wait for the command's output, not the prompt.
+    outer.send(b"echo ready-$((6*7))\r");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !contains(&outer.seen(), b"ready-42") {
+        let seen = outer.seen();
+        assert!(
+            Instant::now() < deadline,
+            "the shell never ran a command; the terminal last got:\n{}",
+            String::from_utf8_lossy(&seen[seen.len().saturating_sub(2000)..])
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     outer.send(b"seq 1 300\r");

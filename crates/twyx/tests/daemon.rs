@@ -1806,3 +1806,249 @@ fn the_wheel_and_keys_for_a_pane_in_another_tab_reach_nothing() {
     first.wait_for_text(hidden, "z");
     assert!(!first.text(hidden).contains('y'), "{}", first.text(hidden));
 }
+
+#[test]
+fn daemon_stop_returns_once_the_daemon_is_gone_so_the_next_start_is_a_new_one() {
+    let mut sandbox = Sandbox::new("stopstart");
+    sandbox.start();
+    let old = sandbox.daemon.as_ref().expect("a daemon").id();
+    // A pane, so the daemon has something to do as it stops; it keeps
+    // running past the daemon.
+    let mut client = sandbox.connect(80, 24);
+    new_pane(&mut client, &sandbox.cwd(), "sleep 30");
+    client.wait_for_pane();
+    drop(client);
+
+    let stopped = sandbox
+        .command(&["daemon", "stop"])
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run daemon stop");
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    // The old daemon is gone the moment the command returns: its socket does
+    // not answer and its lock is free.
+    assert!(
+        std::os::unix::net::UnixStream::connect(sandbox.socket()).is_err(),
+        "the old daemon still answers"
+    );
+    let lock = std::fs::File::open(sandbox.root.join("run/twyx/twyx.lock")).expect("the lock");
+    assert!(
+        lock.try_lock().is_ok(),
+        "the old daemon still holds its lock"
+    );
+    drop(lock);
+
+    let started = sandbox
+        .command(&["daemon", "start", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run daemon start");
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let shown: serde_json::Value =
+        serde_json::from_slice(&started.stdout).expect("daemon start --json");
+    let new = shown["pid"].as_u64().expect("a pid");
+    let mut daemon = sandbox.daemon.take().expect("the old daemon");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while daemon.try_wait().expect("wait for the daemon").is_none() {
+        assert!(Instant::now() < deadline, "the old daemon is still running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // The new daemon adopts the pane, and stops the same way.
+    let mut client = sandbox.connect(80, 24);
+    client.wait_for_pane();
+    drop(client);
+    let stopped = sandbox
+        .command(&["daemon", "stop"])
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run daemon stop");
+    assert_ne!(new, u64::from(old), "the next start reached the old daemon");
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+}
+
+#[test]
+fn a_command_whose_reader_went_away_exits_quietly() {
+    let sandbox = Sandbox::new("epipe");
+    let logs = sandbox.log_dir();
+    std::fs::create_dir_all(&logs).expect("create the log directory");
+    let log: String = (0..2000).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(logs.join("daemon.log"), log).expect("write a daemon log");
+    for arguments in [&["daemon", "log"][..], &["skill"][..]] {
+        // A pipe whose reader is gone, as `| head -1` leaves it.
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        drop(reader);
+        let output = sandbox
+            .command(arguments)
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run the command");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("panicked"), "{arguments:?}: {stderr}");
+        assert!(output.status.success(), "{arguments:?}: {stderr}");
+    }
+}
+
+/// The tab whose layout shows a pane, as the client last heard.
+fn tab_of(client: &Client, pane: u64) -> Option<u64> {
+    client.workspace.as_ref()?.tabs.iter().find_map(|tab| {
+        tab.layout
+            .leaves()
+            .iter()
+            .any(|leaf| leaf.terminal().map(|shown| shown.raw()) == Some(pane))
+            .then_some(tab.tab)
+    })
+}
+
+/// Waits for a pane the client did not know of, and gives it.
+fn wait_for_new_pane(client: &mut Client, known: &[u64]) -> u64 {
+    let mut created = None;
+    client.wait_until("a new pane", |c| {
+        created = c.panes.keys().copied().find(|pane| !known.contains(pane));
+        created.is_some()
+    });
+    created.expect("a pane")
+}
+
+#[test]
+fn a_split_and_a_new_tab_start_where_the_focused_shell_is_now() {
+    let mut sandbox = Sandbox::new("splitdir");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let dir = sandbox.root.join("went-deeper");
+    std::fs::create_dir_all(&dir).expect("create the directory");
+    let shell = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        Launch::Shell,
+        Place::Split(Axis::Row),
+    );
+    client.type_text(&format!("cd '{}'; echo moved-on\r", dir.display()));
+    client.wait_for_text(shell, "\nmoved-on");
+    let focused = client.panes[&shell].clone();
+    assert_eq!(focused.cwd, sandbox.cwd(), "the pane started at the root");
+
+    for command in [
+        twyx_core::keys::Command::SplitDown,
+        twyx_core::keys::Command::NewTab,
+    ] {
+        let known: Vec<u64> = client.panes.keys().copied().collect();
+        let request = twyx_protocol::client::request(command, Some(&focused), client.hello.minor)
+            .expect("a request");
+        assert!(
+            matches!(request, ToDaemon::NewPaneBeside { .. }),
+            "{request:?}"
+        );
+        client.send(&request).expect("ask for a pane");
+        let new = wait_for_new_pane(&mut client, &known);
+        client.wait_until("the new pane's focus", |c| {
+            c.tab == tab_of(c, new) && c.tab.is_some()
+        });
+        client.type_text("basename \"$(pwd)\" | tr a-z A-Z\r");
+        client.wait_for_text(new, "WENT-DEEPER");
+        focus_pane(&mut client, shell);
+        client.wait_until("the shell's tab", |c| c.tab == tab_of(c, shell));
+    }
+}
+
+/// Types text into a pane through `pane.send`'s path, not the focus.
+fn type_into(client: &mut Client, pane: u64, text: &str) {
+    let input = text
+        .chars()
+        .map(|ch| match ch {
+            '\r' => InputEvent::Key(KeyEvent::press(KeyCode::Enter, Modifiers::empty())),
+            ch => key(ch),
+        })
+        .collect();
+    client
+        .send(&ToDaemon::SendToPane { pane, input })
+        .expect("type into the pane");
+}
+
+#[test]
+fn pane_new_inside_a_pane_goes_beside_it_and_moves_no_client() {
+    let mut sandbox = Sandbox::new("beside");
+    sandbox.start();
+    let mut client = sandbox.connect(80, 12);
+    let cwd = sandbox.cwd();
+    let caller = new_pane_at(&mut client, &cwd, Launch::Shell, Place::Split(Axis::Row));
+    client.wait_until("the caller's tab", |c| tab_of(c, caller).is_some());
+    let caller_tab = tab_of(&client, caller).expect("the caller's tab");
+    let zoomed = |c: &Client| {
+        c.workspace
+            .as_ref()?
+            .tabs
+            .iter()
+            .find(|tab| tab.tab == caller_tab)?
+            .layout
+            .zoomed
+    };
+    client.send(&ToDaemon::ToggleZoom).expect("zoom the caller");
+    client.wait_until("the caller zoomed", |c| zoomed(c).is_some());
+    let zoom = zoomed(&client);
+    let shown = new_pane_at(&mut client, &cwd, sh("exec cat"), Place::NewTab);
+    client.wait_until("the new tab shown", |c| {
+        c.tab.is_some() && c.tab == tab_of(c, shown)
+    });
+    let shown_tab = client.tab.expect("a tab");
+    assert_ne!(shown_tab, caller_tab);
+    let shown_leaf = client.leaf.expect("a focused leaf");
+
+    let known: Vec<u64> = client.panes.keys().copied().collect();
+    type_into(
+        &mut client,
+        caller,
+        &format!(
+            "'{}' pane new -- sh -c 'echo beside-it; exec cat'\r",
+            env!("CARGO_BIN_EXE_twyx")
+        ),
+    );
+    let new = wait_for_new_pane(&mut client, &known);
+    client.wait_until("the new pane in a tab", |c| tab_of(c, new).is_some());
+    assert_eq!(tab_of(&client, new), Some(caller_tab), "beside its caller");
+    let caller_leaf = client
+        .workspace
+        .as_ref()
+        .unwrap()
+        .tabs
+        .iter()
+        .find(|tab| tab.tab == caller_tab)
+        .map(|tab| tab.layout.leaves().len());
+    assert_eq!(caller_leaf, Some(2), "the caller's tab has both panes");
+    assert_eq!(zoomed(&client), zoom, "the caller's tab keeps its zoom");
+    settle(&mut client);
+    assert_eq!(client.tab, Some(shown_tab), "the client stays on its tab");
+    assert_eq!(client.leaf, Some(shown_leaf), "and on its pane");
+
+    // The new pane runs; the user sees it when they go to that tab, and
+    // their focus there stays on the pane they left.
+    client
+        .send(&ToDaemon::SelectTab { tab: caller_tab })
+        .expect("select the caller's tab");
+    client.wait_until("the caller's tab shown", |c| c.tab == Some(caller_tab));
+    client.wait_for_text(new, "beside-it");
+    let focused = client.leaf.and_then(|leaf| {
+        client
+            .workspace
+            .as_ref()?
+            .tabs
+            .iter()
+            .find_map(|tab| tab.layout.leaf(leaf))
+            .and_then(|leaf| leaf.terminal())
+    });
+    assert_eq!(focused.map(|pane| pane.raw()), Some(caller));
+}

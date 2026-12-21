@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::io::Read;
+use std::io::{Read, Write};
 
 use portable_pty::Child;
 use twyx_holder::pty::{Master, Pty, Spawn};
@@ -19,6 +19,7 @@ fn spawn_probe() -> (Master, Box<dyn Child + Send + Sync>, Box<dyn Read + Send>)
         env: Vec::new(),
         cols: 80,
         rows: 24,
+        login: false,
     })
     .expect("spawn the probe");
     let (master, child) = pty.split();
@@ -82,4 +83,37 @@ fn pane_child_runs_in_a_new_session_with_its_pty_as_controlling_terminal() {
     let (pid, pgid, tpgid) = process_ids(&output);
     assert_eq!(pid, pgid, "not the leader of its own process group");
     assert_eq!(pid, tpgid, "not the foreground group of its terminal");
+}
+
+#[test]
+fn a_login_shell_sees_a_dash_before_its_name() {
+    let home = std::env::temp_dir().join(format!("twyx-login-{}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("create the home directory");
+    let pty = Pty::spawn(&Spawn {
+        argv: vec!["/bin/sh".into()],
+        cwd: home.clone(),
+        // No profile of the user's runs in the test.
+        env: vec![
+            ("HOME".into(), home.to_string_lossy().into_owned()),
+            ("ENV".into(), String::new()),
+        ],
+        cols: 80,
+        rows: 24,
+        login: true,
+    })
+    .expect("spawn the shell");
+    let (master, mut child) = pty.split();
+    let mut reader = master.reader().expect("clone the pty reader");
+    let mut writer = master.writer().expect("take the pty writer");
+    writer
+        .write_all(b"echo \"zero:[$0]\"; exit\n")
+        .expect("type into the shell");
+    let output = read_to_end(reader.as_mut());
+    child.wait().expect("the shell exits");
+    drop(writer);
+    let _ = std::fs::remove_dir_all(&home);
+    assert!(
+        output.contains("zero:[-sh]"),
+        "the shell is not a login shell: {output:?}"
+    );
 }

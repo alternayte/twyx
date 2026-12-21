@@ -15,7 +15,7 @@ use twyx_protocol::input::{
 /// One outer terminal event, as an input event for the pane.
 pub fn to_input(event: Event) -> Option<InputEvent> {
     match event {
-        Event::Key(key) => key_event(key).map(InputEvent::Key),
+        Event::Key(key) => key_event(key, None).map(InputEvent::Key),
         Event::Mouse(mouse) => mouse_event(mouse).map(InputEvent::Mouse),
         Event::Paste(text) => Some(InputEvent::Paste(text)),
         Event::FocusGained => Some(InputEvent::Focus(true)),
@@ -24,7 +24,9 @@ pub fn to_input(event: Event) -> Option<InputEvent> {
     }
 }
 
-fn key_event(key: CrosstermKey) -> Option<KeyEvent> {
+/// One outer terminal key as the key a pane receives, with the base layout
+/// key the terminal reported for it, if any.
+pub fn key_event(key: CrosstermKey, base: Option<char>) -> Option<KeyEvent> {
     let code = key_code(key.code)?;
     let mut mods = modifiers(key.modifiers);
     // A legacy terminal sends Shift+Tab as `CSI Z`, which arrives as BackTab.
@@ -41,7 +43,7 @@ fn key_event(key: CrosstermKey) -> Option<KeyEvent> {
         },
         text: text(key.code, key.modifiers),
         shifted: None,
-        base: None,
+        base,
     })
 }
 
@@ -148,6 +150,10 @@ fn mouse_button(button: CrosstermButton) -> MouseButton {
 pub enum Route {
     /// To this pane: its release goes there too.
     Pane(u64),
+    /// To the focused pane, before the client knew which pane that is, as
+    /// keys typed while it attaches: its repeats go there too, and its
+    /// release has no pane known to go to.
+    Focused,
     /// To twyx, which would do the same again: a key held in a sticky mode,
     /// in an overlay that stays open, or in a review or document leaf.
     Again,
@@ -383,6 +389,24 @@ mod tests {
     }
 
     #[test]
+    fn a_key_typed_before_the_shown_pane_was_known_is_typed_again() {
+        // Typed while the client attaches, `echo ready` went to the focused
+        // pane; an `e` typed a moment later is a new key, not a repeat.
+        let mut held = Held::default();
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let e = KeyCode::Char('e');
+        let press = kitty(e, KeyKind::Press);
+        assert_eq!(held.next(&press, at(0)), Next::Press);
+        held.pressed(e, Modifiers::empty(), Route::Focused, at(0));
+        assert_eq!(held.next(&press, at(0)), Next::Press);
+        held.pressed(e, Modifiers::empty(), Route::Focused, at(0));
+        assert_eq!(held.next(&press, at(60)), Next::Press);
+        assert_eq!(held.next(&kitty(e, KeyKind::Repeat), at(70)), Next::Press);
+        assert_eq!(held.next(&kitty(e, KeyKind::Release), at(80)), Next::Drop);
+    }
+
+    #[test]
     fn a_key_held_in_a_sticky_mode_repeats_but_is_not_released_to_a_pane() {
         let mut held = Held::default();
         let now = Instant::now();
@@ -543,6 +567,74 @@ mod tests {
         assert!(Unasked::new(start).answers(&y, &['y'], at(3000)));
         let esc: Chord = "esc".parse().expect("a key");
         assert!(Unasked::new(start).answers(&esc, &['y'], at(10)));
+    }
+
+    /// The keys a kitty keyboard terminal's `bytes` make, as the client
+    /// sends them to a pane.
+    fn read(bytes: &[u8]) -> Vec<KeyEvent> {
+        use crate::reader::{Framer, Incoming, Timings};
+        let mut framer = Framer::new(Timings::for_terminal(true));
+        let start = Instant::now();
+        let mut incoming = framer.push(bytes, start);
+        incoming.extend(framer.expire(start + Duration::from_secs(60)));
+        incoming
+            .into_iter()
+            .filter_map(|Incoming { event, base }| match event {
+                Event::Key(key) => key_event(key, base),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chords_on_a_russian_layout_are_their_base_layout_keys() {
+        use twyx_core::keys::{Chord, Key, Keymap, Mode, Outcome};
+        let chords = |bytes: &[u8]| -> Vec<Chord> {
+            read(bytes).iter().filter_map(KeyEvent::chord).collect()
+        };
+        // Ctrl with `ф` and alt with `ф`, on the base layout's `a` key.
+        assert_eq!(
+            chords(b"\x1b[1092::97;5u\x1b[1092::97;3u"),
+            [
+                Chord::ctrl(Key::Char('a')),
+                Chord {
+                    alt: true,
+                    ..Chord::plain(Key::Char('a'))
+                }
+            ]
+        );
+        // The pane still gets the layout's key, with its base layout key.
+        let [ctrl] = read(b"\x1b[1092::97;5u").try_into().expect("one key");
+        assert_eq!(
+            (ctrl.code, ctrl.mods, ctrl.base),
+            (KeyCode::Char('ф'), Modifiers::CTRL, Some('a'))
+        );
+        // Plain `ф` is typed as `ф`.
+        let [plain] = read("ф".as_bytes()).try_into().expect("one key");
+        assert_eq!(plain.code, KeyCode::Char('ф'));
+        assert_eq!(plain.text.as_deref(), Some("ф"));
+        assert_eq!(plain.chord(), Some(Chord::plain(Key::Char('ф'))));
+        // Ctrl with `п`, on the base layout's `g`, is the prefix.
+        let mut keymap = Keymap::default();
+        let [prefix] = chords(b"\x1b[1087::103;5u").try_into().expect("one chord");
+        assert_eq!(prefix, keymap.prefix);
+        assert_eq!(keymap.press(prefix), Outcome::Consumed);
+        assert_eq!(keymap.mode(), Mode::Command);
+    }
+
+    #[test]
+    fn ctrl_bracket_from_a_kitty_terminal_leaves_a_mode_and_reaches_a_pane_as_sent() {
+        use twyx_core::keys::{Chord, Key, Keymap, Mode, Outcome};
+        let [key] = read(b"\x1b[91;5u").try_into().expect("one key");
+        assert_eq!((key.code, key.mods), (KeyCode::Char('['), Modifiers::CTRL));
+        let chord = key.chord().expect("a chord");
+        assert_eq!(chord, Chord::plain(Key::Escape));
+        for mode in [Mode::Command, Mode::Copy, Mode::Workspace] {
+            let mut keymap = Keymap::default();
+            keymap.open(mode);
+            assert_eq!(keymap.press(chord), Outcome::Consumed, "{mode:?}");
+            assert_eq!(keymap.mode(), Mode::Normal, "{mode:?}");
+        }
     }
 
     #[test]

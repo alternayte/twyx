@@ -38,6 +38,7 @@ impl Fixture {
             env: Vec::new(),
             cols: 40,
             rows: 6,
+            login: false,
         };
         let config = Config {
             socket: socket.clone(),

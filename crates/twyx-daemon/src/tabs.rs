@@ -15,9 +15,82 @@ use crate::daemon::{Daemon, Pane, area_cells};
 use crate::holders;
 
 impl Daemon {
+    /// A new pane at the client's focus, in the workspace it shows.
     pub(crate) fn new_pane(
         &mut self,
         id: u64,
+        launch: Launch,
+        cwd: String,
+        place: Place,
+        history: bool,
+    ) {
+        let interactive = self.client(id).is_some_and(|client| client.interactive);
+        let workspace = self.client_workspace(id);
+        let tab = self
+            .client(id)
+            .and_then(|client| client.tab)
+            .or_else(|| self.landing_tab(workspace))
+            .filter(|tab| self.tab(*tab).is_some_and(|tab| tab.workspace == workspace));
+        let beside = self
+            .client_focus(id)
+            .filter(|(focus_tab, _)| Some(*focus_tab) == tab)
+            .map(|(_, leaf)| leaf);
+        let target = Target {
+            workspace,
+            tab,
+            beside,
+            follows: interactive,
+            focus: true,
+        };
+        self.add_pane(id, target, launch, cwd, place, history);
+    }
+
+    /// A new pane beside `pane`, in its tab, started in the directory
+    /// `pane` is in now unless `cwd` says where. A client that shows that
+    /// tab follows the new pane as it follows its own new panes. For any
+    /// other client, such as a command run inside `pane`, nothing moves:
+    /// no client changes tab or focus, and the tab keeps its focus and
+    /// zoom, so the user goes on where they were.
+    pub(crate) fn new_pane_beside(
+        &mut self,
+        id: u64,
+        pane: PaneId,
+        launch: Launch,
+        cwd: Option<String>,
+        place: Place,
+        history: bool,
+    ) {
+        let Some((tab, leaf)) = self.leaf_of(pane) else {
+            let reason = match self.panes.contains_key(&pane) {
+                true => format!("pane {pane} is in no tab"),
+                false => format!("no pane {pane}"),
+            };
+            self.refuse(id, reason);
+            return;
+        };
+        let Some(workspace) = self.tab(tab).map(|entry| entry.workspace) else {
+            return;
+        };
+        let cwd = cwd
+            .filter(|cwd| !cwd.is_empty())
+            .unwrap_or_else(|| self.current_directory(pane));
+        let follows = self
+            .client(id)
+            .is_some_and(|client| client.interactive && client.tab == Some(tab));
+        let target = Target {
+            workspace,
+            tab: Some(tab),
+            beside: Some(leaf.id),
+            follows,
+            focus: follows,
+        };
+        self.add_pane(id, target, launch, cwd, place, history);
+    }
+
+    fn add_pane(
+        &mut self,
+        id: u64,
+        target: Target,
         launch: Launch,
         cwd: String,
         place: Place,
@@ -29,13 +102,7 @@ impl Daemon {
             self.refuse(id, "a pane needs a command".to_owned());
             return;
         }
-        let interactive = self.client(id).is_some_and(|client| client.interactive);
-        let workspace = self.client_workspace(id);
-        let existing = self
-            .client(id)
-            .and_then(|client| client.tab)
-            .or_else(|| self.landing_tab(workspace))
-            .filter(|tab| self.tab(*tab).is_some_and(|tab| tab.workspace == workspace));
+        let workspace = target.workspace;
         // A pane with no directory starts in its workspace's.
         let cwd = match cwd.is_empty() {
             true => self
@@ -45,7 +112,7 @@ impl Daemon {
                 .unwrap_or_default(),
             false => cwd,
         };
-        let (tab, created) = match (place, existing) {
+        let (tab, created) = match (place, target.tab) {
             (Place::NewTab, _) | (_, None) => match self.add_tab(workspace, String::new()) {
                 Some(tab) => (tab, true),
                 None => {
@@ -56,21 +123,22 @@ impl Daemon {
             (_, Some(tab)) => (tab, false),
         };
         if created {
-            if let Some(entry) = self.workspaces.get_mut(&workspace) {
+            if target.focus
+                && let Some(entry) = self.workspaces.get_mut(&workspace)
+            {
                 entry.active_tab = Some(tab);
             }
-            if interactive && let Some(client) = self.clients.get_mut(&id) {
+            if target.follows
+                && let Some(client) = self.clients.get_mut(&id)
+            {
                 client.tab = Some(tab);
             }
         }
-        if interactive && self.tab(tab).is_some_and(|entry| entry.lease.is_none()) {
+        if target.follows && self.tab(tab).is_some_and(|entry| entry.lease.is_none()) {
             self.take_lease(tab, id);
         }
 
-        let focus = self
-            .client_focus(id)
-            .filter(|(focus_tab, _)| *focus_tab == tab)
-            .map(|(_, leaf)| leaf);
+        let beside = target.beside.filter(|_| !created);
         let record = Pane {
             agent: crate::agents::PaneAgent::default(),
             link: None,
@@ -99,11 +167,17 @@ impl Daemon {
         let Some(entry) = self.tab_mut(tab) else {
             return;
         };
-        match (place, focus) {
-            (Place::Split(axis), _) => entry.layout.split(focus, leaf.clone(), axis),
-            (Place::Stack, Some(focus)) => entry.layout.stack(focus, leaf.clone()),
+        let zoomed = entry.layout.zoomed;
+        match (place, beside) {
+            (Place::Split(axis), _) => entry.layout.split(beside, leaf.clone(), axis),
+            (Place::Stack, Some(beside)) => entry.layout.stack(beside, leaf.clone()),
             (Place::Stack | Place::NewTab, _) => entry.layout.split(None, leaf.clone(), Axis::Row),
             (Place::Floating, _) => entry.layout.float(leaf.clone()),
+        }
+        // A pane that takes no focus leaves a zoom as it was; it waits
+        // behind the zoom.
+        if !target.focus {
+            entry.layout.zoomed = zoomed;
         }
         let inner = entry
             .layout
@@ -131,7 +205,9 @@ impl Daemon {
                 return;
             }
         }
-        self.set_focus(id, tab, leaf.id);
+        if target.focus {
+            self.set_focus(id, tab, leaf.id);
+        }
         self.apply_size(tab);
         self.broadcast_workspace();
         self.send_focus_all();
@@ -202,6 +278,7 @@ impl Daemon {
                 history: record.history.then(|| self.paths.pane_history(pane)),
                 after,
                 colours: self.colours_for(pane),
+                login: login_shell(&record.launch),
                 log: self.paths.pane_log(pane),
             },
             &self.build,
@@ -628,6 +705,20 @@ impl Daemon {
     }
 }
 
+/// Where a new pane goes, and who follows it there.
+struct Target {
+    workspace: u64,
+    /// The tab to add it to; a new tab when `None`.
+    tab: Option<u64>,
+    /// The leaf it goes beside in that tab.
+    beside: Option<LeafId>,
+    /// The asking client shows a new tab and takes its size lease.
+    follows: bool,
+    /// The new pane takes the asking client's focus and the tab's, and a
+    /// new tab becomes the one clients land on in the workspace.
+    focus: bool,
+}
+
 /// The command a pane runs. An adopted pane with no record cannot run again.
 pub(crate) fn argv(launch: &Launch) -> Option<Vec<String>> {
     match launch {
@@ -636,5 +727,27 @@ pub(crate) fn argv(launch: &Launch) -> Option<Vec<String>> {
         ]),
         Launch::Command(argv) if !argv.is_empty() => Some(argv.clone()),
         Launch::Command(_) | Launch::Unknown => None,
+    }
+}
+
+/// Whether a pane's shell starts as a login shell. On macOS it does, as in
+/// Terminal.app, iTerm2 and Ghostty, so that `.zprofile` and
+/// `.bash_profile` run in each pane; on Linux the login session already ran
+/// them. Only the shell of `Launch::Shell` is one: a stored record keeps
+/// that launch, not an argv, so a pane started by an older daemon starts
+/// again as a login shell too.
+pub(crate) fn login_shell(launch: &Launch) -> bool {
+    cfg!(target_os = "macos") && *launch == Launch::Shell
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_shell_on_macos_is_a_login_shell() {
+        assert_eq!(login_shell(&Launch::Shell), cfg!(target_os = "macos"));
+        assert!(!login_shell(&Launch::Command(vec!["zsh".to_owned()])));
+        assert!(!login_shell(&Launch::Unknown));
     }
 }

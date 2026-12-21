@@ -117,9 +117,12 @@ fn write(changes: &[Change], yes: bool, verb: &str) -> Result<()> {
             (_, None) => (path, "/dev/null".to_owned()),
             _ => (path.clone(), path),
         };
-        print!(
-            "{}",
-            diff.unified_diff().context_radius(3).header(&old, &new)
+        crate::put(
+            &diff
+                .unified_diff()
+                .context_radius(3)
+                .header(&old, &new)
+                .to_string(),
         );
     }
     let question = format!(

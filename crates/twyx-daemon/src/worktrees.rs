@@ -223,7 +223,7 @@ fn message(error: &anyhow::Error) -> String {
 impl Daemon {
     pub(crate) fn job(&self, work: impl FnOnce() -> Done + Send + 'static) {
         let events = self.events.clone();
-        std::thread::spawn(move || {
+        crate::daemon::run_aside("twyx-daemon-git", move || {
             let _ = events.send(Event::Git(work()));
         });
     }
@@ -572,7 +572,7 @@ impl Daemon {
                 .filter(|entry| !entry.prunable)
                 .map(|entry| entry.admin.clone())
                 .collect();
-            std::thread::spawn(move || {
+            crate::daemon::run_aside("twyx-daemon-prune", move || {
                 if let Err(error) = git::review::prune_refs(&main, &names) {
                     eprintln!("twyx daemon: {error:#}");
                 }

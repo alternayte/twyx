@@ -7,10 +7,12 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use twyx_core::layout::Axis;
+use twyx_core::pane::PaneId;
 use twyx_core::tuning;
-use twyx_protocol::client::{FileList, FoundText, Hit, Launch, Place};
+use twyx_protocol::client::{FileList, FoundText, Hit, Launch, PaneState, Place};
 
 use crate::daemon::Daemon;
 use crate::git;
@@ -109,22 +111,7 @@ impl Daemon {
             self.refuse(client, format!("{} is not a file", path.display()));
             return;
         }
-        let editors: Vec<(twyx_core::pane::PaneId, String)> = self
-            .panes
-            .iter()
-            .filter(|(_, entry)| entry.workspace == workspace)
-            .filter_map(|(pane, entry)| {
-                let (pid, name) = entry.agent.foreground()?;
-                if name != "nvim" {
-                    return None;
-                }
-                let argv = match &entry.launch {
-                    Launch::Command(argv) => argv.as_slice(),
-                    Launch::Shell | Launch::Unknown => &[],
-                };
-                Some((*pane, server(pid, argv)?))
-            })
-            .collect();
+        let (editors, starting) = self.editors(workspace);
         // The focused pane first, then the rest in pane order.
         let focused = self
             .client_focus(client)
@@ -133,34 +120,131 @@ impl Daemon {
             .iter()
             .find(|(pane, _)| Some(*pane) == focused)
             .or_else(|| editors.iter().min_by_key(|(pane, _)| pane.raw()));
-        match chosen {
-            Some((pane, address)) => {
-                let (pane, address) = (*pane, address.clone());
-                match remote_edit(&address, &path, line) {
-                    Ok(()) => self.show_pane(client, pane),
-                    Err(error) => self.refuse(client, error),
-                }
+        if let Some((pane, address)) = chosen {
+            let (pane, address) = (*pane, address.clone());
+            match remote_edit(&address, &path, line) {
+                Ok(()) => self.show_pane(client, pane),
+                Err(error) => self.refuse(client, error),
             }
-            None => {
-                let mut argv = vec!["nvim".to_owned()];
-                if let Some(line) = line {
-                    argv.push(format!("+{line}"));
-                }
-                argv.push(path.to_string_lossy().into_owned());
-                let cwd = path
-                    .parent()
-                    .map(|dir| dir.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.new_pane(
+            return;
+        }
+        // A Neovim that has not started its server yet takes the file once
+        // it has, rather than a second Neovim starting beside it.
+        let waiting = starting
+            .iter()
+            .find(|pane| Some(**pane) == focused)
+            .or_else(|| starting.iter().min_by_key(|pane| pane.raw()));
+        if let Some(pane) = waiting {
+            self.pending_edits.insert(
+                *pane,
+                PendingEdit {
                     client,
-                    Launch::Command(argv),
-                    cwd,
-                    Place::Split(Axis::Row),
-                    true,
+                    path,
+                    line,
+                    until: Instant::now() + EDITOR_START,
+                },
+            );
+            return;
+        }
+        let mut argv = vec!["nvim".to_owned()];
+        if let Some(line) = line {
+            argv.push(format!("+{line}"));
+        }
+        argv.push(path.to_string_lossy().into_owned());
+        let cwd = path
+            .parent()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.new_pane(
+            client,
+            Launch::Command(argv),
+            cwd,
+            Place::Split(Axis::Row),
+            true,
+        );
+    }
+
+    /// The workspace's Neovims whose server answers, with its address, and
+    /// the panes whose Neovim is still starting: its holder has not named
+    /// it yet, or its server is not listening yet.
+    fn editors(&self, workspace: u64) -> (Vec<(PaneId, String)>, Vec<PaneId>) {
+        let mut ready = Vec::new();
+        let mut starting = Vec::new();
+        for (pane, entry) in &self.panes {
+            if entry.workspace != workspace || entry.state != PaneState::Running {
+                continue;
+            }
+            let argv = match &entry.launch {
+                Launch::Command(argv) => argv.as_slice(),
+                Launch::Shell | Launch::Unknown => &[],
+            };
+            match entry.agent.foreground() {
+                Some((pid, "nvim")) => match server(pid, argv) {
+                    Some(address) => ready.push((*pane, address)),
+                    None => starting.push(*pane),
+                },
+                Some(_) => {}
+                None if argv.first().is_some_and(|program| is_nvim(program)) => {
+                    starting.push(*pane);
+                }
+                None => {}
+            }
+        }
+        (ready, starting)
+    }
+
+    /// Opens the files that waited for a starting Neovim whose server now
+    /// answers; gives up on one that took too long.
+    pub(crate) fn retry_edits(&mut self) {
+        if self.pending_edits.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_edits);
+        for (pane, edit) in pending {
+            let Some(entry) = self.panes.get(&pane) else {
+                continue;
+            };
+            let (ready, starting) = self.editors(entry.workspace);
+            if let Some((_, address)) = ready.iter().find(|(ready, _)| *ready == pane) {
+                match remote_edit(address, &edit.path, edit.line) {
+                    Ok(()) => self.show_pane(edit.client, pane),
+                    Err(error) => self.refuse(edit.client, error),
+                }
+            } else if starting.contains(&pane) && Instant::now() < edit.until {
+                self.pending_edits.insert(pane, edit);
+            } else {
+                self.refuse(
+                    edit.client,
+                    format!(
+                        "the Neovim in pane {} did not start its server: {} is not open",
+                        pane.raw(),
+                        edit.path.display()
+                    ),
                 );
             }
         }
     }
+}
+
+/// A file to open in a Neovim that is still starting.
+#[derive(Debug)]
+pub(crate) struct PendingEdit {
+    /// The client that asked, which sees the pane once the file is open.
+    client: u64,
+    path: PathBuf,
+    line: Option<u32>,
+    /// When the wait ends.
+    until: Instant,
+}
+
+/// How long a file waits for a starting Neovim's server.
+const EDITOR_START: Duration = Duration::from_secs(10);
+
+/// Whether a command's program is Neovim.
+fn is_nvim(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .is_some_and(|name| name == "nvim")
 }
 
 /// The server address of the Neovim with this pid: the one `--listen`

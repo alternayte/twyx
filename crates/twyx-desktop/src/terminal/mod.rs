@@ -64,6 +64,8 @@ struct Shared {
     leaf: Option<LeafId>,
     /// This client's identity, for the size lease.
     client: u64,
+    /// The client protocol minor the daemon speaks.
+    minor: u16,
     /// Whether the workspace held a pane since the window opened.
     had_panes: bool,
     asked: bool,
@@ -288,6 +290,7 @@ impl Terminal {
             tab: None,
             leaf: None,
             client: 0,
+            minor: 0,
             had_panes: false,
             asked: false,
             first: None,
@@ -416,6 +419,7 @@ impl Terminal {
                 let _ = outgoing.send(ToDaemon::FocusLeaf { leaf });
             }
             shared.client = parts.hello.client;
+            shared.minor = parts.hello.minor;
             shared.workspace = None;
             shared.panes = parts
                 .hello
@@ -592,10 +596,10 @@ impl Terminal {
         };
         match reloaded {
             Ok(config) => {
+                self.config_error = config.notice();
                 self.keymap = config.keymap;
                 self.theme = config.theme;
                 self.default_agent = config.default_agent;
-                self.config_error = None;
             }
             Err(error) => self.config_error = Some(error.brief()),
         }
@@ -1071,7 +1075,7 @@ impl Terminal {
                 let request = {
                     let shared = self.shared();
                     let focused = focused_pane(&shared).and_then(|pane| shared.panes.get(&pane));
-                    request(command, focused)
+                    request(command, focused, shared.minor)
                 };
                 if let Some(request) = request {
                     self.request(request);
