@@ -183,7 +183,7 @@ A pane's process starts with the environment of the daemon, which has the enviro
 | `TERM` | `xterm-256color` |
 | `COLORTERM` | `truecolor` |
 | `TERM_PROGRAM` | `twyx` |
-| `TERM_PROGRAM_VERSION` | the version of twyx, such as `0.3.0` |
+| `TERM_PROGRAM_VERSION` | the version of twyx, such as `0.4.0` |
 | `TWYX_PANE_ID` | the pane's id |
 | `TWYX_SOCKET` | the daemon's socket |
 
