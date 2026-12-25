@@ -318,6 +318,7 @@ impl Daemon {
             cwd: directory,
             last_cwd: None,
             title: String::new(),
+            name: String::new(),
             history: self.config.history,
             workspace,
             env: Vec::new(),

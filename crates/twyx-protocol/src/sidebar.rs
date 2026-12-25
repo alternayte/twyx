@@ -10,7 +10,7 @@ use twyx_core::inbox::most_urgent;
 use twyx_core::layout::LeafId;
 use twyx_core::theme::AgentState as Mark;
 
-use crate::client::{Overview, WorkspaceSummary, WorktreeInfo};
+use crate::client::{Overview, PaneRef, WorkspaceSummary, WorktreeInfo};
 
 /// What choosing a row does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,8 +39,11 @@ pub struct Row {
     /// How far the row is indented: 0 for a project or a loose workspace.
     pub depth: u8,
     pub label: String,
+    /// The state of an agent session, in a word; empty on any other row.
+    pub word: String,
     /// The branch of a worktree, `detached` when HEAD is; the workspace of
-    /// an agent session.
+    /// an agent session, after its pane's name when the workspace runs more
+    /// than one of its kind.
     pub detail: String,
     pub dirty: bool,
     /// The row of the workspace the client shows, or of its focused pane.
@@ -84,6 +87,7 @@ pub fn rows(
                     kind: Kind::Pane,
                     depth,
                     label: title(pane.pane),
+                    word: String::new(),
                     detail: String::new(),
                     dirty: false,
                     current: shown == Some(summary.workspace) && focused == Some(pane.leaf),
@@ -119,6 +123,7 @@ pub fn rows(
                 kind: Kind::Project,
                 depth: 0,
                 label: project.name.clone(),
+                word: String::new(),
                 detail: String::new(),
                 dirty: false,
                 current: summary.is_some_and(|summary| shown == Some(summary.workspace)),
@@ -141,6 +146,7 @@ pub fn rows(
             kind: Kind::Project,
             depth: 0,
             label: project.name.clone(),
+            word: String::new(),
             detail: String::new(),
             dirty: false,
             current: false,
@@ -161,6 +167,7 @@ pub fn rows(
                 kind: Kind::Worktree,
                 depth: 1,
                 label: worktree.name.clone(),
+                word: String::new(),
                 detail: branch(worktree),
                 dirty: worktree.git.as_ref().is_some_and(|git| git.changed > 0),
                 current: worktree.workspace.is_some() && worktree.workspace == shown,
@@ -187,6 +194,7 @@ pub fn rows(
             kind: Kind::Workspace,
             depth: 0,
             label: summary.name.clone(),
+            word: String::new(),
             detail: String::new(),
             dirty: false,
             current: shown == Some(summary.workspace),
@@ -198,7 +206,7 @@ pub fn rows(
         });
         panes(&mut rows, summary, 1, summary.project);
     }
-    let agents = agents(overview, &rows, shown, focused);
+    let agents = agents(overview, &rows, shown, focused, title);
     if !agents.is_empty() {
         rows.push(heading(""));
         rows.push(heading("agents"));
@@ -212,6 +220,7 @@ fn heading(label: &str) -> Row {
         kind: Kind::Heading,
         depth: 0,
         label: label.to_owned(),
+        word: String::new(),
         detail: String::new(),
         dirty: false,
         current: false,
@@ -224,12 +233,14 @@ fn heading(label: &str) -> Row {
 }
 
 /// One row per agent session or loop pane, in the order of the spaces rows:
-/// the agent's kind and the loop's step count, and the workspace it runs in.
+/// the agent's kind and the loop's step count, its state, and the workspace
+/// it runs in.
 fn agents(
     overview: &Overview,
     spaces: &[Row],
     shown: Option<u64>,
     focused: Option<LeafId>,
+    title: impl Fn(u64) -> String,
 ) -> Vec<Row> {
     let mut order: Vec<u64> = Vec::new();
     for row in spaces {
@@ -249,6 +260,10 @@ fn agents(
     summaries.sort_by_key(|summary| rank(summary));
     let mut rows = Vec::new();
     for summary in summaries {
+        let alone = |pane: &PaneRef| {
+            let same = |each: &&PaneRef| each.agent.is_some() && each.agent == pane.agent;
+            summary.panes.iter().filter(same).count() < 2
+        };
         for pane in &summary.panes {
             let label = match (&pane.agent, pane.looped) {
                 (Some(agent), Some((step, granted))) => format!("{agent} · loop {step}/{granted}"),
@@ -260,7 +275,12 @@ fn agents(
                 kind: Kind::Pane,
                 depth: 0,
                 label,
-                detail: summary.name.clone(),
+                word: pane.mark.map_or("", Mark::word).to_owned(),
+                detail: if alone(pane) {
+                    summary.name.clone()
+                } else {
+                    format!("{} · {}", title(pane.pane), summary.name)
+                },
                 dirty: false,
                 current: shown == Some(summary.workspace) && focused == Some(pane.leaf),
                 target: Some(Target::Pane(pane.leaf)),
@@ -349,7 +369,7 @@ fn branch(worktree: &WorktreeInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::{GitState, PaneRef, ProjectInfo};
+    use crate::client::{GitState, ProjectInfo};
 
     fn worktree(id: u64, name: &str, workspace: Option<u64>, changed: u32) -> WorktreeInfo {
         WorktreeInfo {

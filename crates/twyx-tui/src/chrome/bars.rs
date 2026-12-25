@@ -4,13 +4,14 @@
 //! sheet's title block: fields kept apart by rules.
 //! The hint bar is lettered over the bottom rule of the panes, so it comes and
 //! goes without resizing a pane. A bar that runs out of room drops whole
-//! fields; it never cuts a word.
+//! fields.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::Widget;
+use twyx_core::text::cut;
 use twyx_core::theme::{AgentState, BELL, RULES, SPACE, Tone, ZOOMED};
 
 use super::Pen;
@@ -116,7 +117,8 @@ enum Part {
 /// A tab's text: its number and name, the agent glyph, the bell and the
 /// zoom mark.
 fn tab_text(number: usize, tab: &Tab<'_>) -> Vec<(String, Part)> {
-    let mut text = vec![(format!(" {} {}", number + 1, tab.name), Part::Text)];
+    let name = cut(tab.name, TAB_NAME);
+    let mut text = vec![(format!(" {} {name}", number + 1), Part::Text)];
     if let Some(state) = tab.agent {
         text.push((format!(" {}", state.glyph()), Part::Agent));
     }
@@ -202,6 +204,9 @@ pub fn slots(tabs: &[Tab<'_>], active: usize, area: Rect) -> Vec<Placed> {
     placed
 }
 
+/// The longest name on a tab, in cells.
+const TAB_NAME: usize = 24;
+
 #[derive(Debug)]
 pub struct TabBar<'a> {
     pub pen: &'a Pen,
@@ -269,6 +274,9 @@ impl Widget for TabBar<'_> {
     }
 }
 
+/// The room the mode, or the name of a dialog, has before the prefix's.
+const MODE: usize = 12;
+
 #[derive(Debug)]
 pub struct StatusBar<'a> {
     pub pen: &'a Pen,
@@ -280,6 +288,8 @@ pub struct StatusBar<'a> {
     pub note: &'a str,
     /// How many agent sessions are in each state.
     pub roll_up: &'a [(AgentState, usize)],
+    /// The key that opens command mode, always shown at the right end.
+    pub prefix: &'a str,
 }
 
 impl Widget for StatusBar<'_> {
@@ -287,35 +297,62 @@ impl Widget for StatusBar<'_> {
         let pen = self.pen;
         let kind = pen.theme.type_;
         buf.set_style(area, pen.paper());
+        let key = (self.prefix.to_owned(), pen.face(kind.key));
+        let word = (
+            " commands".to_owned(),
+            pen.fg(Tone::Rgb(pen.theme.graphite)),
+        );
+        // On a screen too narrow for both, the mode comes before the word
+        // and then before the key.
+        let mode = self.mode.to_uppercase();
+        let beside = width(&vec![(cut(&mode, MODE), pen.paper())]) + 2 * SPACE.pad + SPACE.gap;
+        let prefix = [vec![key.clone(), word], vec![key]]
+            .into_iter()
+            .find(|prefix| width(prefix) + beside <= area.width)
+            .unwrap_or_default();
+        let end = area.right().saturating_sub(SPACE.pad);
+        let start = end.saturating_sub(width(&prefix)).max(area.x);
+        draw(buf, start, area.y, end, &prefix);
+        // Everything else ends before the prefix.
+        let area = Rect {
+            width: (start - area.x).saturating_sub(SPACE.gap),
+            ..area
+        };
         let room = area.width.saturating_sub(2 * SPACE.pad);
 
+        let mut worktree = vec![(self.worktree.to_owned(), pen.face(kind.label))];
         let mut branch = vec![(self.branch.to_owned(), pen.face(kind.caption))];
         if self.dirty {
-            branch.push(("*".to_owned(), pen.face(kind.label)));
+            let last = if self.branch.is_empty() {
+                &mut worktree
+            } else {
+                &mut branch
+            };
+            last.push(("*".to_owned(), pen.face(kind.label)));
         }
-        let fields: Vec<Field> = vec![
-            vec![(self.mode.to_uppercase(), pen.face(kind.mode))],
-            vec![(self.worktree.to_owned(), pen.face(kind.label))],
-            branch,
-        ]
-        .into_iter()
-        .filter(|field| width(field) > 0)
-        .collect();
+        let mode = cut(&mode, usize::from(room));
+        let fields: Vec<Field> = vec![vec![(mode, pen.face(kind.mode))], worktree, branch]
+            .into_iter()
+            .filter(|field| width(field) > 0)
+            .collect();
         let between = vec![(separator(), pen.rule())];
-        let mut left = fit(fields, &between, room);
+        let mut left = fit(fields.clone(), &between, room);
+        // The branch and then the worktree make way for a notice, which
+        // shows for a moment and may be the only word of what happened.
+        let note = width(&vec![(self.note.to_owned(), pen.paper())]);
+        for kept in (1..fields.len()).rev() {
+            if self.note.is_empty() || width(&left) + width(&between) + note <= room {
+                break;
+            }
+            left = fit(fields[..kept].to_vec(), &between, room);
+        }
         // A notice longer than the room is cut, not dropped: it may be the
         // only word of a config error.
         let free =
             usize::from(room).saturating_sub(width(&left) as usize + width(&between) as usize);
         if !self.note.is_empty() && free > 1 {
-            let note = if self.note.chars().count() > free {
-                let kept: String = self.note.chars().take(free - 1).collect();
-                format!("{kept}…")
-            } else {
-                self.note.to_owned()
-            };
             left.extend(between);
-            left.push((note, pen.face(kind.caption)));
+            left.push((cut(self.note, free), pen.face(kind.caption)));
         }
         let x = draw(buf, area.x + SPACE.pad, area.y, area.right(), &left);
 

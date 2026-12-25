@@ -59,7 +59,7 @@ pub enum Scope {
     /// Everything.
     #[default]
     Palette,
-    /// The projects, worktrees and workspaces alone.
+    /// The projects, worktrees, workspaces and agent sessions alone.
     Switcher,
     /// The files of the shown workspace alone: quick open.
     Files,
@@ -153,8 +153,8 @@ impl Picker {
 
 /// Everything the palette offers: the commands with their keys, the tabs
 /// of this workspace, the projects, worktrees and workspaces, the panes
-/// and agent sessions of every workspace, and `files`. The switcher offers
-/// the projects, worktrees and workspaces alone, quick open the files.
+/// and agent sessions of every workspace, and `files`. The switcher leaves
+/// out the commands, tabs, panes and files; quick open has the files alone.
 pub fn entries(
     keymap: &Keymap,
     workspace: Option<&WorkspaceInfo>,
@@ -202,13 +202,8 @@ pub fn entries(
         );
         if let Some(workspace) = workspace {
             for (number, tab) in workspace.tabs.iter().enumerate() {
-                let name = if tab.name.is_empty() {
-                    format!("tab {}", number + 1)
-                } else {
-                    format!("tab {} {}", number + 1, tab.name)
-                };
                 lines.push(Entry {
-                    label: name,
+                    label: format!("tab {} {}", number + 1, tab.label(&leaf_title)),
                     kind: "tab".to_owned(),
                     choice: Choice::Tab(tab.tab),
                 });
@@ -262,27 +257,34 @@ pub fn entries(
             choice: Choice::Go(Target::Workspace(summary.workspace)),
         });
     }
-    if switcher {
-        return lines;
-    }
     for summary in &overview.workspaces {
         for pane in &summary.panes {
-            lines.push(Entry {
-                label: format!("{} · {}", pane_title(pane.pane), summary.name),
-                kind: "pane".to_owned(),
-                choice: Choice::Leaf(pane.leaf),
-            });
+            let name = pane_title(pane.pane);
+            if !switcher {
+                lines.push(Entry {
+                    label: format!("{name} · {}", summary.name),
+                    kind: "pane".to_owned(),
+                    choice: Choice::Leaf(pane.leaf),
+                });
+            }
             if let Some(agent) = &pane.agent {
                 let state = pane.mark.map_or("", |mark| mark.word());
+                let place = if name == *agent {
+                    summary.name.clone()
+                } else {
+                    format!("{name} · {}", summary.name)
+                };
                 lines.push(Entry {
-                    label: format!("{agent} {state} · {}", summary.name),
+                    label: format!("{agent} {state} · {place}"),
                     kind: "agent session".to_owned(),
                     choice: Choice::Leaf(pane.leaf),
                 });
             }
         }
     }
-    lines.extend(file_entries());
+    if !switcher {
+        lines.extend(file_entries());
+    }
     lines
 }
 

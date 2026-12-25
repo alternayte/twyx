@@ -5,7 +5,8 @@ use gpui::{
     AnyElement, Bounds, Context, Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ScrollWheelEvent, Window, div, point, px, size,
 };
-use twyx_core::keys::Mode;
+use twyx_core::keys::{Mode, SheetSection};
+use twyx_core::text::{self, cut};
 use twyx_core::theme::{BELL, DESKTOP, ZOOMED};
 use twyx_protocol::client::{TABS_MINOR, TOO_OLD_TO_MOVE, ToDaemon, WorkspaceInfo};
 
@@ -16,15 +17,12 @@ use crate::panes::Travel;
 /// The longest tab label, in characters.
 const TAB_LABEL: usize = 24;
 
-/// `text` cut to `limit` characters, with an ellipsis when it was cut.
-fn clip(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_owned();
-    }
-    let mut cut: String = text.chars().take(limit.saturating_sub(1)).collect();
-    cut.push('…');
-    cut
-}
+/// The key sheet's distance from the window's edges.
+const SHEET_MARGIN: f32 = DESKTOP.unit * 8.0;
+/// The narrowest a column of the key sheet gets.
+const SHEET_COLUMN: f32 = DESKTOP.unit * 64.0;
+/// One line of the key sheet.
+const SHEET_ROW: f32 = DESKTOP.unit * 5.5;
 
 /// What the tab bar shows of one tab.
 struct TabLabel {
@@ -105,7 +103,7 @@ impl Terminal {
     /// each mark, and a pad each side.
     fn tab_width(&self, label: &TabLabel) -> f32 {
         let marks = usize::from(label.bell) + usize::from(label.zoomed);
-        let cells = label.name.chars().count() + 2 * marks;
+        let cells = text::width(&label.name) + 2 * marks;
         cells as f32 * f32::from(self.metrics.cell_width) + 4.0 * DESKTOP.pad
     }
 
@@ -123,7 +121,7 @@ impl Terminal {
                     let label = tab.label(|leaf| shared.title(leaf));
                     TabLabel {
                         tab: tab.tab,
-                        name: format!("{} {}", number + 1, clip(&label, TAB_LABEL)),
+                        name: format!("{} {}", number + 1, cut(&label, TAB_LABEL)),
                         bell: tab
                             .layout
                             .panes()
@@ -248,9 +246,12 @@ impl Terminal {
     /// The mode, where the client is, who sizes the panes, and the keys the
     /// mode takes.
     pub(super) fn status_bar(&self, tones: Tones, cx: &mut Context<Self>) -> Div {
+        // Fields of the client's own words keep their room; a name in one
+        // that may shrink ends with an ellipsis.
         let field = |child: Div| {
             child
                 .h_full()
+                .min_w(px(0.0))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -259,17 +260,21 @@ impl Terminal {
                 .border_r(px(DESKTOP.rule))
                 .border_color(tones.rule)
         };
+        let height = px(DESKTOP.status_bar - DESKTOP.rule);
         let hint = |key: String, word: String| {
             div()
+                .h(height)
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
+                .items_center()
                 .gap(px(DESKTOP.unit))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(key))
                 .child(div().text_color(tones.graphite).child(word))
         };
 
         let mode = self.keymap.mode();
-        let (location, sized_elsewhere, message, copy) = {
+        let (location, sized_elsewhere, message, copy, front) = {
             let shared = self.shared();
             let location = shared.workspace.as_ref().map(WorkspaceInfo::location);
             let lease = shared.tab_info().and_then(|tab| tab.lease);
@@ -286,6 +291,7 @@ impl Terminal {
                     .clone()
                     .or_else(|| shared.workspaces.message.clone()),
                 copy,
+                self.front(&shared),
             )
         };
         let moving = matches!(self.drag, Some(super::Drag::Move { .. }));
@@ -312,6 +318,12 @@ impl Terminal {
             }
             _ => self.keymap.hints(),
         };
+        // The first hint is the way out, so it always has its room. Hints
+        // that do not fit after it wrap below the bar, out of sight.
+        let caption = f32::from(self.metrics.cell_width) * DESKTOP.size.caption / DESKTOP.size.body;
+        let first = hints.first().map_or(0.0, |(key, word)| {
+            (text::width(key) + text::width(word) + 1) as f32 * caption + 5.0 * DESKTOP.pad
+        });
 
         let mut bar = div()
             .h(px(DESKTOP.status_bar))
@@ -325,15 +337,32 @@ impl Terminal {
                 div()
                     .text_color(tones.accent)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(mode.name().to_uppercase()),
+                    .child(
+                        div().truncate().child(
+                            front
+                                .unwrap_or_else(|| mode.name().to_owned())
+                                .to_uppercase(),
+                        ),
+                    ),
             ));
         match location {
             Some(location) => {
-                bar = bar.child(field(div().child(location.name)));
+                bar = bar.child(field(
+                    div()
+                        .child(div().truncate().child(location.name))
+                        .when(location.dirty && location.branch.is_empty(), |field| {
+                            field.child("*")
+                        }),
+                ));
                 if !location.branch.is_empty() {
                     bar = bar.child(field(
                         div()
-                            .child(div().text_color(tones.graphite).child(location.branch))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(tones.graphite)
+                                    .child(location.branch),
+                            )
                             .when(location.dirty, |field| field.child("*")),
                     ));
                 }
@@ -346,10 +375,9 @@ impl Terminal {
             bar = bar.child(field(div().text_color(tones.graphite).child(copy)));
         }
         if let Some(message) = message {
-            bar =
-                bar.child(field(div().min_w(px(0.0)).child(
-                    div().truncate().text_color(tones.graphite).child(message),
-                )));
+            bar = bar.child(field(
+                div().child(div().truncate().text_color(tones.graphite).child(message)),
+            ));
         }
         if sized_elsewhere {
             bar = bar.child(field(
@@ -379,75 +407,129 @@ impl Terminal {
         bar.child(
             div()
                 .flex_1()
+                .min_w(px(first))
+                .h(height)
+                .overflow_hidden()
                 .flex()
                 .flex_row()
-                .items_center()
+                .flex_wrap()
+                .content_start()
                 .justify_end()
-                .gap(px(DESKTOP.gap * 2.0))
+                .gap_x(px(DESKTOP.gap * 2.0))
                 .px(px(DESKTOP.pad * 2.0))
                 .children(hints.into_iter().map(|(key, word)| hint(key, word))),
         )
     }
 
-    /// Every bound key by mode, in columns on a sheet over the panes. The
-    /// wheel scrolls it when it is taller than the window.
-    pub(super) fn key_sheet(&self, tones: Tones, window: &Window) -> AnyElement {
+    /// The room of the key sheet: its width, and the height its rows get.
+    fn key_sheet_room(&self, window: &Window) -> (f32, f32) {
         let size = window.viewport_size();
-        let margin = DESKTOP.unit * 8.0;
-        let column = DESKTOP.unit * 64.0;
-        let mut columns = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(DESKTOP.gap * 4.0));
-        for section in self.keymap.sheet() {
-            let mut title = div()
-                .flex()
-                .flex_row()
+        let around = 2.0 * SHEET_MARGIN;
+        let caption = 2.0 * (SHEET_ROW + DESKTOP.gap);
+        let height = f32::from(size.height) - around - caption - 4.0 * DESKTOP.pad;
+        // Whole lines, so none shows half.
+        let lines = (height / SHEET_ROW).floor().max(1.0);
+        (f32::from(size.width) - around, lines * SHEET_ROW)
+    }
+
+    /// The sections in as many columns as fit, and the rows of the longest
+    /// column. The longest sections are placed first, each in the column that
+    /// is shortest so far; sections and columns then read in the usual order.
+    fn key_columns(&self, width: f32) -> (Vec<Vec<SheetSection>>, usize) {
+        let gap = DESKTOP.gap * 4.0;
+        let count = ((width - 4.0 * DESKTOP.pad + gap) / (SHEET_COLUMN + gap)).max(1.0) as usize;
+        let mut sections: Vec<(usize, SheetSection)> =
+            self.keymap.sheet().into_iter().enumerate().collect();
+        sections.sort_by_key(|(_, section)| std::cmp::Reverse(section.rows.len()));
+        let mut columns = vec![(0, Vec::new()); count.min(sections.len())];
+        for (number, section) in sections {
+            if let Some((rows, column)) = columns.iter_mut().min_by_key(|(rows, _)| *rows) {
+                // A blank row parts two sections; the title takes one more.
+                *rows += section.rows.len() + 1 + usize::from(!column.is_empty());
+                column.push((number, section));
+            }
+        }
+        let longest = columns.iter().map(|(rows, _)| *rows).max().unwrap_or(0);
+        for (_, column) in &mut columns {
+            column.sort_by_key(|(number, _)| *number);
+        }
+        columns.sort_by_key(|(_, column)| column.first().map(|(number, _)| *number));
+        let columns = columns
+            .into_iter()
+            .map(|(_, column)| column.into_iter().map(|(_, section)| section).collect())
+            .collect();
+        (columns, longest)
+    }
+
+    /// Scrolls the key sheet with the keys that scroll the TUI's.
+    pub(super) fn scroll_key_sheet(&mut self, key: &str) {
+        let handle = &self.keys_scroll;
+        let (at, end) = (handle.offset(), handle.max_offset().y);
+        let page = handle.bounds().size.height - px(SHEET_ROW);
+        let y = match key {
+            "down" | "j" => at.y - px(SHEET_ROW),
+            "up" | "k" => at.y + px(SHEET_ROW),
+            "pagedown" | "space" => at.y - page,
+            "pageup" => at.y + page,
+            "home" | "g" => px(0.0),
+            "end" => -end,
+            _ => return,
+        };
+        handle.set_offset(point(at.x, y.max(-end).min(px(0.0))));
+    }
+
+    /// Every bound key by mode, in columns on a sheet over the panes. The
+    /// wheel and the arrows scroll it when it is taller than the window, and
+    /// its last line says so while more keys are below.
+    pub(super) fn key_sheet(&self, tones: Tones, window: &Window) -> AnyElement {
+        let (width, room) = self.key_sheet_room(window);
+        let (columns, longest) = self.key_columns(width);
+        let content = longest as f32 * SHEET_ROW;
+        let scrolled = -f32::from(self.keys_scroll.offset().y);
+        let below = content - scrolled.max(0.0) - room > 1.0;
+        let caption = |text: &'static str| {
+            div()
+                .h(px(SHEET_ROW))
+                .flex_shrink_0()
+                .text_size(px(DESKTOP.size.caption))
+                .text_color(tones.graphite)
+                .child(text)
+        };
+        let line = || div().h(px(SHEET_ROW)).flex_shrink_0().flex().flex_row();
+        let sheet = |section: SheetSection, first: bool| {
+            let title = line()
                 .gap(px(DESKTOP.gap))
-                .pb(px(DESKTOP.unit))
+                .text_size(px(DESKTOP.size.caption))
+                .text_color(tones.graphite)
                 .child(
                     div()
-                        .text_size(px(DESKTOP.size.caption))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tones.graphite)
                         .child(section.mode.to_uppercase()),
-                );
-            if let Some(opens) = section.opens {
-                title = title.child(
-                    div()
-                        .text_size(px(DESKTOP.size.caption))
-                        .text_color(tones.graphite)
-                        .child(opens),
-                );
-            }
-            let mut rows = div().w(px(column)).flex().flex_col().child(title);
-            for (keys, what) in section.rows {
-                rows = rows.child(
-                    div()
-                        .flex()
-                        .flex_row()
+                )
+                .children(section.opens);
+            div()
+                .when(!first, |part| part.pt(px(SHEET_ROW)))
+                .flex()
+                .flex_col()
+                .child(title)
+                .children(section.rows.into_iter().map(|(keys, what)| {
+                    line()
                         .gap(px(DESKTOP.gap))
                         .child(
                             div()
-                                .w(px(column * 0.35))
+                                .w(px(SHEET_COLUMN * 0.35))
+                                .flex_shrink_0()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(keys),
                         )
-                        .child(div().child(what)),
-                );
-            }
-            columns = columns.child(rows);
-        }
-        let width = (f32::from(size.width) - 2.0 * margin).max(column);
+                        .child(div().flex_1().min_w(px(0.0)).truncate().child(what))
+                }))
+        };
         div()
-            .id("key-sheet")
             .absolute()
-            .top(px(margin))
-            .left(px(margin))
+            .top(px(SHEET_MARGIN))
+            .left(px(SHEET_MARGIN))
             .w(px(width))
-            .max_h(px((f32::from(size.height) - 2.0 * margin).max(margin)))
-            .overflow_y_scroll()
             .p(px(DESKTOP.pad * 2.0))
             .bg(tones.paper)
             .text_color(tones.ink)
@@ -455,14 +537,34 @@ impl Terminal {
             .border_color(tones.graphite)
             .flex()
             .flex_col()
-            .gap(px(DESKTOP.gap * 2.0))
+            .gap(px(DESKTOP.gap))
+            .child(caption("esc close"))
             .child(
                 div()
-                    .text_color(tones.graphite)
-                    .text_size(px(DESKTOP.size.caption))
-                    .child("Keys · esc closes"),
+                    .id("key-sheet")
+                    .h(px(content.min(room)))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.keys_scroll)
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(DESKTOP.gap * 4.0))
+                    .children(columns.into_iter().map(|column| {
+                        div().flex_1().min_w(px(0.0)).flex().flex_col().children(
+                            column
+                                .into_iter()
+                                .enumerate()
+                                .map(|(number, section)| sheet(section, number == 0)),
+                        )
+                    })),
             )
-            .child(columns)
+            .when(content > room, |sheet| {
+                sheet.child(caption(if below {
+                    "↓ more keys below"
+                } else {
+                    "↑ more keys above"
+                }))
+            })
             .into_any_element()
     }
 }

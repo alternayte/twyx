@@ -166,6 +166,8 @@ pub struct Rules {
     pub tee_right: char,
     pub tee_left: char,
     pub cross: char,
+    /// Over a pane's right rule, where its view is among its lines.
+    pub thumb: char,
 }
 
 pub const RULES: Rules = Rules {
@@ -180,6 +182,7 @@ pub const RULES: Rules = Rules {
     tee_right: '├',
     tee_left: '┤',
     cross: '┼',
+    thumb: '┃',
 };
 
 /// The mark after the name of a tab whose pane is zoomed, as tmux marks a
@@ -229,6 +232,9 @@ pub struct Desktop {
     pub tab_bar: f32,
     pub status_bar: f32,
     pub palette_width: f32,
+    /// The smallest window: the sidebar, and a tab area beside it whose
+    /// status bar still has room for the way out of a mode.
+    pub window_min: [f32; 2],
     pub motion: Motion,
 }
 
@@ -293,6 +299,7 @@ pub const DESKTOP: Desktop = Desktop {
     tab_bar: 28.0,
     status_bar: 24.0,
     palette_width: 560.0,
+    window_min: [640.0, 400.0],
     motion: Motion {
         travel: std::time::Duration::from_millis(120),
         fade: std::time::Duration::from_millis(120),

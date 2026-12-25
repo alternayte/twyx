@@ -253,6 +253,7 @@ impl Daemon {
                 launch: Launch::Unknown,
                 cwd: String::new(),
                 last_cwd: None,
+                name: String::new(),
                 title: String::new(),
                 history: false,
                 workspace: self.default_workspace,

@@ -46,6 +46,7 @@ impl Fixture {
             build: "test".to_owned(),
             spawn,
             scrollback_lines: 100,
+            scrollback_bytes: None,
             exit_grace,
             history: None,
         };
@@ -108,10 +109,16 @@ impl Drop for Fixture {
     }
 }
 
+/// The next message, past the budget the holder says after its welcome.
 fn read(reader: &mut BufReader<UnixStream>) -> FromHolder {
-    wire::read(reader)
-        .expect("read a message")
-        .expect("the holder stays connected")
+    loop {
+        let message = wire::read(reader)
+            .expect("read a message")
+            .expect("the holder stays connected");
+        if !matches!(message, FromHolder::Budget { .. }) {
+            return message;
+        }
+    }
 }
 
 fn text(rows: &[Row]) -> String {

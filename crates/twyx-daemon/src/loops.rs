@@ -474,6 +474,7 @@ impl Daemon {
                     cwd: path,
                     last_cwd: None,
                     title: String::new(),
+                    name: String::new(),
                     history: self.config.history,
                     workspace,
                     env: vec![("TWYX_LOOP".to_owned(), id.to_string())],

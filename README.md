@@ -64,7 +64,7 @@ A workspace is the tabs of one Git worktree or one plain directory. twyx starts 
 
 - `twyx open <path>` opens the project that the path is in and attaches this terminal to its workspace. A Markdown file also opens as a document. If the workspace is already open, it attaches to it. In a twyx pane, it shows the workspace in the client that last had input.
 - `ctrl-g w o`, the palette's `open project`, or the desktop sidebar's `open project` row asks for a directory and opens it as a project. `tab` completes the directory.
-- `ctrl-g b` shows the sidebar: projects, worktrees, workspaces and their panes.
+- `ctrl-g b` shows or hides the sidebar: projects, worktrees, workspaces and their panes. In a terminal of 140 columns or more it opens by itself when an agent runs.
 - `ctrl-g s` opens the workspace switcher.
 - `ctrl-g w` opens workspace mode. In it, `n` makes a worktree and `x` removes one.
 - `twyx ls` lists projects, worktrees and workspaces, with the branch and dirty state.

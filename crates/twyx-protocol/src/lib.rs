@@ -17,6 +17,7 @@ pub mod lists;
 pub mod offers;
 pub mod palette;
 pub mod peer;
+pub mod position;
 pub mod recent;
 pub mod review;
 pub mod sidebar;

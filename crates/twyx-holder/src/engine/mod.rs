@@ -6,7 +6,7 @@ use twyx_protocol::grid::{CopyStatus, Cursor, Modes, Row, Viewport};
 
 pub mod ghostty;
 
-pub use ghostty::Ghostty as Engine;
+pub use ghostty::{Ghostty as Engine, Sight};
 
 /// What an engine reports from the pane's output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,9 @@ pub struct View {
     pub links: Vec<(u32, String)>,
     /// What copy mode says, such as a search's match count.
     pub copy: CopyStatus,
+    /// Lines that came since the viewport left the live screen and are
+    /// still below it.
+    pub fresh_lines: u32,
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -4,6 +4,8 @@
 //! order, ignoring case. Runs of adjacent characters and characters at the
 //! start of a word fit better.
 
+use crate::text::{cut, cut_path};
+
 /// One entry that matched, with the character positions that matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
@@ -35,6 +37,31 @@ pub fn search<'a>(entries: impl IntoIterator<Item = &'a str>, query: &str) -> Ve
     found
 }
 
+/// An entry's text in `room` cells, a name cut at its end and a path at its
+/// start, with the matched positions that still show.
+pub fn fitted(text: &str, matched: &[usize], path: bool, room: usize) -> (String, Vec<usize>) {
+    if path {
+        let shown = cut_path(text, room);
+        let gone = text.chars().count() - shown.chars().count();
+        // Behind the `…` there is no letter to mark.
+        let first = usize::from(shown != text);
+        let kept = matched
+            .iter()
+            .filter_map(|at| at.checked_sub(gone))
+            .filter(|at| *at >= first)
+            .collect();
+        return (shown, kept);
+    }
+    let shown = cut(text, room);
+    let end = if shown == text {
+        usize::MAX
+    } else {
+        shown.chars().count().saturating_sub(1)
+    };
+    let kept = matched.iter().copied().filter(|at| *at < end).collect();
+    (shown, kept)
+}
+
 fn fit(text: &str, query: &[char]) -> Option<(i32, Vec<usize>)> {
     let chars: Vec<char> = text.chars().collect();
     let mut positions = Vec::with_capacity(query.len());
@@ -57,6 +84,19 @@ fn fit(text: &str, query: &[char]) -> Option<(i32, Vec<usize>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_entry_marks_the_same_letters() {
+        let path = "crates/core/keys.rs";
+        let marked = |(text, at): (String, Vec<usize>)| -> String {
+            at.iter().filter_map(|at| text.chars().nth(*at)).collect()
+        };
+        let keys = [12, 13, 14, 15];
+        assert_eq!(marked(fitted(path, &keys, true, 40)), "keys");
+        assert_eq!(marked(fitted(path, &keys, true, 9)), "keys");
+        assert_eq!(marked(fitted(path, &keys, true, 7)), "eys");
+        assert_eq!(marked(fitted(path, &[0, 1, 12], false, 9)), "cr");
+    }
 
     fn order<'a>(entries: &[&'a str], query: &str) -> Vec<&'a str> {
         search(entries.iter().copied(), query)

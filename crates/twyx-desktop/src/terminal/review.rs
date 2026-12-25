@@ -256,6 +256,7 @@ impl Terminal {
                             .min_w(px(0.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .text_ellipsis_start()
                             .text_color(colour)
                             .when(chosen, |path| path.font_weight(FontWeight::SEMIBOLD))
                             .child(file.path.clone()),
@@ -318,6 +319,7 @@ impl Terminal {
                         .min_w(px(0.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
+                        .text_ellipsis_start()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(file.path.clone()),
                 )

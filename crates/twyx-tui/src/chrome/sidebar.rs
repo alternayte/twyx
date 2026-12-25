@@ -10,6 +10,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
+use twyx_core::text;
 use twyx_core::theme::{BELL, RULES, SPACE, Tone};
 use twyx_protocol::sidebar::{Kind, Row};
 
@@ -125,7 +126,11 @@ impl Widget for Sidebar<'_> {
             } else {
                 row.detail.as_str()
             };
-            let label_width = text_width(&row.label);
+            // The state's word keeps its room; the name is cut before it.
+            let word = text_width(&row.word);
+            let taken = if word == 0 { 0 } else { word + SPACE.gap };
+            let label = cut(&row.label, right.saturating_sub(x + taken));
+            let label_width = text_width(&label) + taken;
             let dirty = u16::from(row.dirty);
             // The name keeps its room; the detail takes what is left, cut,
             // and goes when too little is left to read.
@@ -138,13 +143,15 @@ impl Widget for Sidebar<'_> {
                 String::new()
             };
             let label_room = right.saturating_sub(if row.dirty { dirty + SPACE.gap } else { 0 });
+            let label = cut(&label, label_room.saturating_sub(x));
+            let next = put(buf, x, y, label_room, &label, ground(style));
             put(
                 buf,
-                x,
+                next + SPACE.gap,
                 y,
-                label_room,
-                &cut(&row.label, label_room.saturating_sub(x)),
-                ground(style),
+                right,
+                &row.word,
+                ground(pen.face(kind.caption)),
             );
             let start = right.saturating_sub(text_width(&detail) + dirty);
             let next = put(
@@ -166,22 +173,11 @@ impl Widget for Sidebar<'_> {
 const MIN_DETAIL: u16 = 4;
 
 fn text_width(text: &str) -> u16 {
-    ratatui::text::Span::raw(text).width() as u16
+    text::width(text) as u16
 }
 
-/// `text` in `room` cells, ending in `…` when it is cut.
 fn cut(text: &str, room: u16) -> String {
-    if text_width(text) <= room {
-        return text.to_owned();
-    }
-    let mut kept = String::new();
-    for character in text.chars() {
-        if text_width(&kept) + text_width(&character.to_string()) + 1 > room {
-            break;
-        }
-        kept.push(character);
-    }
-    format!("{kept}…")
+    text::cut(text, usize::from(room))
 }
 
 #[cfg(test)]
@@ -195,6 +191,7 @@ mod tests {
             kind,
             depth,
             label: label.to_owned(),
+            word: String::new(),
             detail: detail.to_owned(),
             dirty,
             current: false,
@@ -226,6 +223,22 @@ mod tests {
                     .to_owned()
             })
             .collect()
+    }
+
+    #[test]
+    fn an_agents_state_word_is_never_cut() {
+        let mut short = row(Kind::Pane, 0, "claude", "acme", false);
+        short.word = "working".to_owned();
+        let mut long = row(Kind::Pane, 0, "claude · loop 3/10", "acme", false);
+        long.word = "needs approval".to_owned();
+        assert_eq!(
+            draw(&[short, long], 30),
+            [
+                "   claude working        acme",
+                "   claude · l… needs approval",
+            ]
+            .map(|line| line.trim_end())
+        );
     }
 
     #[test]

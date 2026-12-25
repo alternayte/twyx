@@ -171,6 +171,13 @@ const MIGRATIONS: &[&str] = &[
         pane INTEGER PRIMARY KEY REFERENCES panes(id) ON DELETE CASCADE
     );
 ",
+    // A title was any program's; now it is only an agent session's or a
+    // check's.
+    "
+    UPDATE panes SET last_title = ''
+        WHERE last_title NOT LIKE 'check %'
+            AND id NOT IN (SELECT pane FROM agent_sessions WHERE ended_at IS NULL);
+",
 ];
 
 #[derive(Debug)]
@@ -276,6 +283,8 @@ pub(crate) struct Saved {
     pub default_workspace: u64,
     /// The workspace a new client shows.
     pub active_workspace: u64,
+    /// Whether the user last opened or closed the TUI's sidebar.
+    pub sidebar: Option<bool>,
     pub projects: Vec<SavedProject>,
     pub worktrees: Vec<SavedWorktree>,
     pub workspaces: Vec<SavedWorkspace>,
@@ -520,10 +529,12 @@ impl Store {
         let active_workspace = counter("workspace")?
             .filter(|id| workspaces.iter().any(|workspace| workspace.id == *id))
             .unwrap_or(default_workspace);
+        let sidebar = counter("sidebar")?.map(|open| open != 0);
 
         Ok(Saved {
             default_workspace,
             active_workspace,
+            sidebar,
             projects,
             worktrees,
             workspaces,
@@ -1214,7 +1225,10 @@ impl Store {
         for (name, value) in [
             ("leaf", saved.next_leaf),
             ("workspace", saved.active_workspace),
-        ] {
+        ]
+        .into_iter()
+        .chain(saved.sidebar.map(|open| ("sidebar", u64::from(open))))
+        {
             transaction
                 .execute(
                     "INSERT INTO counters (name, value) VALUES (?1, ?2)

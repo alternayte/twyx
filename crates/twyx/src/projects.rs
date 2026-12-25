@@ -748,12 +748,7 @@ fn print_plan(plan: &RemovalPlan) {
     if !plan.panes.is_empty() {
         say!("  Live panes that are killed:");
         for pane in &plan.panes {
-            let title = if pane.title.is_empty() {
-                &pane.cwd
-            } else {
-                &pane.title
-            };
-            say!("    pane {}  {title}", pane.pane);
+            say!("    pane {}  {}", pane.pane, pane.name);
         }
     }
 }

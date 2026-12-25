@@ -2,6 +2,7 @@
 //! of each row.
 
 use twyx_core::keys::{Chord, Key};
+use twyx_core::text::width;
 
 use crate::client::{CheckInfo, InboxItem, Overview};
 use crate::palette::Choice;
@@ -61,8 +62,21 @@ pub fn jump(pane: u64, overview: Option<&Overview>) -> Choice {
         .map_or(Choice::Pane(pane), |each| Choice::Leaf(each.leaf))
 }
 
-/// The keys of the inbox list, for its hint line.
-pub const INBOX_KEYS: &str = "enter jump  c continue loop  a answer  u unread  x dismiss";
+/// The keys of the inbox list, for its hint line: the way out first, and two
+/// spaces between hints.
+pub const INBOX_KEYS: &str = "esc close  enter jump  c continue  a answer  u unread  x dismiss";
+
+/// The hints of a hint line that fit whole in `room` cells.
+pub fn fitting(hints: &str, room: usize) -> &str {
+    let mut end = hints.len();
+    while width(&hints[..end]) > room {
+        match hints[..end].rfind("  ") {
+            Some(before) => end = before,
+            None => return "",
+        }
+    }
+    &hints[..end]
+}
 
 /// What a key in the checks list asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,9 +116,9 @@ pub fn checks_key(selected: &mut usize, checks: &[CheckInfo], chord: Chord) -> C
 /// The keys of the checks list, for its hint line.
 pub fn checks_keys(untrusted: bool) -> &'static str {
     if untrusted {
-        "enter run  o output  x cancel  t trust the repository's checks"
+        "esc close  enter run  o output  x cancel  t trust checks"
     } else {
-        "enter run  o output  x cancel"
+        "esc close  enter run  o output  x cancel"
     }
 }
 
@@ -143,7 +157,7 @@ pub fn place(item: &InboxItem) -> String {
 }
 
 /// What an inbox item says: its loop's state and detail, else its pane's
-/// title.
+/// name.
 pub fn summary(item: &InboxItem) -> String {
     match &item.looped {
         Some(looped) => format!("loop {}: {}", looped.state.name(), looped.detail),

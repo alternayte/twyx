@@ -288,11 +288,7 @@ impl Daemon {
                     workspace: entry.workspace,
                     project: project.map(|project| project.name.clone()),
                     worktree: worktree.map(|worktree| worktree.admin.clone()),
-                    title: if entry.title.is_empty() {
-                        entry.cwd.clone()
-                    } else {
-                        entry.title.clone()
-                    },
+                    title: self.pane_info(item.pane, entry).name,
                     looped: (item.reason == Reason::Loop)
                         .then(|| self.loop_item(item.pane))
                         .flatten(),

@@ -104,7 +104,8 @@ impl Widget for Frames<'_> {
 }
 
 /// The title sits on the top rule, one rule cell in from the corner and
-/// padded by one cell on each side. A title that does not fit is cut.
+/// padded by one cell on each side. A title that does not fit ends with
+/// `…`.
 /// The badge sits the same way at the right end of the rule, and the title
 /// gives way to it. A frame that runs past `area` keeps its title and badge
 /// only where they show.
@@ -148,7 +149,9 @@ fn put(
     if x >= limit || x < area.left() {
         return;
     }
-    let (end, _) = buf.set_stringn(x, y, text, usize::from(limit - x), style);
+    let room = usize::from(limit - x);
+    let text = twyx_core::text::cut(text, room);
+    let (end, _) = buf.set_stringn(x, y, text, room, style);
     // The padding cells around the text are blanks on the rule.
     for blank in [x - pad, end] {
         if blank >= area.left() && blank < area.right() {
@@ -236,7 +239,7 @@ mod tests {
             title: "a-long-title",
             badge: "",
         }];
-        assert_eq!(draw(&frames, Rect::new(0, 0, 10, 2))[0], "╭─ a-lo ─╮");
+        assert_eq!(draw(&frames, Rect::new(0, 0, 10, 2))[0], "╭─ a-l… ─╮");
     }
 
     #[test]
@@ -247,20 +250,20 @@ mod tests {
             badge,
         };
         assert_eq!(
-            draw(&[frame(24, "shell", "[12/340]")], Rect::new(0, 0, 24, 2))[0],
-            "╭─ shell ─── [12/340] ─╮"
+            draw(&[frame(24, "shell", "<zoomed>")], Rect::new(0, 0, 24, 2))[0],
+            "╭─ shell ─── <zoomed> ─╮"
         );
         assert_eq!(
             draw(
-                &[frame(20, "a-long-title", "[12/340]")],
+                &[frame(20, "a-long-title", "<zoomed>")],
                 Rect::new(0, 0, 20, 2)
             )[0],
-            "╭─ a-l ─ [12/340] ─╮"
+            "╭─ a-… ─ <zoomed> ─╮"
         );
         // A badge with no room for it does not show.
         assert_eq!(
-            draw(&[frame(10, "shell", "[12/340]")], Rect::new(0, 0, 10, 2))[0],
-            "╭─ shel ─╮"
+            draw(&[frame(10, "shell", "<zoomed>")], Rect::new(0, 0, 10, 2))[0],
+            "╭─ she… ─╮"
         );
     }
 }

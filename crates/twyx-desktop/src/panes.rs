@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use gpui::{App, Bounds, ContentMask, Pixels, Point, Window, fill, point, px, size};
 use twyx_core::layout::{Cells, LeafId, Placed};
-use twyx_core::theme::{DESKTOP, Motion};
+use twyx_core::theme::{DESKTOP, Motion, SPACE};
+use twyx_protocol::position::Position;
 use twyx_protocol::view::{Selection, View};
 
 use crate::paint::{self, Metrics, Palette, Tones, lerp, outline, text};
@@ -45,6 +46,17 @@ impl Grid {
         })
     }
 
+    /// The cell a point is in or would be in past the area's edges.
+    pub fn past(&self, position: Point<Pixels>) -> (i32, i32) {
+        let at = |offset: Pixels, cell: Pixels| {
+            (f32::from(offset) / f32::from(cell).max(1.0)).floor() as i32
+        };
+        (
+            at(position.x - self.origin.x, self.metrics.cell_width),
+            at(position.y - self.origin.y, self.metrics.line_height),
+        )
+    }
+
     /// The hairline of a frame: through the middle of its outer cells.
     pub fn frame(&self, cells: Cells) -> Bounds<Pixels> {
         let outer = self.rect(cells);
@@ -61,9 +73,8 @@ impl Grid {
 pub struct Shown {
     pub placed: Placed,
     pub title: String,
-    /// How far the pane is scrolled back, at the right end of the top rule;
-    /// empty at the live screen.
-    pub badge: String,
+    /// How far back the view is, if it is.
+    pub position: Option<Position>,
     /// The pane's screen; `None` for a view the client draws itself, or a
     /// pane whose screen has not come yet.
     pub view: Option<View>,
@@ -122,8 +133,10 @@ pub fn paint(scene: &Scene, layer: Layer, window: &mut Window, cx: &mut App) {
             }
             if let Some(mark) = scene.mark {
                 outline(window, mark, px(DESKTOP.mark), scene.tones.accent);
-                // The mark runs under the focused title, as the rule does.
+                // The mark runs under the focused title and the position, as
+                // the rule does.
                 if let Some(focused) = scene.leaves.iter().find(|shown| shown.focused) {
+                    place(scene, focused, window, cx);
                     title(scene, focused, window, cx);
                 }
             }
@@ -149,6 +162,7 @@ fn leaf(scene: &Scene, shown: &Shown, window: &mut Window, cx: &mut App) {
                 }
             });
         }
+        place(scene, shown, window, cx);
     } else {
         // A collapsed stack child: its title row, on a rule.
         window.paint_quad(fill(
@@ -160,6 +174,58 @@ fn leaf(scene: &Scene, shown: &Shown, window: &mut Window, cx: &mut App) {
         ));
     }
     title(scene, shown, window, cx);
+}
+
+/// How far back a view is: a thumb on the frame's right rule, and the
+/// position on its bottom rule, on paper so the rule breaks for it.
+fn place(scene: &Scene, shown: &Shown, window: &mut Window, cx: &mut App) {
+    let Some(position) = shown.position.filter(|_| shown.placed.content) else {
+        return;
+    };
+    let (grid, tones) = (&scene.grid, scene.tones);
+    let frame = grid.frame(shown.placed.outer);
+    let line = grid.metrics.line_height;
+    let track = f32::from(frame.size.height).max(0.0) as u32;
+    let (start, length) = position.thumb(track, f32::from(line) as u32);
+    let width = px(DESKTOP.mark * 2.0);
+    window.paint_quad(fill(
+        Bounds::new(
+            point(
+                frame.right() - width / 2.0,
+                frame.origin.y + px(start as f32),
+            ),
+            size(width, px(length as f32)),
+        ),
+        if shown.focused {
+            tones.accent
+        } else {
+            tones.graphite
+        },
+    ));
+    let Some(label) = position.label(shown.placed.outer) else {
+        return;
+    };
+    let bounds = grid.rect(label.cells);
+    window.paint_quad(fill(bounds, tones.paper));
+    let mut write = |column: u16, content: &str, colour| {
+        text(
+            window,
+            cx,
+            scene.family,
+            content,
+            point(
+                bounds.origin.x + grid.metrics.cell_width * f32::from(column),
+                bounds.origin.y,
+            ),
+            DESKTOP.size.body,
+            colour,
+            false,
+        );
+    };
+    write(SPACE.pad, &label.text, tones.graphite);
+    if let Some((column, new)) = &label.new_at {
+        write(*column, new, tones.accent);
+    }
 }
 
 /// The selected cells, tinted in the accent, row by row.
@@ -193,39 +259,19 @@ fn selected(
     }
 }
 
-/// The title over a frame's top rule, and the badge at the rule's right end,
-/// which the title gives way to.
+/// The title over a frame's top rule, on paper with a cell more on each
+/// side, so the rule breaks for it.
 fn title(scene: &Scene, shown: &Shown, window: &mut Window, cx: &mut App) {
-    let outer = shown.placed.outer;
-    let mut room = usize::from(outer.width.saturating_sub(4));
-    let badge = shown.badge.chars().count();
-    if badge > 0 && badge <= room {
-        let column = usize::from(outer.width) - 2 - badge;
-        on_rule(scene, shown, column, &shown.badge, window, cx);
-        // A stretch of the rule stays between the title and the badge.
-        room = room.saturating_sub(badge + 3);
-    }
-    let title: String = shown.title.chars().take(room).collect();
-    if !title.is_empty() {
-        on_rule(scene, shown, 2, &title, window, cx);
-    }
-}
-
-/// Text over a frame's top rule at a column of the frame, on paper with a
-/// cell more on each side, so the rule breaks for it.
-fn on_rule(
-    scene: &Scene,
-    shown: &Shown,
-    column: usize,
-    label: &str,
-    window: &mut Window,
-    cx: &mut App,
-) {
     let (grid, tones) = (&scene.grid, scene.tones);
+    let room = usize::from(shown.placed.outer.width.saturating_sub(4));
+    let title = twyx_core::text::cut(&shown.title, room);
+    if title.is_empty() {
+        return;
+    }
     let outer = grid.rect(shown.placed.outer);
     let (cell, line) = (grid.metrics.cell_width, grid.metrics.line_height);
-    let length = label.chars().count() as f32;
-    let x = outer.origin.x + cell * column as f32;
+    let length = twyx_core::text::width(&title) as f32;
+    let x = outer.origin.x + cell * 2.0;
     window.paint_quad(fill(
         Bounds::new(
             point(x - cell, outer.origin.y),
@@ -237,7 +283,7 @@ fn on_rule(
         window,
         cx,
         scene.family,
-        label,
+        &title,
         point(x, outer.origin.y),
         DESKTOP.size.body,
         if shown.focused {

@@ -10,6 +10,7 @@
 //! them before each share of output, so keys and kills reach a pane that
 //! floods, and frames keep coming while it does.
 
+use std::collections::BTreeMap;
 use std::io::{BufReader, BufWriter, Read};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -27,13 +28,14 @@ use twyx_core::agent::AgentKind;
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
 use twyx_protocol::holder::{
-    AgentRules, ExitState, FromHolder, Hello, MAJOR, MINOR, ScreenMatch, Signal, ToHolder, Welcome,
+    AgentRules, ClientAct, CopyAction, ExitState, FromHolder, Hello, MAJOR, MINOR, ScreenMatch,
+    Signal, ToHolder, Welcome,
 };
 use twyx_protocol::input::{InputEvent, KeyKind};
 use twyx_protocol::wire;
 
 use crate::encode;
-use crate::engine::{Engine, EngineSignal};
+use crate::engine::{Engine, EngineSignal, Sight, View};
 use crate::frame::FrameBuilder;
 use crate::history::History;
 use crate::pty::{Master, Pty, Spawn};
@@ -47,6 +49,9 @@ pub struct Config {
     pub build: String,
     pub spawn: Spawn,
     pub scrollback_lines: u32,
+    /// The most scrollback in bytes, when the lines would take more than
+    /// what all panes together may keep.
+    pub scrollback_bytes: Option<usize>,
     pub exit_grace: Duration,
     /// Where the pane's history goes; `None` writes none.
     pub history: Option<PathBuf>,
@@ -132,7 +137,10 @@ pub fn run(
     let group = child.process_id();
 
     let input = InputQueue::start(master.writer()?)?;
-    let engine = make_engine(Box::new(QueueWriter::new(input.clone())))?;
+    let mut engine = make_engine(Box::new(QueueWriter::new(input.clone())))?;
+    if let Some(bytes) = config.scrollback_bytes {
+        engine.limit(bytes);
+    }
 
     spawn_reader(master.reader()?, chunks, waker)?;
     spawn_waiter(child, events.clone())?;
@@ -157,6 +165,8 @@ pub fn run(
         output,
         woken,
         out: None,
+        separate: false,
+        own: BTreeMap::new(),
         dirty: true,
         last_frame: Instant::now(),
         held: None,
@@ -186,6 +196,11 @@ struct Core<'a> {
     woken: Arc<AtomicBool>,
     /// The daemon that attached last.
     out: Option<Outbox>,
+    /// The daemon keeps a view for each client. For one before minor 9 the
+    /// engine's viewport, selection and copy mode are every client's.
+    separate: bool,
+    /// The clients that see something else than the live screen.
+    own: BTreeMap<u64, Own>,
     /// The screen changed since the last frame.
     dirty: bool,
     /// When a frame was last sent, or last held back for a daemon that is
@@ -201,6 +216,24 @@ struct Core<'a> {
     closed: bool,
     /// When a finished pane stops waiting for the daemon's acknowledgement.
     deadline: Option<Instant>,
+}
+
+/// One client's own view of the pane, and what it was last sent.
+struct Own {
+    sight: Sight,
+    builder: FrameBuilder,
+    /// The view may have changed since its last frame.
+    dirty: bool,
+    /// The earliest its next frame goes.
+    next_frame: Instant,
+}
+
+impl Own {
+    /// When its next frame is due, if it has one to send. A view that
+    /// follows the live screen is sent with it.
+    fn due(&self) -> Option<Instant> {
+        (self.dirty && !self.sight.follows()).then_some(self.next_frame)
+    }
 }
 
 /// What the holder watches for the daemon's agent state: the foreground
@@ -291,10 +324,16 @@ impl Core<'_> {
                 if self.engine.in_copy_mode() || self.engine.scrolled() {
                     self.engine.release();
                 }
+                for own in self.own.values_mut() {
+                    own.sight = Sight::default();
+                }
+                // The final screen goes before the exit, also when frames
+                // still wait: the acknowledgement may end this holder.
+                self.send_frame();
+                self.dirty = false;
                 self.send(FromHolder::Exited(state.clone()));
                 self.exited = Some(state);
                 self.deadline = Some(Instant::now() + self.config.exit_grace);
-                self.dirty = true;
             }
 
             if self.exited.is_none() {
@@ -346,6 +385,7 @@ impl Core<'_> {
         {
             return;
         }
+        self.own.clear();
         if self.engine.in_copy_mode() || self.engine.scrolled() {
             self.engine.release();
             self.dirty = true;
@@ -361,6 +401,12 @@ impl Core<'_> {
             });
             return Ok(());
         }
+        self.own.clear();
+        self.separate = hello.minor >= 9;
+        if self.separate {
+            self.engine.release();
+            self.engine.mouse_clear();
+        }
         self.builder.reset_consumer();
         let view = self.engine.view();
         let snapshot = self.builder.snapshot(&view);
@@ -373,6 +419,13 @@ impl Core<'_> {
         };
         let _ = out.sender.send(FromHolder::Welcome(welcome));
         self.out = Some(out);
+        self.send(FromHolder::Budget {
+            bytes: self
+                .config
+                .scrollback_bytes
+                .unwrap_or_else(|| crate::session::budget(self.config.scrollback_lines))
+                as u64,
+        });
         // A pane that ended before the daemon attached still owes it the
         // exit status.
         if let Some(state) = self.exited.clone() {
@@ -426,7 +479,7 @@ impl Core<'_> {
             let (piece, after) = rest.split_at(end);
             rest = after;
             self.output(piece);
-            self.dirty = true;
+            self.touch();
             self.publish_due(Instant::now());
         }
     }
@@ -436,6 +489,7 @@ impl Core<'_> {
     /// holds its screen (synchronized output), for at most `SYNC_HOLD_MAX`;
     /// copy mode and a viewport scrolled into history show what is there.
     fn publish_due(&mut self, now: Instant) {
+        self.publish_own(now);
         let mut at_once = false;
         if self.engine.holding() && !self.engine.in_copy_mode() && !self.engine.scrolled() {
             let since = *self.held.get_or_insert(now);
@@ -471,6 +525,9 @@ impl Core<'_> {
                 Some(since) => due(since + tuning::SYNC_HOLD_MAX),
                 None => due(self.last_frame + tuning::FRAME_INTERVAL),
             }
+        }
+        for when in self.own.values().filter_map(Own::due) {
+            due(when);
         }
         if self.exited.is_none() {
             due(self.watch.polled + tuning::FOREGROUND_POLL);
@@ -638,19 +695,12 @@ impl Core<'_> {
                 if let Err(error) = self.master.resize(cols, rows) {
                     return Some(Err(error));
                 }
-                self.dirty = true;
+                self.touch();
                 self.watch.changed = true;
             }
             ToHolder::Snapshot => {
-                self.builder.reset_consumer();
-                let view = self.engine.view();
-                let snapshot = self.builder.snapshot(&view);
-                match wire::encode_body(&snapshot) {
-                    Ok(body) => self.send(FromHolder::Snapshot {
-                        seq: snapshot.seq,
-                        body,
-                    }),
-                    Err(error) => return Some(Err(error)),
+                if let Err(error) = self.snapshot() {
+                    return Some(Err(error));
                 }
             }
             ToHolder::AckExit => {
@@ -692,28 +742,30 @@ impl Core<'_> {
                     .set_colours(rgb(colours.paper), rgb(colours.ink));
             }
             ToHolder::Copy(action) => {
-                // Copy mode takes the engine's selection.
-                self.engine.mouse_clear();
-                if let Some(text) = self.engine.copy(action) {
+                if let Some(text) = self.copy(action) {
                     self.send(FromHolder::Copied(text));
                 }
-                self.dirty = true;
-                self.watch.changed = true;
             }
-            ToHolder::Scroll { lines } => {
-                if self.engine.scroll(lines) {
-                    self.dirty = true;
-                }
-            }
+            ToHolder::Scroll { lines } => self.scroll(lines),
             ToHolder::Select { client, action } => {
-                if let Some(text) = self.engine.mouse_select(action) {
+                let text = self.as_client(client, |core| {
+                    core.dirty = true;
+                    core.engine.mouse_select(action)
+                });
+                if let Some(text) = text {
                     self.send(FromHolder::Selected { client, text });
                 }
-                self.dirty = true;
             }
             ToHolder::LineAt { client, col, row } => {
-                let (text, at) = self.engine.line_at(col, row).unwrap_or_default();
+                let (text, at) = self
+                    .as_client(client, |core| core.engine.line_at(col, row))
+                    .unwrap_or_default();
                 self.send(FromHolder::LineAt { client, text, at });
+            }
+            ToHolder::From { client, act } => {
+                if let Err(error) = self.client_act(client, act) {
+                    return Some(Err(error));
+                }
             }
             ToHolder::Read { id, lines, ansi } => {
                 let (text, truncated) = self.engine.read(lines, ansi);
@@ -733,6 +785,93 @@ impl Core<'_> {
             }
         }
         None
+    }
+
+    fn client_act(&mut self, client: u64, act: ClientAct) -> Result<()> {
+        match act {
+            // A client at the live screen has nothing to go back from.
+            ClientAct::Input(event) if !self.own.contains_key(&client) => {
+                self.input(&event, true);
+            }
+            ClientAct::Input(event) => self.as_client(client, |core| core.input(&event, true)),
+            ClientAct::Scroll { lines } => self.as_client(client, |core| core.scroll(lines)),
+            ClientAct::Copy(action) => {
+                if let Some(text) = self.as_client(client, |core| core.copy(action)) {
+                    self.send(FromHolder::OwnCopied { client, text });
+                }
+            }
+            ClientAct::Snapshot => match self.own.remove(&client) {
+                Some(mut own) => {
+                    let view = self.sight_view(&mut own.sight);
+                    own.builder.reset_consumer();
+                    let snapshot = own.builder.snapshot(&view);
+                    self.own.insert(client, own);
+                    self.send(FromHolder::OwnSnapshot {
+                        client,
+                        seq: snapshot.seq,
+                        body: wire::encode_body(&snapshot)?,
+                    });
+                }
+                None => self.snapshot()?,
+            },
+            ClientAct::Leave => {
+                self.own.remove(&client);
+            }
+        }
+        Ok(())
+    }
+
+    /// Does something in one client's view: its viewport, selection and copy
+    /// mode are the engine's meanwhile. A client gets a view of its own here
+    /// once it sees something else than the live screen.
+    fn as_client<T>(&mut self, client: u64, act: impl FnOnce(&mut Self) -> T) -> T {
+        if !self.separate {
+            return act(self);
+        }
+        let known = self.own.remove(&client);
+        let new = known.is_none();
+        let mut own = known.unwrap_or_else(|| Own {
+            sight: Sight::default(),
+            builder: FrameBuilder::new(self.config.spawn.cols, self.config.spawn.rows),
+            dirty: false,
+            next_frame: Instant::now(),
+        });
+        let dirty = std::mem::take(&mut self.dirty);
+        self.engine.swap(&mut own.sight);
+        let result = act(self);
+        self.engine.swap(&mut own.sight);
+        own.dirty |= self.dirty;
+        self.dirty = dirty;
+        if new && own.sight.plain() {
+            return result;
+        }
+        if new {
+            self.send(FromHolder::Own { client, own: true });
+        }
+        // It goes with the live screen's next frame.
+        self.dirty |= own.dirty && own.sight.follows();
+        self.own.insert(client, own);
+        result
+    }
+
+    /// Carries out a copy mode action, which takes the engine's selection.
+    fn copy(&mut self, action: CopyAction) -> Option<String> {
+        self.engine.mouse_clear();
+        self.dirty = true;
+        self.watch.changed = true;
+        self.engine.copy(action)
+    }
+
+    fn scroll(&mut self, lines: i32) {
+        self.dirty |= self.engine.scroll(lines);
+    }
+
+    /// The pane's own screen changed, and maybe every view of it.
+    fn touch(&mut self) {
+        self.dirty = true;
+        for own in self.own.values_mut() {
+            own.dirty = true;
+        }
     }
 
     /// Writes an input event to the pane. What the user types or pastes
@@ -784,6 +923,95 @@ impl Core<'_> {
         Ok(())
     }
 
+    /// Sends the live screen whole.
+    fn snapshot(&mut self) -> Result<()> {
+        self.builder.reset_consumer();
+        let view = self.engine.view();
+        let snapshot = self.builder.snapshot(&view);
+        let body = wire::encode_body(&snapshot)?;
+        self.send(FromHolder::Snapshot {
+            seq: snapshot.seq,
+            body,
+        });
+        Ok(())
+    }
+
+    /// Sends the views that are due and do not follow the live screen: text
+    /// in the history, which a pane that holds its screen does not change.
+    fn publish_own(&mut self, now: Instant) {
+        let due: Vec<u64> = self
+            .own
+            .iter()
+            .filter(|(_, own)| own.due().is_some_and(|when| when <= now))
+            .map(|(client, _)| *client)
+            .collect();
+        for client in due {
+            let Some(mut own) = self.own.remove(&client) else {
+                continue;
+            };
+            own.next_frame = now + tuning::FRAME_INTERVAL;
+            if self.out.as_ref().and_then(Outbox::frame_room) == Some(true) {
+                let view = self.sight_view(&mut own.sight);
+                self.send_own(client, &mut own, &view);
+                // Its place in the history may be gone.
+                self.dirty |= own.sight.follows();
+            }
+            self.own.insert(client, own);
+        }
+    }
+
+    /// Sends the views that follow the live screen, after its frame. One
+    /// with nothing selected any more is the live screen, and its client
+    /// takes the pane's own frames from here on.
+    fn publish_following(&mut self, live: &View) {
+        let following: Vec<u64> = self
+            .own
+            .iter()
+            .filter(|(_, own)| own.sight.follows())
+            .map(|(client, _)| *client)
+            .collect();
+        for client in following {
+            let Some(mut own) = self.own.remove(&client) else {
+                continue;
+            };
+            if !own.sight.plain() {
+                let view = self.sight_view(&mut own.sight);
+                if !own.sight.plain() {
+                    self.send_own(client, &mut own, &view);
+                    self.own.insert(client, own);
+                    continue;
+                }
+            }
+            self.send_own(client, &mut own, live);
+            self.send(FromHolder::Own { client, own: false });
+            // It missed the links the pane's frames named meanwhile.
+            self.builder.forget_links();
+        }
+    }
+
+    fn sight_view(&mut self, sight: &mut Sight) -> View {
+        self.engine.swap(sight);
+        let view = self.engine.view();
+        self.engine.swap(sight);
+        view
+    }
+
+    fn send_own(&mut self, client: u64, own: &mut Own, view: &View) {
+        own.dirty = false;
+        let frame = own.builder.frame(view);
+        let Ok(body) = wire::encode_body(&frame) else {
+            return;
+        };
+        if let Some(out) = &self.out {
+            out.frames.fetch_add(1, Ordering::AcqRel);
+        }
+        self.send(FromHolder::OwnFrame {
+            client,
+            seq: frame.seq,
+            body,
+        });
+    }
+
     /// Sends a frame with every change since the last one. Returns false
     /// when the daemon has not read the frames before it; the change then
     /// goes in a later frame.
@@ -800,17 +1028,24 @@ impl Core<'_> {
                 return true;
             }
         }
+        self.send_frame();
+        true
+    }
+
+    fn send_frame(&mut self) {
         let view = self.engine.view();
         let frame = self.builder.frame(&view);
         let Ok(body) = wire::encode_body(&frame) else {
-            return true;
+            return;
         };
-        out.frames.fetch_add(1, Ordering::AcqRel);
+        if let Some(out) = &self.out {
+            out.frames.fetch_add(1, Ordering::AcqRel);
+        }
         self.send(FromHolder::Frame {
             seq: frame.seq,
             body,
         });
-        true
+        self.publish_following(&view);
     }
 
     /// Sends a message to the daemon, and forgets a daemon that is gone.
@@ -1016,7 +1251,10 @@ fn serve_daemon(stream: UnixStream, events: Sender<Event>) {
         .name("twyx-holder-writer".to_owned())
         .spawn(move || {
             for message in queued {
-                let frame = matches!(message, FromHolder::Frame { .. });
+                let frame = matches!(
+                    message,
+                    FromHolder::Frame { .. } | FromHolder::OwnFrame { .. }
+                );
                 let written = wire::write(&mut writer, &message).is_ok();
                 if frame {
                     frames.fetch_sub(1, Ordering::AcqRel);

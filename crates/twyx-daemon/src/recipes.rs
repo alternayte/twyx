@@ -430,6 +430,7 @@ impl Daemon {
                     cwd,
                     last_cwd: None,
                     title: String::new(),
+                    name: String::new(),
                     history: self.config.history,
                     workspace,
                     env: pane

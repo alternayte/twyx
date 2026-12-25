@@ -303,6 +303,7 @@ impl Daemon {
             cwd,
             last_cwd: None,
             title: format!("check {}", check.name),
+            name: String::new(),
             history: self.config.history,
             workspace,
             env: Vec::new(),

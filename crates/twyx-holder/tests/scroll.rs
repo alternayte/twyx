@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use support::Pane;
-use twyx_protocol::holder::{CopyAction, ToHolder};
+use twyx_protocol::holder::{ClientAct, CopyAction, ToHolder};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, KeyKind, Modifiers};
 
 const COLS: u16 = 40;
@@ -205,4 +205,17 @@ fn leaving_copy_mode_goes_back_to_where_the_wheel_had_scrolled() {
     // Still scrolled, out of copy mode: typing brings it to the bottom.
     pane.type_text("x");
     pane.wait_for("the live screen", || pane.viewport().up == 0);
+}
+
+#[test]
+fn a_clients_first_scroll_shows_at_once() {
+    let mut pane = numbered();
+    thread::sleep(Duration::from_millis(300));
+    pane.command(ToHolder::From {
+        client: 1,
+        act: ClientAct::Scroll { lines: -30 },
+    });
+    pane.wait_for_within("the viewport up", Duration::from_millis(300), || {
+        pane.viewport().up == 30
+    });
 }

@@ -201,6 +201,7 @@ impl Client {
                 panes: Vec::new(),
                 clients: 0,
                 legacy: Vec::new(),
+                sidebar: None,
             },
             screens: HashMap::new(),
             viewports: HashMap::new(),

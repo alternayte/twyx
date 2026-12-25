@@ -159,6 +159,16 @@ pub enum Dialog {
     },
 }
 
+impl Dialog {
+    pub fn title(&self) -> &str {
+        match self {
+            Dialog::Prompt { title, .. }
+            | Dialog::Form { title, .. }
+            | Dialog::Confirm { title, .. } => title,
+        }
+    }
+}
+
 /// What one key in a dialog comes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {

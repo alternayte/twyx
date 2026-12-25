@@ -151,6 +151,7 @@ impl Daemon {
             cwd,
             last_cwd: None,
             title: String::new(),
+            name: String::new(),
             history,
             workspace,
             env: Vec::new(),
@@ -285,6 +286,7 @@ impl Daemon {
                 cols: record.cols,
                 rows: record.rows,
                 scrollback: self.config.scrollback_lines,
+                scrollback_bytes: self.scrollback_cut(),
                 history: record.history.then(|| self.paths.pane_history(pane)),
                 after,
                 colours: self.colours_for(pane),
@@ -325,7 +327,7 @@ impl Daemon {
         let leaf = match self.leaf_of(pane) {
             Some((_, leaf)) => leaf.id,
             None => {
-                // An unnamed tab shows its pane's title.
+                // An unnamed tab shows its pane's name.
                 let Some(tab) = self.add_tab(workspace, String::new()) else {
                     self.refuse(client, "could not record a new tab".to_owned());
                     return;
@@ -554,6 +556,7 @@ impl Daemon {
             last_cwd: cwd.clone(),
             cwd: cwd.unwrap_or_else(|| entry.cwd.clone()),
             title: String::new(),
+            name: String::new(),
             history: entry.history,
             workspace: entry.workspace,
             spawn_worktree: entry.spawn_worktree,
@@ -581,12 +584,17 @@ impl Daemon {
         let Some(entry) = self.tab_mut(tab) else {
             return;
         };
-        entry.focus = Some(leaf);
+        let moved = entry.focus.replace(leaf) != Some(leaf);
         let before = entry.layout.clone();
         entry.layout.reveal(leaf);
-        if entry.layout != before {
+        let revealed = entry.layout != before;
+        // An unnamed tab shows the name of its focused pane.
+        let named = moved && entry.name.is_empty();
+        if revealed {
             // A zoom that moved changes two panes' sizes.
             self.apply_size(tab);
+        }
+        if revealed || named {
             self.broadcast_workspace();
         }
         self.send_focus(id);

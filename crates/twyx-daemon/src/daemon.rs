@@ -23,7 +23,7 @@ use twyx_protocol::client::{
     ClientHello, FromDaemon, Launch, LegacyHolder, MAJOR, MINOR, PaneInfo, PaneState, ServerHello,
     ToDaemon,
 };
-use twyx_protocol::holder::{CopyAction, ExitState, FromHolder, ToHolder};
+use twyx_protocol::holder::{ClientAct, CopyAction, ExitState, FromHolder, ToHolder};
 use twyx_protocol::input::{InputEvent, KeyKind};
 use twyx_protocol::wire;
 
@@ -91,7 +91,11 @@ pub(crate) struct Pane {
     /// The directory the pane's shell was last seen in, which a shell that
     /// comes back after a reboot starts in.
     pub last_cwd: Option<String>,
+    /// The title of its agent session, or what twyx itself runs in it. A
+    /// title a shell or another program sets is not kept.
     pub title: String,
+    /// What the clients call it, as `name_panes` last made it.
+    pub name: String,
     /// Whether the pane keeps a history on disk.
     pub history: bool,
     pub workspace: u64,
@@ -165,6 +169,9 @@ pub struct Daemon {
     pub(crate) default_workspace: u64,
     /// The workspace a new client shows: the last one a client switched to.
     pub(crate) active_workspace: u64,
+    /// Whether the user last opened or closed the TUI's sidebar; `None`
+    /// until they first do.
+    pub(crate) sidebar: Option<bool>,
     pub(crate) projects: BTreeMap<u64, Project>,
     pub(crate) worktrees: BTreeMap<u64, Worktree>,
     pub(crate) plans: Plans,
@@ -276,6 +283,7 @@ pub fn run(paths: Paths) -> Result<()> {
         workspaces: BTreeMap::new(),
         default_workspace: saved.default_workspace,
         active_workspace: saved.active_workspace,
+        sidebar: saved.sidebar,
         projects: BTreeMap::new(),
         worktrees: BTreeMap::new(),
         plans: Plans::new(),
@@ -342,6 +350,7 @@ pub fn run(paths: Paths) -> Result<()> {
     daemon.restore_loops();
     daemon.reconcile();
     daemon.revive_shells();
+    daemon.name_panes();
     daemon.save();
     spawn_ticker(events.clone())?;
     spawn_acceptor(listener, events)?;
@@ -474,6 +483,7 @@ impl Daemon {
                     cwd: pane.cwd,
                     last_cwd: pane.last_cwd,
                     title: pane.title,
+                    name: String::new(),
                     history: pane.history,
                     workspace: pane.workspace,
                     spawn_worktree: pane.spawn_worktree,
@@ -558,6 +568,7 @@ impl Daemon {
         let saved = Saved {
             default_workspace: self.default_workspace,
             active_workspace: self.active_workspace,
+            sidebar: self.sidebar,
             projects: Vec::new(),
             worktrees: Vec::new(),
             workspaces: self
@@ -642,6 +653,10 @@ impl Daemon {
                 Event::Holder {
                     message: FromHolder::Frame { .. }
                         | FromHolder::Snapshot { .. }
+                        | FromHolder::Own { .. }
+                        | FromHolder::OwnFrame { .. }
+                        | FromHolder::OwnSnapshot { .. }
+                        | FromHolder::OwnCopied { .. }
                         | FromHolder::Selected { .. }
                         | FromHolder::LineAt { .. }
                         | FromHolder::Read { .. },
@@ -711,6 +726,7 @@ impl Daemon {
             }
             let changed = std::mem::take(&mut self.input_changed);
             if !screens && (!input || changed) {
+                self.name_panes();
                 self.save();
                 self.settle_inbox();
                 self.settle_bells();
@@ -748,6 +764,7 @@ impl Daemon {
                     .filter(|client| client.interactive)
                     .count() as u32,
                 legacy: self.legacy.clone(),
+                sidebar: self.sidebar,
             }),
         );
         let workspace = hello
@@ -841,6 +858,7 @@ impl Daemon {
                     }
                 }
             }
+            ToDaemon::KeepSidebar { open } => self.sidebar = Some(open),
             ToDaemon::WatchOverview => {
                 if let Some(client) = self.clients.get_mut(&id) {
                     client.watching = true;
@@ -1003,8 +1021,8 @@ impl Daemon {
             ToDaemon::InputTo { pane, event } => {
                 self.input(id, Some(PaneId::from_raw(pane)), event);
             }
-            // Only a pane of the tab the client shows: the viewport is the
-            // pane's, so a scroll moves it for every client.
+            // Only a pane of the tab the client shows. The scroll moves this
+            // client's view alone.
             ToDaemon::Scroll { pane, lines } => {
                 let pane = PaneId::from_raw(pane);
                 if self.shows(id, pane)
@@ -1012,11 +1030,10 @@ impl Daemon {
                     && let Some(link) = &entry.link
                     && link.scrolls()
                 {
-                    link.send(ToHolder::Scroll { lines });
+                    link.send_from(id, ClientAct::Scroll { lines });
                 }
             }
-            // As a scroll: only a pane of the tab the client shows, and
-            // the selection is the pane's.
+            // As a scroll: only a pane of the tab the client shows.
             ToDaemon::Select { pane, action } => {
                 let pane = PaneId::from_raw(pane);
                 if self.shows(id, pane)
@@ -1160,7 +1177,7 @@ impl Daemon {
                 if let Some(left) = copying
                     && left != pane
                 {
-                    self.release_copy(left);
+                    self.release_copy(id, left);
                 }
                 let Some(link) = self
                     .panes
@@ -1173,7 +1190,7 @@ impl Daemon {
                 // A holder from before an upgrade gets the nearest action it
                 // reads; one it has no action for is not sent.
                 match action.for_holder(link.minor()) {
-                    Some(action) => link.send(ToHolder::Copy(action)),
+                    Some(action) => link.send_from(id, ClientAct::Copy(action)),
                     None => self.refuse(
                         id,
                         "this pane started before twyx was upgraded; \
@@ -1290,6 +1307,7 @@ impl Daemon {
             return;
         };
         match &entry.link {
+            Some(link) if link.own.contains(&id) => link.send_from(id, ClientAct::Snapshot),
             Some(link) => link.send(ToHolder::Snapshot),
             None => {
                 if let Some(screen) = &entry.screen
@@ -1344,7 +1362,7 @@ impl Daemon {
             && let Some(link) = &entry.link
             && entry.state == PaneState::Running
         {
-            link.send(ToHolder::Input(event));
+            link.send_from(id, ClientAct::Input(event));
             if answers {
                 self.input_changed |= self.user_input(pane);
             }
@@ -1365,10 +1383,15 @@ impl Daemon {
             })
     }
 
-    /// Closes copy mode in a pane that no client has open any more. Copy
-    /// mode is the pane's, shared by every client that opened it there.
-    fn release_copy(&self, pane: PaneId) {
-        if !self
+    /// Closes a client's copy mode in a pane. In an older holder copy mode
+    /// is the pane's, shared by every client that opened it there, and
+    /// closes with the last of them.
+    fn release_copy(&self, id: u64, pane: PaneId) {
+        if let Some(link) = self.panes.get(&pane).and_then(|entry| entry.link.as_ref())
+            && link.separates()
+        {
+            link.send_from(id, ClientAct::Copy(CopyAction::Exit));
+        } else if !self
             .clients
             .values()
             .any(|client| client.copying == Some(pane))
@@ -1381,6 +1404,7 @@ impl Daemon {
     fn close_copy(&self, pane: PaneId) {
         if let Some(link) = self.panes.get(&pane).and_then(|entry| entry.link.as_ref())
             && link.copies()
+            && !link.separates()
         {
             link.send(ToHolder::Copy(CopyAction::Exit));
         }
@@ -1399,8 +1423,16 @@ impl Daemon {
         // copy mode to close it. When the last client goes, no pane stays in
         // copy mode or scrolled into its history: the next client to attach
         // finds every pane at its live screen.
+        for link in self
+            .panes
+            .values_mut()
+            .filter_map(|pane| pane.link.as_mut())
+        {
+            link.own.remove(&id);
+            link.send_from(id, ClientAct::Leave);
+        }
         if let Some(pane) = gone.copying {
-            self.release_copy(pane);
+            self.release_copy(id, pane);
         }
         if !self.clients.values().any(|client| client.interactive) {
             let panes: Vec<PaneId> = self.panes.keys().copied().collect();
@@ -1509,21 +1541,78 @@ impl Daemon {
             FromHolder::Welcome(_) => {}
             FromHolder::Frame { seq, body } => {
                 self.pane_output(pane);
-                self.broadcast_frames(FromDaemon::Frame {
-                    pane: pane.raw(),
-                    seq,
-                    body,
-                });
+                self.send_screen(
+                    pane,
+                    FromDaemon::Frame {
+                        pane: pane.raw(),
+                        seq,
+                        body,
+                    },
+                );
             }
             FromHolder::Snapshot { seq, body } => {
                 if let Some(entry) = self.panes.get_mut(&pane) {
                     entry.screen = Some(body.clone());
                 }
-                self.broadcast_frames(FromDaemon::Snapshot {
-                    pane: pane.raw(),
-                    seq,
-                    body,
-                });
+                self.send_screen(
+                    pane,
+                    FromDaemon::Snapshot {
+                        pane: pane.raw(),
+                        seq,
+                        body,
+                    },
+                );
+            }
+            FromHolder::Own { client, own } => {
+                if let Some(link) = self
+                    .panes
+                    .get_mut(&pane)
+                    .and_then(|entry| entry.link.as_mut())
+                {
+                    if own && self.clients.contains_key(&client) {
+                        link.own.insert(client);
+                    } else {
+                        link.own.remove(&client);
+                    }
+                }
+            }
+            FromHolder::OwnFrame { client, seq, body } => {
+                self.post_to(
+                    client,
+                    FromDaemon::Frame {
+                        pane: pane.raw(),
+                        seq,
+                        body,
+                    },
+                );
+            }
+            FromHolder::OwnSnapshot { client, seq, body } => {
+                self.post_to(
+                    client,
+                    FromDaemon::Snapshot {
+                        pane: pane.raw(),
+                        seq,
+                        body,
+                    },
+                );
+            }
+            FromHolder::OwnCopied { client, text } => {
+                self.post_to(
+                    client,
+                    FromDaemon::Clipboard {
+                        pane: pane.raw(),
+                        text,
+                    },
+                );
+            }
+            FromHolder::Budget { bytes } => {
+                if let Some(link) = self
+                    .panes
+                    .get_mut(&pane)
+                    .and_then(|entry| entry.link.as_mut())
+                {
+                    link.budget = usize::try_from(bytes).unwrap_or(usize::MAX);
+                }
             }
             FromHolder::Signal(signal) => self.signal(pane, signal),
             FromHolder::Exited(state) => self.exited(pane, state),
@@ -1693,10 +1782,12 @@ impl Daemon {
                 }
             }
             Signal::Title(title) => {
-                if let Some(entry) = self.panes.get_mut(&pane) {
+                if let Some(entry) = self.panes.get_mut(&pane)
+                    && entry.agent.in_front()
+                {
                     entry.title = title;
+                    self.broadcast_pane(pane);
                 }
-                self.broadcast_pane(pane);
             }
             Signal::Bell => self.bell(pane),
             Signal::Notification { title, body } => {
@@ -1852,6 +1943,11 @@ impl Daemon {
             launch: entry.launch.clone(),
             cwd: entry.cwd.clone(),
             title: entry.title.clone(),
+            name: if entry.name.is_empty() {
+                entry.own_name()
+            } else {
+                entry.name.clone()
+            },
             agent: entry
                 .agent
                 .session
@@ -1885,11 +1981,53 @@ impl Daemon {
     }
 
     /// Screens go only to interactive clients.
+    /// Sends a pane's own screen to every client that has no view of its
+    /// own of the pane.
+    fn send_screen(&self, pane: PaneId, message: FromDaemon) {
+        let own = self
+            .panes
+            .get(&pane)
+            .and_then(|entry| entry.link.as_ref())
+            .map(|link| &link.own);
+        for (id, client) in &self.clients {
+            if client.interactive && !own.is_some_and(|own| own.contains(id)) {
+                self.post(&client.out, message.clone());
+            }
+        }
+    }
+
+    fn post_to(&self, client: u64, message: FromDaemon) {
+        if let Some(client) = self.clients.get(&client) {
+            self.post(&client.out, message);
+        }
+    }
+
+    /// The bytes of scrollback a new pane is held to, when what config says
+    /// does not fit under the cap for all panes (Invariant 17): half of what
+    /// is left.
+    pub(crate) fn scrollback_cut(&self) -> Option<usize> {
+        let held = self
+            .panes
+            .values()
+            .filter_map(|entry| entry.link.as_ref())
+            .chain(self.closing.values().map(|(link, _)| link))
+            .fold(0_usize, |held, link| held.saturating_add(link.budget));
+        cut(
+            twyx_holder::session::budget(self.config.scrollback_lines),
+            held,
+        )
+    }
+
     pub(crate) fn broadcast_frames(&self, message: FromDaemon) {
         for client in self.clients.values().filter(|client| client.interactive) {
             self.post(&client.out, message.clone());
         }
     }
+}
+
+fn cut(wanted: usize, held: usize) -> Option<usize> {
+    let left = twyx_core::tuning::SCROLLBACK_BYTES.saturating_sub(held);
+    (wanted > left).then_some(left / 2)
 }
 
 /// A pane's last screen from its history, as a snapshot body, for a pane
@@ -2042,6 +2180,21 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn invariant_17_all_panes_together_stay_under_the_scrollback_cap() {
+        let wanted = 20 << 20;
+        let cap = twyx_core::tuning::SCROLLBACK_BYTES;
+        assert_eq!(cut(wanted, 0), None);
+        let mut held = 0;
+        for _ in 0..1000 {
+            held += cut(wanted, held).unwrap_or(wanted);
+        }
+        assert!(held <= cap);
+        assert_eq!(cut(wanted, cap - (8 << 20)), Some(4 << 20));
+        // Holders adopted over the cap leave a new pane nothing.
+        assert_eq!(cut(wanted, cap + 1), Some(0));
+    }
 
     #[test]
     fn work_whose_thread_cannot_start_runs_here_and_is_not_lost() {

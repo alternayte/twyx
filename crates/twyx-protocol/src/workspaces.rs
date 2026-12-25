@@ -87,7 +87,12 @@ impl Workspaces {
             overview,
             shown.map(|shown| shown.workspace),
             focus,
-            |pane| panes.get(&pane).map(PaneInfo::label).unwrap_or_default(),
+            |pane| {
+                panes
+                    .get(&pane)
+                    .map(|pane| pane.name.clone())
+                    .unwrap_or_default()
+            },
         );
         sidebar::ring(&mut self.rows, overview, &self.bells);
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
@@ -875,7 +880,7 @@ fn removal(plan: &RemovalPlan) -> Dialog {
         ));
     }
     for pane in &plan.panes {
-        lines.push(format!("kills pane {} {}", pane.pane, pane.label()));
+        lines.push(format!("kills pane {} {}", pane.pane, pane.name));
     }
     if lines.len() == 1 {
         lines.push(
@@ -1027,6 +1032,7 @@ mod tests {
                 tab: 7,
                 name: "build logs".to_owned(),
                 layout: twyx_core::layout::Layout::default(),
+                focus: None,
                 lease: None,
                 cols: 80,
                 rows: 24,
@@ -1130,6 +1136,7 @@ mod tests {
                     tab: workspace,
                     name: String::new(),
                     layout,
+                    focus: None,
                     lease: None,
                     cols: 80,
                     rows: 24,

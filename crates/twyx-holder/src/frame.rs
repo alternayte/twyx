@@ -35,6 +35,12 @@ impl FrameBuilder {
         self.published_links.clear();
     }
 
+    /// A consumer that missed frames may lack any link they named, so each
+    /// is named again when next used.
+    pub fn forget_links(&mut self) {
+        self.published_links.clear();
+    }
+
     pub fn snapshot(&mut self, view: &View) -> Snapshot {
         self.last.clone_from(&view.rows);
         self.cols = view.cols;
@@ -55,6 +61,7 @@ impl FrameBuilder {
             viewport: view.viewport,
             copy: view.copy.clone(),
             selects: true,
+            fresh_lines: view.fresh_lines,
         }
     }
 
@@ -99,6 +106,7 @@ impl FrameBuilder {
             viewport: view.viewport,
             copy: view.copy.clone(),
             selects: true,
+            fresh_lines: view.fresh_lines,
         }
     }
 }
@@ -145,6 +153,7 @@ mod tests {
             viewport: Viewport::default(),
             links: Vec::new(),
             copy: Default::default(),
+            fresh_lines: 0,
         }
     }
 

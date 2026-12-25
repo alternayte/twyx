@@ -14,11 +14,12 @@ use twyx_core::inbox::most_urgent;
 use twyx_core::keys::{Command, Keymap, Mode};
 use twyx_core::layout::{Cells, Content, Fractions, Leaf, LeafId, Placed, frame_title};
 use twyx_core::pane::PaneId;
-use twyx_core::theme::{AgentState, SPACE};
+use twyx_core::theme::{AgentState, RULES, SPACE, Tone};
 use twyx_protocol::client::{
-    InboxItem, Launch, Overview, PaneInfo, PaneState, TabInfo, WorkspaceInfo,
+    InboxItem, Launch, Overview, PaneInfo, PaneState, TabInfo, WorkspaceInfo, leaf_name,
 };
 use twyx_protocol::grid::{Attrs, Cell, Colour, Cursor, CursorShape, Underline};
+use twyx_protocol::position::{Label, Position};
 use twyx_protocol::sidebar::Row;
 use twyx_protocol::view::View;
 
@@ -53,7 +54,8 @@ pub struct Scene<'a> {
     pub keymap: &'a Keymap,
     /// Text the mouse is selecting, shown in reverse.
     pub selection: Option<Selection>,
-    /// The palette or a prompt, over everything else.
+    /// The palette or a prompt, over everything else. While one is open no
+    /// pane has the focus.
     pub overlay: Option<&'a Overlay>,
     /// A message for the status bar, such as a config error.
     pub notice: Option<&'a str>,
@@ -85,11 +87,6 @@ pub struct SidebarScene<'a> {
     /// Beside the panes, which make room for it; else over them, for as
     /// long as workspace mode is open.
     pub docked: bool,
-}
-
-/// A pane's name: its title, else its program.
-pub fn pane_title(panes: &HashMap<u64, PaneInfo>, pane: u64) -> String {
-    panes.get(&pane).map(PaneInfo::label).unwrap_or_default()
 }
 
 /// What the tab bar marks a tab with.
@@ -150,6 +147,14 @@ impl<'a> Scene<'a> {
             .map(|floating| floating.geometry)
     }
 
+    /// The column the tab area starts at: right of a docked sidebar.
+    pub fn origin(&self) -> u16 {
+        match self.sidebar {
+            Some(sidebar) if sidebar.docked => sidebar_width(self.cols),
+            _ => 0,
+        }
+    }
+
     /// The text a selection covers: rows joined by newlines, each without
     /// its trailing blanks.
     pub fn selected_text(&self, selection: &Selection) -> String {
@@ -157,14 +162,6 @@ impl<'a> Scene<'a> {
             .get(&selection.pane)
             .map(|view| view.selected_text(selection))
             .unwrap_or_default()
-    }
-
-    /// The column the tab area starts at: right of a docked sidebar.
-    pub fn origin(&self) -> u16 {
-        match self.sidebar {
-            Some(sidebar) if sidebar.docked => sidebar_width(self.cols),
-            _ => 0,
-        }
     }
 
     /// Where the sidebar is on this screen, when it shows.
@@ -194,29 +191,21 @@ impl<'a> Scene<'a> {
         tab.layout.place(area)
     }
 
+    /// Whether a leaf takes the next key.
+    fn has_focus(&self, leaf: LeafId) -> bool {
+        self.overlay.is_none() && Some(leaf) == self.focus
+    }
+
     pub fn title(&self, pane: u64) -> String {
-        pane_title(self.panes, pane)
+        self.panes
+            .get(&pane)
+            .map(|pane| pane.name.clone())
+            .unwrap_or_default()
     }
 
     /// A leaf's title: its pane's, or what the view shows.
     pub fn leaf_title(&self, leaf: &Leaf) -> String {
-        match &leaf.content {
-            Content::Pane(pane) => self.title(pane.raw()),
-            Content::Document(path) => std::path::Path::new(path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            Content::Review(worktree) => {
-                let name = self
-                    .overview
-                    .iter()
-                    .flat_map(|overview| &overview.projects)
-                    .flat_map(|project| &project.worktrees)
-                    .find(|each| each.worktree == *worktree)
-                    .map_or("worktree", |each| each.name.as_str());
-                format!("review · {name}")
-            }
-        }
+        leaf_name(leaf, self.panes, self.overview)
     }
 
     /// The checks of `worktree`, once the daemon sent them.
@@ -298,7 +287,7 @@ impl<'a> Scene<'a> {
             .iter()
             .map(|p| frame_title(&placed, self.leaf_title(&p.leaf)))
             .collect();
-        let badges: Vec<String> = tiled.iter().map(|p| self.badge(p)).collect();
+        let badges: Vec<&str> = tiled.iter().map(|p| self.badge(p)).collect();
         let frames: Vec<Frame<'_>> = tiled
             .iter()
             .zip(titles.iter().zip(&badges))
@@ -311,7 +300,7 @@ impl<'a> Scene<'a> {
         Frames {
             pen,
             frames: &frames,
-            focused: tiled.iter().position(|p| Some(p.leaf.id) == self.focus),
+            focused: tiled.iter().position(|p| self.has_focus(p.leaf.id)),
         }
         .render(panes_area, &mut chrome);
         overlay_cells(&mut grid, &chrome);
@@ -329,9 +318,9 @@ impl<'a> Scene<'a> {
                 frames: &[Frame {
                     outer: rect(placed.outer),
                     title: &title,
-                    badge: &badge,
+                    badge,
                 }],
-                focused: (Some(placed.leaf.id) == self.focus).then_some(0),
+                focused: self.has_focus(placed.leaf.id).then_some(0),
             }
             .render(panes_area, &mut layer);
             overlay_cells(&mut grid, &layer);
@@ -358,8 +347,16 @@ impl<'a> Scene<'a> {
                 .iter()
                 .map(|(key, word)| (key.as_str(), word.as_str()))
                 .collect();
+            let row = panes_area.bottom() - 1;
+            // Copy mode's own position stays in sight, right of the keys.
+            let end = placed
+                .iter()
+                .find(|p| self.keymap.mode() == Mode::Copy && Some(p.leaf.id) == self.focus)
+                .and_then(|p| self.position_label(p)?.1)
+                .filter(|label| label.cells.y == row && label.cells.right() <= self.cols)
+                .map_or(self.cols, |label| label.cells.x);
             HintBar { pen, hints: &hints }.render(
-                Rect::new(origin, panes_area.bottom() - 1, self.cols - origin, 1),
+                Rect::new(origin, row, end.saturating_sub(origin), 1),
                 &mut layer,
             );
             overlay_cells(&mut grid, &layer);
@@ -482,47 +479,25 @@ impl<'a> Scene<'a> {
         };
         StatusBar {
             pen: self.pen,
-            mode: self.keymap.mode().name(),
+            mode: self
+                .overlay
+                .map_or(self.keymap.mode().name(), Overlay::name),
             worktree: &location.name,
             branch: &location.branch,
             dirty: location.dirty,
             note,
             roll_up: &self.roll_up(),
+            prefix: &self.keymap.prefix.to_string(),
         }
         .render(Rect::new(0, self.rows - 1, self.cols, 1), buf);
     }
 
-    /// The badge on a pane's frame: `zoomed` on the pane the tab zooms,
-    /// and how far the pane is scrolled back.
-    fn badge(&self, placed: &Placed) -> String {
-        let scrolled = self.scrolled(placed);
+    /// The badge on a pane's frame: `zoomed` on the pane the tab zooms.
+    fn badge(&self, placed: &Placed) -> &'static str {
         let zoomed = self
             .tab_info()
             .is_some_and(|tab| tab.layout.zoomed == Some(placed.leaf.id));
-        match (zoomed, scrolled.is_empty()) {
-            (false, _) => scrolled,
-            (true, true) => "zoomed".to_owned(),
-            (true, false) => format!("zoomed {scrolled}"),
-        }
-    }
-
-    /// Where a pane's viewport is while it is scrolled back into its
-    /// history: the lines it is up from the live screen, and the lines of
-    /// history there are. Empty at the live screen, and for a pane that
-    /// ended: no holder scrolls its history any more.
-    fn scrolled(&self, placed: &Placed) -> String {
-        placed
-            .leaf
-            .terminal()
-            .filter(|_| placed.content)
-            .filter(|pane| {
-                self.panes
-                    .get(&pane.raw())
-                    .is_some_and(|info| info.state == PaneState::Running)
-            })
-            .and_then(|pane| self.views.get(&pane.raw()))
-            .map(View::scrolled)
-            .unwrap_or_default()
+        if zoomed { "zoomed" } else { "" }
     }
 
     /// Copies a pane's screen into its place, cut to the panes area. A pane
@@ -540,7 +515,7 @@ impl<'a> Scene<'a> {
                         .get(&placed.leaf.id)
                         .copied()
                         .unwrap_or_default(),
-                    focused: Some(placed.leaf.id) == self.focus,
+                    focused: self.has_focus(placed.leaf.id),
                 }
                 .render(rect(placed.inner).intersection(area), &mut layer);
                 overlay_cells(grid, &layer);
@@ -557,7 +532,7 @@ impl<'a> Scene<'a> {
                         .get(&placed.leaf.id)
                         .copied()
                         .unwrap_or_default(),
-                    focused: Some(placed.leaf.id) == self.focus,
+                    focused: self.has_focus(placed.leaf.id),
                 }
                 .render(rect(placed.inner).intersection(area), &mut layer);
                 overlay_cells(grid, &layer);
@@ -612,6 +587,85 @@ impl<'a> Scene<'a> {
         {
             self.ended(grid, placed, info, area);
         }
+        self.position(grid, placed, area);
+    }
+
+    /// A view that is back shows how far on its bottom rule, and a thumb on
+    /// its right rule.
+    fn position(&self, grid: &mut Grid, placed: &Placed, area: Rect) {
+        let Some((position, label)) = self.position_label(placed) else {
+            return;
+        };
+        let pen = self.pen;
+        let mut layer = sentinel(Rect::new(0, 0, self.cols, self.rows));
+        let outer = rect(placed.outer);
+        let rule = outer.right() - 1;
+        let (start, length) = position.thumb(u32::from(outer.height.saturating_sub(2)), 1);
+        for y in start..start + length {
+            let y = outer.y + 1 + y as u16;
+            if y < outer.bottom() - 1 && area.contains(ratatui::layout::Position::new(rule, y)) {
+                layer[(rule, y)].set_char(RULES.thumb).set_style(pen.fg(
+                    if Some(placed.leaf.id) == self.focus {
+                        Tone::Rgb(pen.theme.accent)
+                    } else {
+                        Tone::Rgb(pen.theme.graphite)
+                    },
+                ));
+            }
+        }
+        if let Some(label) = label {
+            let row = rect(label.cells);
+            if area.intersection(row) == row {
+                layer.set_string(
+                    row.x,
+                    row.y,
+                    " ".repeat(usize::from(row.width)),
+                    pen.paper(),
+                );
+                let face = pen.fg(Tone::Rgb(pen.theme.graphite));
+                layer.set_string(row.x + SPACE.pad, row.y, &label.text, face);
+                if let Some((at, new)) = &label.new_at {
+                    layer.set_string(row.x + at, row.y, new, pen.accent());
+                }
+            }
+        }
+        overlay_cells(grid, &layer);
+    }
+
+    /// The position of a placed pane's view, and how it is written.
+    fn position_label(&self, placed: &Placed) -> Option<(Position, Option<Label>)> {
+        // No holder scrolls the history of a pane that ended.
+        let pane = placed
+            .leaf
+            .terminal()
+            .filter(|_| placed.content && placed.frame)
+            .filter(|pane| {
+                self.panes
+                    .get(&pane.raw())
+                    .is_some_and(|info| info.state == PaneState::Running)
+            })?;
+        let position = self.views.get(&pane.raw())?.position()?;
+        Some((position, position.label(placed.outer)))
+    }
+
+    /// The pane whose position is written at a cell of the screen.
+    pub fn position_at(&self, col: u16, row: u16) -> Option<u64> {
+        let at = ratatui::layout::Position::new(col, row);
+        let placed = self.placed();
+        let over = placed
+            .iter()
+            .rev()
+            .find(|p| p.floating && p.holds(col, row))
+            .map(|p| p.leaf.id);
+        placed
+            .iter()
+            .filter(|p| over.is_none_or(|over| p.leaf.id == over))
+            .find(|p| {
+                self.position_label(p)
+                    .and_then(|(_, label)| label)
+                    .is_some_and(|label| rect(label.cells).contains(at))
+            })
+            .and_then(|p| Some(p.leaf.terminal()?.raw()))
     }
 
     fn ended(&self, grid: &mut Grid, placed: &Placed, info: &PaneInfo, area: Rect) {
@@ -895,6 +949,7 @@ mod tests {
             viewport: twyx_protocol::grid::Viewport::default(),
             copy: Default::default(),
             selects: false,
+            fresh_lines: 0,
         });
         view
     }
@@ -908,6 +963,7 @@ mod tests {
             launch: Launch::Command(vec![format!("/bin/p{pane}")]),
             cwd: "/home/n/project".to_owned(),
             title: String::new(),
+            name: format!("p{pane}"),
             agent: None,
             resume: None,
         }
@@ -954,6 +1010,7 @@ mod tests {
                     tab: 7,
                     name: self.tab.to_owned(),
                     layout,
+                    focus: None,
                     lease: Some(lease),
                     cols: tab,
                     rows: 4,
@@ -962,8 +1019,8 @@ mod tests {
             let [first, second] = self.states;
             let mut panes = HashMap::from([(1, info(1, first)), (2, info(2, second))]);
             for (pane, title) in [1, 2].into_iter().zip(self.titles) {
-                if let Some(info) = panes.get_mut(&pane) {
-                    info.title = title.to_owned();
+                if let Some(info) = panes.get_mut(&pane).filter(|_| !title.is_empty()) {
+                    info.name = title.to_owned();
                 }
             }
             let [left, right] = self.views;
@@ -1155,6 +1212,7 @@ mod tests {
         let mut scrolled = view(&["left", "wide"], 18, 2);
         scrolled.viewport.up = 12;
         scrolled.scrollback = 340;
+        scrolled.fresh_lines = 3;
         let rows = texts(
             &Two {
                 views: [scrolled, view(&["right"], 18, 2)],
@@ -1162,16 +1220,17 @@ mod tests {
             }
             .compose(40, 6, 40, 1),
         );
+        // No room for `3 new` on a pane this narrow.
         assert!(
-            rows[1].starts_with("╭─ p1 ── [12/340] ─╮ ╭─ p2 ─"),
+            rows[4].starts_with("╰─────── 12 / 340 ─╯ ╰──"),
             "{:?}",
-            rows[1]
+            rows[4]
         );
-        assert!(!rows[1].contains("[0/"), "{:?}", rows[1]);
+        assert!(rows[2].ends_with("│") && rows[3].contains('┃'), "{rows:?}");
         assert!(rows[5].contains("NORMAL"), "no mode opens: {:?}", rows[5]);
         // At the live screen the frame says nothing.
         let rows = screen(40, 6, 40, 1, [PaneState::Running, PaneState::Running]);
-        assert!(!rows[1].contains('['), "{:?}", rows[1]);
+        assert!(!rows[4].contains('/'), "{:?}", rows[4]);
     }
 
     #[test]
@@ -1187,7 +1246,7 @@ mod tests {
             }
             .compose(40, 6, 40, 1),
         );
-        assert!(!rows[1].contains('['), "{:?}", rows[1]);
+        assert!(!rows[4].contains('/'), "{:?}", rows[4]);
     }
 
     #[test]
@@ -1361,6 +1420,7 @@ mod tests {
                 viewport: twyx_protocol::grid::Viewport::default(),
                 copy: Default::default(),
                 selects: false,
+                fresh_lines: 0,
             });
             view
         };

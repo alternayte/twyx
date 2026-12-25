@@ -33,7 +33,8 @@ use twyx_core::links::Target;
 use twyx_core::paths::Paths;
 use twyx_core::theme::DESKTOP;
 use twyx_protocol::client::{
-    FromDaemon, Launch, PaneInfo, PaneState, Place, TabInfo, ToDaemon, WorkspaceInfo, request,
+    FromDaemon, Launch, PaneInfo, PaneState, Place, TabInfo, ToDaemon, WorkspaceInfo, leaf_name,
+    request,
 };
 use twyx_protocol::connection;
 use twyx_protocol::dialog::{Answer, Dialog, Purpose};
@@ -42,6 +43,7 @@ use twyx_protocol::grid::{Frame, MouseMode, Snapshot};
 use twyx_protocol::holder::{CopyAction, SelectAction, SelectUnit};
 use twyx_protocol::input::{InputEvent, Modifiers, MouseAction, MouseEvent};
 use twyx_protocol::palette::{Choice, Entry, Pick, Picker, Scope, entries};
+use twyx_protocol::position::{EDGE_SCROLL, edge_lines};
 use twyx_protocol::review::{Action as ReviewAction, Reviews};
 use twyx_protocol::view::{Selection, View};
 use twyx_protocol::wheel::{Axis, Over, Travel, Turn, Wheel};
@@ -140,18 +142,7 @@ impl Shared {
     }
 
     fn title(&self, leaf: &Leaf) -> String {
-        match &leaf.content {
-            Content::Pane(pane) => self
-                .panes
-                .get(&pane.raw())
-                .map(PaneInfo::label)
-                .unwrap_or_default(),
-            Content::Review(_) => "review".to_owned(),
-            Content::Document(path) => std::path::Path::new(path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        }
+        leaf_name(leaf, &self.panes, self.workspaces.overview.as_ref())
     }
 }
 
@@ -185,6 +176,9 @@ enum Drag {
         /// waits for until the pointer moves off its cell.
         started: bool,
         head: (u16, u16),
+        /// Rows the pointer is past the pane's top, negative, or its
+        /// bottom.
+        past: i32,
     },
     /// The pane took the press; its moves and release go to it too.
     Pane,
@@ -272,6 +266,8 @@ pub struct Terminal {
     /// scrolled.
     document_leaves: Vec<DocumentLeaf>,
     document_scroll: HashMap<LeafId, gpui::ScrollHandle>,
+    /// Where the key sheet is scrolled.
+    keys_scroll: gpui::ScrollHandle,
     /// The remote images readers allowed, by address.
     pictures: HashMap<String, Picture>,
     /// The wheel's turn over a review leaf not yet taken as a hunk step.
@@ -289,6 +285,8 @@ pub struct Terminal {
     /// The tab a drag along the tab bar holds, the pointer's last x, and
     /// whether the user heard that the daemon cannot move tabs.
     tab_drag: Option<(u64, f32, bool)>,
+    /// When a drag past a pane's edge scrolls it next.
+    edge: std::time::Instant,
     highlighter: Highlighter,
     /// The unread count the Dock badge shows.
     badge: usize,
@@ -410,6 +408,7 @@ impl Terminal {
             review_leaves: Vec::new(),
             document_leaves: Vec::new(),
             document_scroll: HashMap::new(),
+            keys_scroll: gpui::ScrollHandle::new(),
             pictures: HashMap::new(),
             review_wheel: 0.0,
             pane_wheel: Travel::default(),
@@ -419,6 +418,7 @@ impl Terminal {
             tab_wheel: 0.0,
             tab_drag: None,
             highlighter: Highlighter::default(),
+            edge: std::time::Instant::now(),
             badge: 0,
             colours_sent: None,
             focused: true,
@@ -603,6 +603,7 @@ impl Terminal {
                     for effect in effects {
                         terminal.apply(effect);
                     }
+                    terminal.scroll_edge();
                     if terminal.reload() {
                         cx.notify();
                     }
@@ -758,6 +759,7 @@ impl Terminal {
         }
     }
 
+    /// Sends an event to the focused pane.
     fn send(&self, event: InputEvent) {
         self.request(ToDaemon::Input(event));
     }
@@ -889,7 +891,8 @@ impl Terminal {
             cx.notify();
             return;
         }
-        // The key sheet takes every key while it shows; these close it.
+        // The key sheet takes every key while it shows: these close it, and
+        // the others that mean something there scroll it.
         if self.keys {
             if matches!(
                 event.keystroke.key.as_str(),
@@ -897,8 +900,10 @@ impl Terminal {
             ) || event.keystroke.key_char.as_deref() == Some("?")
             {
                 self.keys = false;
-                cx.notify();
+            } else {
+                self.scroll_key_sheet(event.keystroke.key.as_str());
             }
+            cx.notify();
             return;
         }
 
@@ -908,11 +913,11 @@ impl Terminal {
             None if self.keymap.mode() == Mode::Normal => Outcome::ToPane,
             None => Outcome::Consumed,
         };
-        // Copy mode lives in the pane's holder; it opens and closes with the
-        // keymap's copy mode.
         let after = self.keymap.mode();
         if before != after && (before == Mode::Copy || after == Mode::Copy) {
             let pane = focused_pane(&self.shared());
+            // Copy mode lives in the pane's holder; it opens and closes with the
+            // keymap's copy mode.
             self.copying = pane.filter(|_| after == Mode::Copy);
             self.request(ToDaemon::Copy(if after == Mode::Copy {
                 CopyAction::Enter
@@ -998,12 +1003,35 @@ impl Terminal {
                 shared
                     .panes
                     .get(&pane)
-                    .map(PaneInfo::label)
+                    .map(|pane| pane.name.clone())
                     .unwrap_or_default()
             },
             files,
             scope,
         )
+    }
+
+    /// The name of what is open over the panes and takes the keys.
+    fn front(&self, shared: &Shared) -> Option<String> {
+        if let Some(dialog) = &shared.dialog {
+            return Some(dialog.title().to_owned());
+        }
+        if self.keys {
+            return Some("keys".to_owned());
+        }
+        if let Some(picker) = &self.picker {
+            return Some(picker.scope.title().to_owned());
+        }
+        if self.finder.is_some() {
+            return Some("find in files".to_owned());
+        }
+        self.list.map(|list| {
+            match list {
+                List::Inbox { .. } => "inbox",
+                List::Checks { .. } => "checks",
+            }
+            .to_owned()
+        })
     }
 
     /// Does what a palette entry stands for.
@@ -1031,6 +1059,7 @@ impl Terminal {
             }
             Command::Help => {
                 self.keys = true;
+                self.keys_scroll = gpui::ScrollHandle::new();
                 cx.notify();
             }
             command @ (Command::ToggleSidebar
@@ -1235,6 +1264,14 @@ impl Terminal {
         let Some((col, row)) = self.cell(event.position) else {
             return;
         };
+        // The position on a pane's bottom rule goes back to its live screen.
+        if let Some(pane) = self.position_at(col, row) {
+            self.request(ToDaemon::Scroll {
+                pane,
+                lines: i32::MAX,
+            });
+            return;
+        }
         let placement = &self.placement;
         if let Some(floating) = placement
             .placed
@@ -1381,6 +1418,7 @@ impl Terminal {
                 unit,
                 started,
                 head: local,
+                past: 0,
             });
         } else {
             self.drag = Some(Drag::Select);
@@ -1391,6 +1429,21 @@ impl Terminal {
             });
         }
         cx.notify();
+    }
+
+    /// The pane whose position is written at a cell.
+    fn position_at(&self, col: u16, row: u16) -> Option<u64> {
+        let target = under(&self.placement.placed, col, row).filter(|p| p.content)?;
+        let pane = target.leaf.terminal()?.raw();
+        let shared = self.shared();
+        let cells = shared
+            .views
+            .get(&pane)
+            .filter(|_| running(&shared, pane))?
+            .position()?
+            .label(target.outer)?
+            .cells;
+        (row == cells.y && (cells.x..cells.right()).contains(&col)).then_some(pane)
     }
 
     /// Whether the pane's holder keeps the selection: a daemon of client
@@ -1412,6 +1465,84 @@ impl Terminal {
         self.request(ToDaemon::Select {
             pane,
             action: SelectAction::Start { col, row, unit },
+        });
+    }
+
+    /// Takes the end of the selection a drag makes to the pointer, or to the
+    /// edge of the pane that it is past.
+    fn hold_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(Drag::Held {
+            pane,
+            anchor,
+            unit,
+            started,
+            head,
+            past: before,
+        }) = self.drag
+        else {
+            return;
+        };
+        let placement = &self.placement;
+        let target = placement
+            .placed
+            .iter()
+            .find(|p| p.leaf.terminal().map(|each| each.raw()) == Some(pane));
+        let (Some(target), Some(grid)) = (target, &placement.grid) else {
+            return;
+        };
+        let inner = target.inner;
+        let (x, y) = grid.past(position);
+        let within = |at: i32, from: u16, to: u16| {
+            at.clamp(i32::from(from), i32::from(to.saturating_sub(1).max(from))) as u16
+        };
+        let col = within(x, inner.x, inner.right()) - inner.x;
+        let row = within(y, inner.y, inner.bottom());
+        let past = y - i32::from(row);
+        let at = (col, row - inner.y);
+        if at == head && past == before && (started || at == anchor) {
+            return;
+        }
+        if !started {
+            self.select_start(pane, anchor, unit);
+        }
+        self.drag = Some(Drag::Held {
+            pane,
+            anchor,
+            unit,
+            started: true,
+            head: at,
+            past,
+        });
+        if past != 0 && before == 0 {
+            // The history scrolls at once, then at a steady rate.
+            self.edge = std::time::Instant::now();
+            self.scroll_edge();
+        } else if at != head || !started {
+            self.extend(pane, at, 0);
+        }
+        cx.notify();
+    }
+
+    /// Scrolls the history of a pane while a drag holds the pointer past its
+    /// edge, when it is time.
+    fn scroll_edge(&mut self) {
+        let Some(Drag::Held {
+            pane, head, past, ..
+        }) = self.drag
+        else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        if past != 0 && now >= self.edge {
+            self.edge = now + EDGE_SCROLL;
+            self.extend(pane, head, edge_lines(past));
+        }
+    }
+
+    fn extend(&mut self, pane: u64, (col, row): (u16, u16), scroll: i32) {
+        self.request(ToDaemon::Select {
+            pane,
+            action: SelectAction::Extend { col, row, scroll },
         });
     }
 
@@ -1505,6 +1636,10 @@ impl Terminal {
             cx.notify();
             return;
         }
+        if let Drag::Held { .. } = drag {
+            self.hold_to(event.position, cx);
+            return;
+        }
         let Some((col, row)) = self.cell(event.position) else {
             return;
         };
@@ -1554,48 +1689,8 @@ impl Terminal {
                     cx.notify();
                 }
             }
-            Drag::Held {
-                pane,
-                anchor,
-                unit,
-                started,
-                head,
-            } => {
-                let Some(target) = self
-                    .placement
-                    .placed
-                    .iter()
-                    .find(|p| p.leaf.terminal().map(|each| each.raw()) == Some(pane))
-                else {
-                    return;
-                };
-                let inner = target.inner;
-                let at = (
-                    col.clamp(inner.x, inner.right().saturating_sub(1)) - inner.x,
-                    row.clamp(inner.y, inner.bottom().saturating_sub(1)) - inner.y,
-                );
-                if at == head && (started || at == anchor) {
-                    return;
-                }
-                if !started {
-                    self.select_start(pane, anchor, unit);
-                }
-                self.drag = Some(Drag::Held {
-                    pane,
-                    anchor,
-                    unit,
-                    started: true,
-                    head: at,
-                });
-                self.request(ToDaemon::Select {
-                    pane,
-                    action: SelectAction::Extend {
-                        col: at.0,
-                        row: at.1,
-                        scroll: 0,
-                    },
-                });
-            }
+            // Handled above, wherever the pointer is.
+            Drag::Held { .. } => {}
             Drag::Select => {
                 let Some(selection) = self.selection else {
                     return;
@@ -1912,6 +2007,13 @@ impl Terminal {
             height: tab.rows,
         };
         let placed = tab.layout.place(area);
+        // While something is open over the panes, it takes the keys and no
+        // pane has the focus.
+        let front = if self.front(&shared).is_some() {
+            None
+        } else {
+            shared.leaf
+        };
         self.review_leaves = placed
             .iter()
             .filter(|p| p.frame && p.content)
@@ -1924,7 +2026,7 @@ impl Terminal {
                         worktree,
                         bounds,
                         cols: p.inner.width,
-                        focused: Some(p.leaf.id) == shared.leaf,
+                        focused: Some(p.leaf.id) == front,
                     })
                 }
                 Content::Pane(_) | Content::Document(_) => None,
@@ -1939,7 +2041,7 @@ impl Terminal {
                 DocumentLeaf {
                     leaf: p.leaf.id,
                     bounds,
-                    focused: Some(p.leaf.id) == shared.leaf,
+                    focused: Some(p.leaf.id) == front,
                 }
             })
             .collect();
@@ -1947,7 +2049,7 @@ impl Terminal {
             if !each.frame {
                 continue;
             }
-            let focused = Some(each.leaf.id) == shared.leaf;
+            let focused = Some(each.leaf.id) == front;
             let title = shared.title(&each.leaf);
             let title = if each.floating {
                 title
@@ -1975,7 +2077,7 @@ impl Terminal {
                 });
             // At the live screen, and in a pane that ended, there is nothing
             // to say: no holder scrolls its history any more.
-            let badge = view
+            let position = view
                 .as_ref()
                 .filter(|_| {
                     each.content
@@ -1984,24 +2086,20 @@ impl Terminal {
                             .terminal()
                             .is_some_and(|pane| running(&shared, pane.raw()))
                 })
-                .map(View::scrolled)
-                .unwrap_or_default();
+                .and_then(View::position);
             let selection = self.selection.filter(|selection| {
                 each.leaf.terminal().map(|pane| pane.raw()) == Some(selection.pane)
             });
             scene.leaves.push(Shown {
                 placed: each.clone(),
                 title,
-                badge,
+                position,
                 view,
                 focused,
                 selection,
             });
         }
-        if let Some(focused) = placed
-            .iter()
-            .find(|p| p.frame && Some(p.leaf.id) == shared.leaf)
-        {
+        if let Some(focused) = placed.iter().find(|p| p.frame && Some(p.leaf.id) == front) {
             let to = grid.frame(focused.outer);
             let mark = self
                 .mark
@@ -2317,6 +2415,7 @@ impl Render for Terminal {
                 .map(|shown| self.document_leaf(shown, tones, cx)),
         );
         let over = Arc::clone(&scene);
+        let selecting = matches!(self.drag, Some(Drag::Held { .. })).then(|| cx.entity());
         let tab_bar = self.tab_bar(tones, reduced, cx);
         let status_bar = self.status_bar(tones, cx);
         let sheet = self.keys.then(|| self.key_sheet(tones, window));
@@ -2411,8 +2510,20 @@ impl Render for Terminal {
                     .child(
                         canvas(
                             |_, _, _| {},
-                            move |_, _, window, cx| {
+                            move |bounds, _, window, cx| {
                                 panes::paint(&scene, Layer::Tiled, window, cx);
+                                let Some(terminal) = selecting else {
+                                    return;
+                                };
+                                // A selection goes on past the panes, and
+                                // past the window.
+                                window.on_mouse_event(
+                                    move |event: &MouseMoveEvent, phase, _, cx| {
+                                        if phase.bubble() && !bounds.contains(&event.position) {
+                                            terminal.update(cx, |this, cx| this.on_move(event, cx));
+                                        }
+                                    },
+                                );
                             },
                         )
                         .absolute()

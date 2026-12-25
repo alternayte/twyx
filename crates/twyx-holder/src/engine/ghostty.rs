@@ -33,6 +33,10 @@ use crate::history::Entry;
 
 mod read;
 mod select;
+mod sight;
+
+use sight::Place;
+pub use sight::Sight;
 
 /// What [`Ghostty::forget_program`] resets: a held frame, an open link,
 /// kitty key flags, mouse and focus reports, bracketed paste, application
@@ -61,6 +65,11 @@ pub struct Ghostty {
     scheme: Rc<std::cell::Cell<Option<ColorScheme>>>,
     /// The mouse selection, outside copy mode.
     selection: select::MouseSelection,
+    /// The last line there was when the viewport left the live screen.
+    left: Option<TrackedGridRef>,
+    /// A place in the history of the screen that is not active now, such as
+    /// the shell's while a full-screen program runs.
+    away: Option<Place>,
 }
 
 /// Copy mode: a cursor over the screen and scrollback, the selection's
@@ -198,6 +207,8 @@ impl Ghostty {
             reply: Rc::new(RefCell::new(Box::new(std::io::sink()))),
             scheme,
             selection: select::MouseSelection::default(),
+            left: None,
+            away: None,
         };
         engine.answer_to(answerback).ok()?;
         Some(engine)
@@ -271,6 +282,7 @@ impl Ghostty {
             viewport: Viewport::default(),
             links: Vec::new(),
             copy: CopyStatus::default(),
+            fresh_lines: 0,
         }
     }
 }
@@ -478,6 +490,7 @@ impl Ghostty {
             viewport: self.viewport(),
             links: self.links.take_used(),
             copy: self.copy_status(),
+            fresh_lines: self.fresh_lines(),
         }
     }
 

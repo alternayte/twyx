@@ -24,21 +24,27 @@ twyx has two clients: the TUI and the desktop app. Both attach to the same daemo
 | Copy mode with search | full | full |
 | Select text with the mouse and copy it, as the engine has it: a wrapped line as one line | full | full |
 | Double click for a word, triple click for a line | full | full |
-| A drag past the pane's edge scrolls its history | full | none: the selection stops at the edge |
+| A drag past the pane's edge scrolls its history | full | full |
 | Copy on release, with a note of what was copied | full | none: `cmd-c` copies |
 | Mouse wheel to the pane | full | full |
-| Wheel scrollback without copy mode, on the pane under the pointer, with its position on the frame | full | full: a trackpad moves the text with the fingers |
+| Wheel scrollback without copy mode, on the pane under the pointer, with its position and `N new` on the frame | full | full: a trackpad moves the text with the fingers |
 | Open a link from pane output (OSC 8) | full: your terminal opens it | full: cmd-click shows the target first |
 | Click a plain URL or a `file:line` path in pane output, wrapped or not, to open it in the browser or in Neovim | full: `ctrl`-click or `alt`-click; over SSH the URL is copied | full: `cmd`-click, `ctrl`-click on Linux |
 | Underline a URL or a path while the modifier is held | none: the TUI does not see the modifier alone | none: only OSC 8 links are underlined |
 | Files dropped on a pane paste their paths, quoted for a shell | none: your terminal pastes them, into the focused pane | full |
 | Two clients on one tab, with the size lease | full | full |
+| A scroll position, copy cursor, selection and search for each client | full | full |
 
 ## Projects and workspaces
 
 | Feature | TUI | Desktop |
 |---|---|---|
 | Sidebar: projects, worktrees, workspaces, panes, agents | full | full |
+| Sidebar opens by itself when an agent runs | full, from 140 columns | none: it is open from the start |
+| Pane names from the agent, the program or the directory | full | full |
+| Agent state as a word in the sidebar, palette and switcher | full | full |
+| Prefix in the status bar | full | full |
+| Hint bar for the open mode, the way out first | full | full |
 | Status marks and their roll-up | full | full |
 | Worktree actions: new, remove, set up | full | full |
 | Workspace switcher | full | full |

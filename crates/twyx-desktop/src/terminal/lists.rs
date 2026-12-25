@@ -232,8 +232,7 @@ impl Terminal {
                             .flex_col()
                             .child(
                                 div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .truncate()
                                     .when(line.strong, |text| {
                                         text.font_weight(FontWeight::SEMIBOLD)
                                     })
@@ -241,8 +240,7 @@ impl Terminal {
                             )
                             .child(
                                 div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_size(px(DESKTOP.size.caption))
                                     .text_color(tones.graphite)
                                     .child(line.detail),

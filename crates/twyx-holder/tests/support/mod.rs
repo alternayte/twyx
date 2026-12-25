@@ -29,6 +29,8 @@ pub struct Seen {
     pub copy: CopyStatus,
     /// Whether the last frame or snapshot said the holder selects.
     pub selects: bool,
+    /// The holder keeps this client a view of its own.
+    pub own: bool,
     pub clipboard: Vec<String>,
     /// The text of each mouse selection copied, with the client it was for.
     pub selected: Vec<(u64, String)>,
@@ -69,6 +71,7 @@ impl Pane {
             build: "test".to_owned(),
             spawn,
             scrollback_lines: 1000,
+            scrollback_bytes: None,
             exit_grace: Duration::from_millis(100),
             history: None,
         };
@@ -259,7 +262,9 @@ fn follow(mut reader: BufReader<UnixStream>, seen: &Mutex<Seen>) {
                 seen.copy = snapshot.copy;
                 seen.selects = snapshot.selects;
             }
-            FromHolder::Frame { body, .. } => {
+            FromHolder::Own { own, .. } => seen.own = own,
+            FromHolder::Frame { .. } if seen.own => {}
+            FromHolder::Frame { body, .. } | FromHolder::OwnFrame { body, .. } => {
                 let frame: Frame = wire::decode_body(&body).expect("decode a frame");
                 seen.rows
                     .resize(usize::from(frame.screen.rows), Row { cells: Vec::new() });

@@ -40,7 +40,7 @@
 //! its history, with no mode to leave: the next key typed into the pane
 //! brings it back.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use twyx_core::keys::Mode;
@@ -50,6 +50,7 @@ use twyx_core::select::Clicks;
 use twyx_protocol::client::{PaneState, TOO_OLD_TO_MOVE, ToDaemon};
 use twyx_protocol::grid::MouseMode;
 use twyx_protocol::holder::{SelectAction, SelectUnit};
+use twyx_protocol::position::{EDGE_SCROLL, edge_lines};
 pub use twyx_protocol::view::Selection;
 use twyx_protocol::view::View;
 use twyx_protocol::wheel::{Over, Wheel};
@@ -104,13 +105,6 @@ struct Held {
     /// When the history scrolls next, while the pointer is past an edge.
     next_scroll: Option<Instant>,
 }
-
-/// How often a drag past a pane's edge scrolls its history.
-const AUTOSCROLL: Duration = Duration::from_millis(50);
-
-/// The most lines one step of that scrolls, the further past the edge the
-/// faster.
-const AUTOSCROLL_LINES: i32 = 4;
 
 /// What the client does with one mouse event.
 #[derive(Debug, Clone, PartialEq)]
@@ -198,9 +192,9 @@ impl Mouse {
         if held.next_scroll.is_none_or(|due| due > now) {
             return Vec::new();
         }
-        held.next_scroll = Some(now + AUTOSCROLL);
+        held.next_scroll = Some(now + EDGE_SCROLL);
         self.drag = Some(Drag::Held(held));
-        vec![held.extend(scroll_lines(held.past))]
+        vec![held.extend(edge_lines(held.past))]
     }
 
     pub fn selection(&self) -> Option<Selection> {
@@ -249,6 +243,14 @@ impl Mouse {
         }
         if on_tab_bar(scene, mouse) {
             actions.extend(self.press_tab(scene, col));
+            return actions;
+        }
+        // The position on a pane's bottom rule goes back to its live screen.
+        if let Some(pane) = scene.position_at(col, row) {
+            actions.push(Action::Send(ToDaemon::Scroll {
+                pane,
+                lines: i32::MAX,
+            }));
             return actions;
         }
 
@@ -424,8 +426,8 @@ impl Mouse {
         }
         let scroll = if past != 0 && held.past == 0 {
             // The history scrolls at once, then at a steady rate.
-            held.next_scroll = Some(Instant::now() + AUTOSCROLL);
-            scroll_lines(past)
+            held.next_scroll = Some(Instant::now() + EDGE_SCROLL);
+            edge_lines(past)
         } else {
             0
         };
@@ -731,11 +733,6 @@ fn select(pane: u64, action: SelectAction) -> Action {
     Action::Send(ToDaemon::Select { pane, action })
 }
 
-/// The lines one step of a drag past an edge scrolls, up when negative.
-fn scroll_lines(past: i32) -> i32 {
-    past.clamp(-AUTOSCROLL_LINES, AUTOSCROLL_LINES)
-}
-
 /// Whether the pane's holder keeps the selection: a holder of minor 8 or
 /// later, which still runs, outside copy mode, which has the holder's
 /// selection. Copy mode is only ever in the focused pane, where a press
@@ -813,6 +810,8 @@ fn tab_area(scene: &Scene<'_>) -> Option<Cells> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use std::collections::HashMap;
 
     use crossterm::event::KeyModifiers;
@@ -910,6 +909,7 @@ mod tests {
                     tab: 7,
                     name: "main".to_owned(),
                     layout,
+                    focus: None,
                     lease: Some(1),
                     cols: 20,
                     rows: 4,
@@ -923,6 +923,7 @@ mod tests {
                 launch: Launch::Shell,
                 cwd: "/home/n/project".to_owned(),
                 title: String::new(),
+                name: String::new(),
                 agent: None,
                 resume: None,
             };
@@ -1493,6 +1494,7 @@ mod tests {
                             tab: Self::tab(index),
                             name: name.clone(),
                             layout,
+                            focus: None,
                             lease: Some(1),
                             cols: self.cols,
                             rows: 4,

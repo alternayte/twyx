@@ -492,47 +492,54 @@ impl Command {
             Command::ToggleFloating => "float".to_owned(),
             Command::NextTab => "next".to_owned(),
             Command::PreviousTab => "previous".to_owned(),
-            Command::GoToTab(_) => "tab".to_owned(),
+            Command::GoToTab(_) => "go to tab".to_owned(),
             Command::RenameTab => "rename".to_owned(),
             Command::Palette => "palette".to_owned(),
             Command::Help => "keys".to_owned(),
             Command::Detach => "detach".to_owned(),
             Command::Enter(mode) => mode.name().to_owned(),
-            Command::CopyMove(
-                CopyMotion::WordForward
-                | CopyMotion::WordBack
-                | CopyMotion::WordEnd
-                | CopyMotion::BigWordForward
-                | CopyMotion::BigWordBack
-                | CopyMotion::BigWordEnd,
-            ) => "word".to_owned(),
-            Command::CopyMove(CopyMotion::PreviousPrompt | CopyMotion::NextPrompt) => {
-                "prompt".to_owned()
+            Command::CopyMove(motion) => match motion {
+                CopyMotion::Left | CopyMotion::Right | CopyMotion::Up | CopyMotion::Down => "move",
+                CopyMotion::WordForward => "next word",
+                CopyMotion::WordBack => "previous word",
+                CopyMotion::WordEnd => "word end",
+                CopyMotion::BigWordForward => "next WORD",
+                CopyMotion::BigWordBack => "previous WORD",
+                CopyMotion::BigWordEnd => "WORD end",
+                CopyMotion::PreviousPrompt => "previous prompt",
+                CopyMotion::NextPrompt => "next prompt",
+                CopyMotion::LineStart => "line start",
+                CopyMotion::LineEnd => "line end",
+                CopyMotion::Top => "top",
+                CopyMotion::Bottom => "end",
+                CopyMotion::HalfPageUp => "half page up",
+                CopyMotion::HalfPageDown => "half page down",
+                CopyMotion::PageUp => "page up",
+                CopyMotion::PageDown => "page down",
             }
-            Command::CopyMove(CopyMotion::LineStart | CopyMotion::LineEnd) => "line".to_owned(),
-            Command::CopyMove(CopyMotion::Top | CopyMotion::Bottom) => "top/end".to_owned(),
-            Command::CopyMove(_) => "move".to_owned(),
+            .to_owned(),
             Command::CopySelect => "select".to_owned(),
-            Command::CopySelectLine => "line".to_owned(),
+            Command::CopySelectLine => "select line".to_owned(),
             Command::CopyYank => "copy".to_owned(),
             Command::CopySearch => "search".to_owned(),
             Command::CopySearchBack => "search up".to_owned(),
-            Command::CopyNext => "next".to_owned(),
-            Command::CopyPrevious => "previous".to_owned(),
+            Command::CopyNext => "next match".to_owned(),
+            Command::CopyPrevious => "previous match".to_owned(),
             Command::ToggleSidebar => "sidebar".to_owned(),
             Command::Switcher => "switch".to_owned(),
             Command::SidebarUp | Command::SidebarDown => "move".to_owned(),
             Command::SidebarOpen => "open".to_owned(),
-            Command::NextWorkspace => "next".to_owned(),
-            Command::PreviousWorkspace => "previous".to_owned(),
+            Command::NextWorkspace | Command::PreviousWorkspace => "workspace".to_owned(),
             Command::NewWorktree => "new worktree".to_owned(),
             Command::RemoveWorktree => "remove".to_owned(),
             Command::SetupWorktree => "set up".to_owned(),
             Command::OpenProject => "open project".to_owned(),
-            Command::LastPane | Command::LastTab | Command::LastWorkspace => "last".to_owned(),
-            Command::GoToWorkspace(_) => "workspace".to_owned(),
+            Command::LastPane => "last pane".to_owned(),
+            Command::LastTab => "last tab".to_owned(),
+            Command::LastWorkspace => "last workspace".to_owned(),
+            Command::GoToWorkspace(_) => "go to workspace".to_owned(),
             Command::Run(_) => "run".to_owned(),
-            Command::MoveTabLeft | Command::MoveTabRight => "move".to_owned(),
+            Command::MoveTabLeft | Command::MoveTabRight => "move tab".to_owned(),
         }
     }
 
@@ -927,73 +934,40 @@ impl Keymap {
         }
     }
 
-    /// The hint bar for the current mode: one entry per command, with its
-    /// first key. Arrows and the vim keys for one command show once.
+    /// The hint bar for the current mode: the key that leaves it, then one
+    /// entry per command with its first key. The four directions of one
+    /// command, the sidebar's rows, its workspaces and the nine tabs share an
+    /// entry each.
     pub fn hints(&self) -> Vec<(String, String)> {
-        let mut seen: Vec<String> = Vec::new();
-        let mut hints = Vec::new();
+        let mut hints: Vec<(String, String)> = Vec::new();
+        if self.mode != Mode::Normal {
+            hints.push(("esc".to_owned(), "back".to_owned()));
+        }
         for (chord, command) in self.bindings(self.mode) {
             let word = match command {
+                Command::Run(index) => self
+                    .run(*index)
+                    .map_or_else(|| command.hint(), crate::runs::Run::hint),
+                command => command.hint(),
+            };
+            if hints.iter().any(|(_, shown)| *shown == word) {
+                continue;
+            }
+            let keys = match command {
                 Command::Focus(_)
                 | Command::Resize(_)
                 | Command::Swap(_)
                 | Command::MoveFloating(_)
                 | Command::CopyMove(
                     CopyMotion::Left | CopyMotion::Right | CopyMotion::Up | CopyMotion::Down,
-                ) => {
-                    let word = command.hint();
-                    if seen.contains(&word) {
-                        continue;
-                    }
-                    hints.push(("hjkl".to_owned(), word.clone()));
-                    seen.push(word);
-                    continue;
-                }
-                Command::SidebarUp | Command::SidebarDown => {
-                    if !seen.iter().any(|word| word == "sidebar jk") {
-                        seen.push("sidebar jk".to_owned());
-                        hints.push(("jk".to_owned(), "move".to_owned()));
-                    }
-                    continue;
-                }
-                Command::NextWorkspace | Command::PreviousWorkspace => {
-                    if !seen.iter().any(|word| word == "workspace hl") {
-                        seen.push("workspace hl".to_owned());
-                        hints.push(("hl".to_owned(), "workspace".to_owned()));
-                    }
-                    continue;
-                }
-                Command::GoToTab(_) => {
-                    if seen.iter().any(|word| word == "tab 1-9") {
-                        continue;
-                    }
-                    seen.push("tab 1-9".to_owned());
-                    hints.push(("1-9".to_owned(), "tab".to_owned()));
-                    continue;
-                }
-                Command::GoToWorkspace(_) => {
-                    if !seen.iter().any(|word| word == "workspace 1-9") {
-                        seen.push("workspace 1-9".to_owned());
-                        hints.push(("1-9".to_owned(), "workspace".to_owned()));
-                    }
-                    continue;
-                }
-                Command::Run(index) => self
-                    .run(*index)
-                    .map_or_else(|| command.hint(), crate::runs::Run::hint),
-                command => command.hint(),
+                ) => "hjkl".to_owned(),
+                Command::SidebarUp | Command::SidebarDown => "jk".to_owned(),
+                Command::NextWorkspace | Command::PreviousWorkspace => "hl".to_owned(),
+                Command::GoToTab(_) | Command::GoToWorkspace(_) => "1-9".to_owned(),
+                Command::MoveTabLeft | Command::MoveTabRight => "HL".to_owned(),
+                _ => chord.to_string(),
             };
-            // A second key for a command already shown adds nothing, nor
-            // does a second copy motion of the same kind.
-            if hints.iter().any(|(_, shown)| *shown == word)
-                && matches!(command, Command::CopyYank | Command::CopyMove(_))
-            {
-                continue;
-            }
-            hints.push((chord.to_string(), word));
-        }
-        if self.mode != Mode::Normal {
-            hints.push(("esc".to_owned(), "back".to_owned()));
+            hints.push((keys, word));
         }
         hints
     }
@@ -1022,7 +996,7 @@ impl Keymap {
             };
             let mut rows = self.rows(mode);
             if mode == Mode::Command {
-                rows.push((prefix.clone(), "send the prefix to the pane".to_owned()));
+                rows.push((prefix.clone(), "send it to the pane".to_owned()));
             } else {
                 rows.push(("esc".to_owned(), "leave the mode".to_owned()));
             }
@@ -1458,7 +1432,7 @@ mod tests {
         assert!(
             keymap
                 .hints()
-                .contains(&("1-9".to_owned(), "workspace".to_owned()))
+                .contains(&("1-9".to_owned(), "go to workspace".to_owned()))
         );
         let sheet = keymap.sheet();
         let workspace = sheet
@@ -1586,16 +1560,40 @@ mod tests {
     }
 
     #[test]
-    fn hints_show_each_command_once_and_end_with_esc() {
-        let mut keymap = Keymap::default();
-        press(&mut keymap, "ctrl-g r");
-        assert_eq!(
-            keymap.hints(),
-            [
-                ("hjkl".to_owned(), "resize".to_owned()),
-                ("esc".to_owned(), "back".to_owned())
-            ]
-        );
+    fn hints_start_with_the_way_out_and_leave_no_command_out() {
+        for (mode, name) in Mode::BOUND {
+            let keymap = Keymap {
+                mode,
+                ..Keymap::default()
+            };
+            let hints = keymap.hints();
+            assert_eq!(hints[0], ("esc".to_owned(), "back".to_owned()), "{name}");
+            // Two commands with one word would show as one key.
+            let mut words: Vec<(String, Vec<Command>)> = Vec::new();
+            for (_, command) in keymap.bindings(mode) {
+                match words.iter_mut().find(|(word, _)| *word == command.hint()) {
+                    Some((_, commands)) => commands.push(*command),
+                    None => words.push((command.hint(), vec![*command])),
+                }
+            }
+            assert_eq!(hints.len(), words.len() + 1, "{name}");
+            for (word, commands) in words {
+                let shared = [
+                    "focus",
+                    "resize",
+                    "move",
+                    "move tab",
+                    "go to tab",
+                    "go to workspace",
+                    "workspace",
+                ];
+                assert!(
+                    commands.windows(2).all(|pair| pair[0] == pair[1])
+                        || shared.contains(&word.as_str()),
+                    "{name}: {word} names {commands:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1623,10 +1621,7 @@ mod tests {
         assert!(command.rows.contains(&("?".to_owned(), "help".to_owned())));
         assert_eq!(
             command.rows.last(),
-            Some(&(
-                "ctrl-g".to_owned(),
-                "send the prefix to the pane".to_owned()
-            ))
+            Some(&("ctrl-g".to_owned(), "send it to the pane".to_owned()))
         );
         let pane = &sheet[1];
         assert_eq!(pane.opens, None, "no command mode key opens it now");

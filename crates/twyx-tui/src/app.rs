@@ -494,6 +494,11 @@ fn run(
     if let Some(colours) = screen.pane_colours() {
         let _ = daemon.outgoing.send(ToDaemon::Colours(colours));
     }
+    // Whether the user opened or closed the sidebar, here or in an earlier
+    // client. Until they do, it opens with the first agent session on a
+    // terminal wide enough, and stays when the agents end.
+    let mut sidebar_choice = daemon.hello.sidebar;
+    let mut agent_seen = false;
     // What the daemon was last told about this client's sidebar.
     let mut sidebar_told = false;
     // Everything the compositor and the mouse need to know, now.
@@ -559,6 +564,10 @@ fn run(
                 keymap.reset();
             }
             if effect.resized {
+                sidebar_choice = Some(workspaces.docked);
+                let _ = daemon.outgoing.send(ToDaemon::KeepSidebar {
+                    open: workspaces.docked,
+                });
                 screen.emitter.invalidate();
                 let (cols, rows) = tab_area(size.0, size.1, workspaces.docked);
                 let _ = daemon.outgoing.send(ToDaemon::Resize { cols, rows });
@@ -880,6 +889,21 @@ fn run(
         }
         follow.shown = follow.focused_pane();
         workspaces.refresh(follow.workspace.as_ref(), follow.leaf, &panes);
+        agent_seen |= workspaces
+            .overview
+            .iter()
+            .flat_map(|overview| &overview.workspaces)
+            .flat_map(|workspace| &workspace.panes)
+            .any(|pane| pane.agent.is_some());
+        let docked =
+            sidebar_choice.unwrap_or(agent_seen && size.0 >= twyx_core::tuning::SIDEBAR_COLS);
+        if docked != workspaces.docked {
+            workspaces.docked = docked;
+            dirty = true;
+            screen.emitter.invalidate();
+            let (cols, rows) = tab_area(size.0, size.1, docked);
+            let _ = daemon.outgoing.send(ToDaemon::Resize { cols, rows });
+        }
         let sidebar_shown = workspaces.docked || keymap.mode() == Mode::Workspace;
         if sidebar_shown != sidebar_told {
             sidebar_told = sidebar_shown;

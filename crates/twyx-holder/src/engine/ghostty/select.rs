@@ -6,8 +6,8 @@
 //! viewport scrolls, output arrives, or the screen reflows; a drag moves
 //! the other end from there. The selection is installed as the engine's,
 //! so frames show it as reverse video, the engine formats its text with
-//! soft wraps joined and wide characters whole, and every client of the
-//! pane sees the same. Copy mode has the engine's selection while it is
+//! soft wraps joined and wide characters whole. Each client has its own, in
+//! its [`super::Sight`]. Copy mode has the engine's selection while it is
 //! open, so the mouse selection waits outside it.
 
 use libghostty_vt::screen::{CellWide, Screen, TrackedGridRef};
@@ -34,6 +34,13 @@ pub(super) struct MouseSelection {
     /// screen was active, as when a full-screen program started: it is
     /// cleared when that screen is active again.
     abandoned: Option<Screen>,
+}
+
+impl MouseSelection {
+    /// Whether anything is selected.
+    pub(super) fn any(&self) -> bool {
+        self.picked.is_some()
+    }
 }
 
 struct Picked {
@@ -192,6 +199,22 @@ impl Ghostty {
     /// Whether the pane shows a mouse selection.
     pub fn mouse_selected(&self) -> bool {
         self.selection.picked.is_some()
+    }
+
+    /// Makes the kept selection the engine's again, or drops it when its
+    /// text is gone.
+    pub(super) fn mouse_reshow(&mut self) {
+        self.mouse_settle();
+        let Some(picked) = &self.selection.picked else {
+            return;
+        };
+        if let (Ok(Some(first)), Ok(Some(last))) = (
+            picked.top.snapshot(&self.term),
+            picked.bottom.snapshot(&self.term),
+        ) {
+            let selection = Selection::new(first, last, false);
+            let _ = self.term.set_selection(Some(&selection));
+        }
     }
 
     /// Drops a selection whose text is gone: the history's limit took it,

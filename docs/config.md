@@ -166,7 +166,7 @@ Settings for new panes. A change applies to the next pane that starts, a pane th
 | `scrollback-lines` | the lines of history a pane keeps above its screen, from 0 to 100000 | `10000` |
 | `shell` | the shell a shell pane runs: a path, or a name on `PATH`, without arguments | `$SHELL` of the daemon |
 
-A pane needs about a kilobyte of memory for each line of scrollback, so 100000 lines take about 120 MiB a pane. A pane wider than about 150 columns keeps fewer lines than `scrollback-lines`, within the same memory. On macOS the shell starts as a login shell, the configured one too. A configured shell is the pane's `SHELL` as well.
+A pane needs about a kilobyte of memory for each line of scrollback, and up to two kilobytes at 250 columns. 100000 lines take from 120 to 200 MiB a pane. A pane wider than about 250 columns keeps fewer lines than `scrollback-lines`, within the same memory. All panes together keep at most 2 GiB: a new pane that does not fit under that gets half of what is left. On macOS the shell starts as a login shell, the configured one too. A configured shell is the pane's `SHELL` as well.
 
 ```toml
 [terminal]

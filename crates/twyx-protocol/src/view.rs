@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::grid::{Cell, CopyStatus, Cursor, CursorShape, Frame, Modes, Snapshot, Viewport};
+use crate::position::Position;
 
 /// What a client knows about the pane's screen.
 /// Text being selected in one pane, in the pane's own cells.
@@ -47,6 +48,9 @@ pub struct View {
     /// Whether the pane's holder keeps the mouse selection: see
     /// [`crate::grid::Frame::selects`].
     pub selects: bool,
+    /// Lines that came since the viewport left the live screen and are
+    /// still below it.
+    pub fresh_lines: u32,
     links: HashMap<u32, String>,
     /// Rows whose cells changed since the last draw.
     dirty: Vec<bool>,
@@ -101,6 +105,7 @@ impl View {
             viewport: Viewport::default(),
             copy: CopyStatus::default(),
             selects: false,
+            fresh_lines: 0,
             links: HashMap::new(),
             dirty: vec![true; rows as usize],
             fresh: true,
@@ -119,6 +124,7 @@ impl View {
         self.viewport = snapshot.viewport;
         self.copy = snapshot.copy;
         self.selects = snapshot.selects;
+        self.fresh_lines = snapshot.fresh_lines;
         // A snapshot names every link its cells carry, and the frames after
         // it name any link they bring again: the links of the old screen
         // would only pile up.
@@ -154,17 +160,18 @@ impl View {
         self.viewport = frame.viewport;
         self.copy = frame.copy;
         self.selects = frame.selects;
+        self.fresh_lines = frame.fresh_lines;
     }
 
-    /// Where the viewport is while it is scrolled back into the pane's
-    /// history, for the pane's frame: the lines it is up from the live
-    /// screen, and the lines of history there are, as `[12/340]`. Empty at
-    /// the live screen.
-    pub fn scrolled(&self) -> String {
-        match self.viewport.up {
-            0 => String::new(),
-            up => format!("[{up}/{}]", self.scrollback),
-        }
+    /// How far back the view is, for the pane's frame; `None` at the live
+    /// screen.
+    pub fn position(&self) -> Option<Position> {
+        (self.viewport.up > 0).then_some(Position {
+            back: self.viewport.up,
+            kept: self.scrollback,
+            new: self.fresh_lines,
+            rows: self.rows,
+        })
     }
 
     /// Link target of a cell, if it has one.
@@ -280,15 +287,6 @@ mod tests {
     }
 
     #[test]
-    fn a_view_scrolled_into_its_history_says_where_it_is() {
-        let mut view = View::new(4, 2);
-        view.scrollback = 340;
-        assert_eq!(view.scrolled(), "");
-        view.viewport.up = 12;
-        assert_eq!(view.scrolled(), "[12/340]");
-    }
-
-    #[test]
     fn a_snapshot_replaces_the_whole_screen() {
         let mut view = View::new(4, 2);
         view.apply_snapshot(Snapshot {
@@ -300,6 +298,7 @@ mod tests {
             viewport: Viewport::default(),
             copy: Default::default(),
             selects: false,
+            fresh_lines: 0,
         });
         assert_eq!(view.cells[1][0].text, "e");
         assert_eq!(view.title, "nvim");
@@ -330,6 +329,7 @@ mod tests {
             viewport: Viewport::default(),
             copy: Default::default(),
             selects: false,
+            fresh_lines: 0,
         });
         view.apply_frame(Frame {
             seq: 2,
@@ -343,6 +343,7 @@ mod tests {
             viewport: Viewport::default(),
             copy: Default::default(),
             selects: false,
+            fresh_lines: 0,
         });
         assert_eq!(view.link(&view.cells[0][0]), Some("https://one.example"));
         assert_eq!(view.link(&view.cells[1][0]), Some("https://two.example"));
@@ -355,6 +356,7 @@ mod tests {
             viewport: Viewport::default(),
             copy: Default::default(),
             selects: false,
+            fresh_lines: 0,
         });
         assert_eq!(view.links.len(), 1);
         assert_eq!(view.link(&view.cells[1][0]), Some("https://two.example"));
@@ -372,6 +374,7 @@ mod tests {
             viewport: Viewport::default(),
             copy: Default::default(),
             selects: false,
+            fresh_lines: 0,
         });
         view.take_dirty();
         view.apply_frame(Frame {
@@ -386,6 +389,7 @@ mod tests {
             viewport: Viewport::default(),
             copy: Default::default(),
             selects: false,
+            fresh_lines: 0,
         });
         let (fresh, dirty) = view.take_dirty();
         assert!(!fresh);
@@ -405,6 +409,7 @@ mod tests {
             viewport: Viewport::default(),
             copy: Default::default(),
             selects: false,
+            fresh_lines: 0,
         });
         assert_eq!(view.cells[0].len(), 4);
         assert_eq!(view.cells[0][3].text, " ");

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use support::Pane;
 use twyx_protocol::grid::Attrs;
-use twyx_protocol::holder::{SelectAction, SelectUnit, ToHolder};
+use twyx_protocol::holder::{ClientAct, SelectAction, SelectUnit, ToHolder};
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 
 const URL: &str = "https://example.com/a/long/path/to/a/file.txt?q=1";
@@ -29,6 +29,11 @@ fn pane(before: &str, cols: u16, rows: u16) -> Pane {
 
 fn select(pane: &mut Pane, action: SelectAction) {
     pane.command(ToHolder::Select { client: 7, action });
+}
+
+/// What the client that selects does otherwise.
+fn act(pane: &mut Pane, act: ClientAct) {
+    pane.command(ToHolder::From { client: 7, act });
 }
 
 /// Asks for the selection's text and waits for it.
@@ -100,10 +105,13 @@ fn a_selection_across_a_soft_wrapped_line_copies_it_as_one_line() {
     assert_eq!(copied(&mut pane), URL);
 
     // Typing ends it, and copies nothing more.
-    pane.send(InputEvent::Key(KeyEvent {
-        text: Some("x".to_owned()),
-        ..KeyEvent::press(KeyCode::Char('x'), Modifiers::empty())
-    }));
+    act(
+        &mut pane,
+        ClientAct::Input(InputEvent::Key(KeyEvent {
+            text: Some("x".to_owned()),
+            ..KeyEvent::press(KeyCode::Char('x'), Modifiers::empty())
+        })),
+    );
     pane.wait_for("the highlight gone", || reversed_rows(&pane).is_empty());
     select(&mut pane, SelectAction::Copy);
     thread::sleep(Duration::from_millis(300));
@@ -167,7 +175,7 @@ fn a_drag_past_the_top_reaches_into_the_history() {
     // Input that is not the user's own, such as `twyx pane send`, leaves
     // it; the program's output moves the live screen, not the selection.
     pane.command(ToHolder::Scripted(InputEvent::Paste("more\r".to_owned())));
-    pane.command(ToHolder::Scroll { lines: 100 });
+    act(&mut pane, ClientAct::Scroll { lines: 100 });
     pane.wait_for("the program's echo", || {
         pane.text().iter().any(|line| line == "more")
     });

@@ -7,8 +7,10 @@ use gpui::{
     AnyElement, Bounds, Context, Div, FontWeight, MouseButton, MouseDownEvent, Window, div, point,
     px, size,
 };
+use twyx_core::palette::fitted;
+use twyx_core::text;
 use twyx_core::theme::DESKTOP;
-use twyx_protocol::palette::{Picker, Scope};
+use twyx_protocol::palette::{Choice, Picker, Scope};
 
 use super::Terminal;
 use crate::paint::Tones;
@@ -29,6 +31,7 @@ impl Terminal {
         let row = DESKTOP.unit * 7.0;
         let width = DESKTOP.palette_width;
         let left = ((f32::from(window.viewport_size().width) - width) / 2.0).max(0.0);
+        let cell = f32::from(self.metrics.cell_width);
         let entries = self.entries(picker.scope);
         let found = picker.found(&entries);
         // Quick open with no list says why, such as in the default workspace.
@@ -54,6 +57,16 @@ impl Terminal {
             let entry = &entries[hit.index];
             let selected = index == picker.selected;
             let choice = entry.choice.clone();
+            let kind = text::width(&entry.kind) as f32 * cell * DESKTOP.size.caption;
+            let room = (width
+                - 4.0 * DESKTOP.pad
+                - DESKTOP.gap
+                - 2.0 * DESKTOP.rule
+                - kind / DESKTOP.size.body)
+                / cell;
+            let path = matches!(entry.choice, Choice::File(_));
+            let (label, positions) =
+                fitted(&entry.label, &hit.positions, path, room.max(0.0) as usize);
             list = list.child(
                 div()
                     .relative()
@@ -71,7 +84,7 @@ impl Terminal {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(matched(&entry.label, &hit.positions, tones, selected))
+                    .child(matched(&label, &positions, tones, selected))
                     .child(
                         div()
                             .flex_shrink_0()

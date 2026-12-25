@@ -65,6 +65,7 @@ impl Holder {
                 login: false,
             },
             scrollback_lines: 1000,
+            scrollback_bytes: None,
             exit_grace: Duration::from_secs(5),
             history: history.then(|| dir.join("history")),
         };

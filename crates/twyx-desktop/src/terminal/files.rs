@@ -230,8 +230,7 @@ impl Terminal {
                     )
                     .child(
                         div()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .truncate()
                             .when(index == selected, |text| {
                                 text.font_weight(FontWeight::SEMIBOLD)
                             })
@@ -241,6 +240,7 @@ impl Terminal {
                         div()
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .text_ellipsis_start()
                             .text_size(px(DESKTOP.size.caption))
                             .text_color(tones.graphite)
                             .child(format!("{}:{}", hit.path, hit.line)),

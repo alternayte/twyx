@@ -1,10 +1,12 @@
 //! The client protocol: one socket, the daemon on the listening end.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use twyx_core::agent::{AgentState, Source};
 use twyx_core::inbox::Reason;
 use twyx_core::keys::Command;
-use twyx_core::layout::{Axis, Drop, Fractions, Layout, Leaf, LeafId, Side};
+use twyx_core::layout::{Axis, Content, Drop, Fractions, Layout, Leaf, LeafId, Side};
 use twyx_core::runs::{Run, RunDir, RunPlace};
 use twyx_core::theme::AgentState as Mark;
 
@@ -12,7 +14,7 @@ use crate::holder::{CopyAction, SelectAction};
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 3;
-pub const MINOR: u16 = 21;
+pub const MINOR: u16 = 22;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -62,7 +64,12 @@ pub struct PaneInfo {
     pub state: PaneState,
     pub launch: Launch,
     pub cwd: String,
+    /// The title of the pane's agent session, empty without one.
     pub title: String,
+    /// What a frame, a tab, the sidebar and the palette call the pane. The
+    /// daemon makes it, and no two panes of a workspace share one. Since
+    /// minor 19.
+    pub name: String,
     /// The agent session in the pane, if one runs. Since minor 1.
     pub agent: Option<AgentInfo>,
     /// The agent kind an ended pane can resume. Since minor 2.
@@ -103,6 +110,9 @@ pub struct TabInfo {
     /// Empty until the user names the tab.
     pub name: String,
     pub layout: Layout,
+    /// The leaf that was last focused, which an unnamed tab is called after.
+    /// Since minor 19.
+    pub focus: Option<LeafId>,
     /// The client that sets the pane sizes, if any.
     pub lease: Option<u64>,
     /// The tab area the pane sizes follow: the leaseholder's.
@@ -150,31 +160,43 @@ pub struct WorktreeInfo {
     pub workspace: Option<u64>,
 }
 
-impl PaneInfo {
-    /// What a frame and a tab call the pane: the title it set, else its
-    /// program.
-    pub fn label(&self) -> String {
-        if !self.title.is_empty() {
-            return self.title.clone();
-        }
-        match &self.launch {
-            Launch::Command(argv) => argv
-                .first()
-                .map(|program| program.rsplit('/').next().unwrap_or(program).to_owned())
-                .unwrap_or_default(),
-            Launch::Shell => "shell".to_owned(),
-            Launch::Unknown => "recovered".to_owned(),
+/// What a frame, a tab and the palette call a leaf: its pane's name, or what
+/// the view shows.
+pub fn leaf_name(
+    leaf: &Leaf,
+    panes: &HashMap<u64, PaneInfo>,
+    overview: Option<&Overview>,
+) -> String {
+    match &leaf.content {
+        Content::Pane(pane) => panes
+            .get(&pane.raw())
+            .map(|pane| pane.name.clone())
+            .unwrap_or_default(),
+        Content::Document(path) => std::path::Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        Content::Review(worktree) => {
+            let name = overview
+                .into_iter()
+                .flat_map(|overview| &overview.projects)
+                .flat_map(|project| &project.worktrees)
+                .find(|each| each.worktree == *worktree)
+                .map_or("worktree", |each| each.name.as_str());
+            format!("review · {name}")
         }
     }
 }
 
 impl TabInfo {
-    /// The tab's name, else the title of its first leaf.
+    /// The tab's name, else the name of its focused leaf.
     pub fn label(&self, leaf_title: impl Fn(&Leaf) -> String) -> String {
         if self.name.is_empty() {
-            self.layout
-                .leaves()
-                .first()
+            let leaves = self.layout.leaves();
+            leaves
+                .iter()
+                .find(|leaf| Some(leaf.id) == self.focus)
+                .or(leaves.first())
                 .map(leaf_title)
                 .unwrap_or_default()
         } else {
@@ -188,7 +210,7 @@ impl TabInfo {
 pub struct Location {
     /// The worktree's name, or a plain directory's own name.
     pub name: String,
-    /// Empty for a plain directory.
+    /// Empty for a plain directory, and when the worktree has its name.
     pub branch: String,
     pub dirty: bool,
 }
@@ -211,7 +233,9 @@ impl WorkspaceInfo {
             name: worktree.name.clone(),
             branch: git
                 .map_or(worktree.branch.as_deref(), |git| git.branch.as_deref())
-                .unwrap_or("detached")
+                .or(Some("detached"))
+                .filter(|branch| *branch != worktree.name)
+                .unwrap_or_default()
                 .to_owned(),
             dirty: git.is_some_and(|git| git.changed > 0),
         }
@@ -537,6 +561,9 @@ pub struct ServerHello {
     pub clients: u32,
     /// Holders this daemon found but cannot adopt.
     pub legacy: Vec<LegacyHolder>,
+    /// Whether the user last opened or closed the TUI's sidebar, once they
+    /// did. Since minor 19.
+    pub sidebar: Option<bool>,
 }
 
 /// A holder that speaks a protocol major this daemon cannot adopt.
@@ -1042,6 +1069,11 @@ pub enum ToDaemon {
         pattern: String,
         lines: u32,
         timeout_ms: u64,
+    },
+    /// The user opened or closed the TUI's sidebar: every later TUI starts
+    /// that way. Since minor 22.
+    KeepSidebar {
+        open: bool,
     },
 }
 
@@ -1608,6 +1640,7 @@ mod tests {
             launch: Launch::Shell,
             cwd: cwd.to_owned(),
             title: String::new(),
+            name: String::new(),
             agent: None,
             resume: None,
         }

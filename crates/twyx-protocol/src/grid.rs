@@ -288,11 +288,12 @@ impl CopyStatus {
 /// what follows them. So a body only ever grows at its end: after the
 /// fields comes the cursor's full shape, since holder protocol minor 6,
 /// then the [`Viewport`], since minor 7, then the [`CopyStatus`] and
-/// whether the holder selects, both since minor 8. A client from before
+/// whether the holder selects, both since minor 8, then the fresh lines,
+/// since minor 9. A client from before
 /// reads the steady shape in the screen; a body from an older holder ends
 /// early and keeps that shape, a viewport at the bottom, no copy status
-/// and no selecting. Anything added later goes after whether the holder
-/// selects and is read the same way.
+/// and no selecting. Anything added later goes after the fresh lines and is
+/// read the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub seq: u64,
@@ -309,6 +310,9 @@ pub struct Frame {
     /// sends it [`crate::holder::SelectAction`]s. False in a body from a
     /// holder before minor 8.
     pub selects: bool,
+    /// Lines of output that came since the viewport left the live screen
+    /// and are still below it. Since holder protocol minor 9.
+    pub fresh_lines: u32,
 }
 
 /// A complete screen, for a consumer that fell behind. Its body grows at
@@ -324,6 +328,8 @@ pub struct Snapshot {
     pub copy: CopyStatus,
     /// As [`Frame::selects`].
     pub selects: bool,
+    /// As [`Frame::fresh_lines`].
+    pub fresh_lines: u32,
 }
 
 /// The fields of a frame body as protocol 1.0 has them.
@@ -341,6 +347,8 @@ struct FrameFields {
     copy: CopyStatus,
     #[serde(skip)]
     selects: bool,
+    #[serde(skip)]
+    fresh_lines: u32,
 }
 
 /// The fields of a snapshot body as protocol 1.0 has them.
@@ -358,6 +366,8 @@ struct SnapshotFields {
     copy: CopyStatus,
     #[serde(skip)]
     selects: bool,
+    #[serde(skip)]
+    fresh_lines: u32,
 }
 
 /// A body whose fields are followed by what later minors added.
@@ -370,6 +380,8 @@ trait Body: Sized {
     fn set_copy(&mut self, copy: CopyStatus);
     fn selects(&self) -> bool;
     fn set_selects(&mut self, selects: bool);
+    fn fresh_lines(&self) -> u32;
+    fn set_fresh_lines(&mut self, lines: u32);
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
     fn deserialize_fields<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
 }
@@ -398,6 +410,12 @@ impl Body for Frame {
     }
     fn set_selects(&mut self, selects: bool) {
         self.selects = selects;
+    }
+    fn fresh_lines(&self) -> u32 {
+        self.fresh_lines
+    }
+    fn set_fresh_lines(&mut self, lines: u32) {
+        self.fresh_lines = lines;
     }
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         FrameFields::serialize(self, serializer)
@@ -432,6 +450,12 @@ impl Body for Snapshot {
     fn set_selects(&mut self, selects: bool) {
         self.selects = selects;
     }
+    fn fresh_lines(&self) -> u32 {
+        self.fresh_lines
+    }
+    fn set_fresh_lines(&mut self, lines: u32) {
+        self.fresh_lines = lines;
+    }
     fn serialize_fields<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         SnapshotFields::serialize(self, serializer)
     }
@@ -457,12 +481,13 @@ impl<'de, T: Body> Deserialize<'de> for Owned<T> {
 }
 
 fn serialize_body<T: Body, S: Serializer>(body: &T, serializer: S) -> Result<S::Ok, S::Error> {
-    let mut tuple = serializer.serialize_tuple(4)?;
+    let mut tuple = serializer.serialize_tuple(6)?;
     tuple.serialize_element(&Fields(body))?;
     tuple.serialize_element(&body.shape())?;
     tuple.serialize_element(&body.viewport())?;
     tuple.serialize_element(body.copy())?;
     tuple.serialize_element(&body.selects())?;
+    tuple.serialize_element(&body.fresh_lines())?;
     tuple.end()
 }
 
@@ -496,6 +521,10 @@ impl<'de, T: Body> Visitor<'de> for BodyVisitor<T> {
                 if let Ok(Some(selects)) = seq.next_element::<bool>() {
                     body.set_selects(selects);
                 }
+                // And one before minor 9, after whether it selects.
+                if let Ok(Some(lines)) = seq.next_element::<u32>() {
+                    body.set_fresh_lines(lines);
+                }
             }
         }
         Ok(body)
@@ -503,7 +532,7 @@ impl<'de, T: Body> Visitor<'de> for BodyVisitor<T> {
 }
 
 fn deserialize_body<'de, T: Body, D: Deserializer<'de>>(deserializer: D) -> Result<T, D::Error> {
-    deserializer.deserialize_tuple(5, BodyVisitor(PhantomData))
+    deserializer.deserialize_tuple(6, BodyVisitor(PhantomData))
 }
 
 impl Serialize for Frame {
@@ -612,6 +641,7 @@ mod tests {
             viewport: Viewport::default(),
             copy: CopyStatus::default(),
             selects: false,
+            fresh_lines: 0,
         }
     }
 
@@ -627,6 +657,7 @@ mod tests {
             viewport: Viewport::default(),
             copy: CopyStatus::default(),
             selects: false,
+            fresh_lines: 0,
         }
     }
 
@@ -838,6 +869,7 @@ mod tests {
     fn a_body_says_its_holder_selects_and_one_from_before_minor_8_does_not() {
         let selecting = Frame {
             selects: true,
+            fresh_lines: 0,
             viewport: Viewport {
                 up: 4,
                 alternate_scroll: true,
@@ -851,6 +883,7 @@ mod tests {
         assert_eq!(read, selecting);
         let snapshot = Snapshot {
             selects: true,
+            fresh_lines: 0,
             ..snapshot(CursorShape::Block)
         };
         let body = wire::encode_body(&snapshot).expect("encode");

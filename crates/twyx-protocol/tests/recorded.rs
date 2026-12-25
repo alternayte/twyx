@@ -52,6 +52,7 @@ fn messages() -> Vec<FromHolder> {
         viewport: Viewport::default(),
         copy: Default::default(),
         selects: false,
+        fresh_lines: 0,
     };
     let frame = Frame {
         seq: 8,
@@ -65,6 +66,7 @@ fn messages() -> Vec<FromHolder> {
         viewport: Viewport::default(),
         copy: Default::default(),
         selects: false,
+        fresh_lines: 0,
     };
     vec![
         FromHolder::Welcome(Welcome {

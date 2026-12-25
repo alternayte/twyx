@@ -10,7 +10,7 @@ mod specimen;
 mod terminal;
 
 use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use twyx_core::theme::Variant;
+use twyx_core::theme::{DESKTOP, Variant};
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -52,6 +52,7 @@ fn main() {
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(DESKTOP.window_min[0]), px(DESKTOP.window_min[1]))),
                 ..Default::default()
             },
             |window, cx| cx.new(|cx| terminal::Terminal::new(window, cx, config, watch, error)),

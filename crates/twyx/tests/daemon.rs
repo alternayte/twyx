@@ -553,6 +553,7 @@ fn old_daemon(sandbox: &Sandbox, clients: u32) -> std::sync::mpsc::Receiver<bool
                     panes: Vec::new(),
                     clients,
                     legacy: Vec::new(),
+                    sidebar: None,
                 }),
             );
             if let Ok(Some(ToDaemon::Shutdown)) = wire::read::<ToDaemon>(&mut reader) {
@@ -1655,8 +1656,8 @@ fn copy_mode_keys_reach_the_pane_it_opened_in_after_the_focus_moves() {
 }
 
 #[test]
-fn copy_mode_stays_open_while_another_client_has_it_open() {
-    let mut sandbox = Sandbox::new("copyshared");
+fn each_client_scrolls_selects_and_copies_on_its_own() {
+    let mut sandbox = Sandbox::new("separate");
     sandbox.start();
     let mut first = sandbox.connect(80, 12);
     let cwd = sandbox.cwd();
@@ -1670,27 +1671,79 @@ fn copy_mode_stays_open_while_another_client_has_it_open() {
     let mut second = sandbox.connect(80, 12);
     focus_pane(&mut first, pane);
     focus_pane(&mut second, pane);
+    second.wait_for_text(pane, "100");
+
+    first
+        .send(&ToDaemon::Scroll { pane, lines: -40 })
+        .expect("scroll");
+    first.wait_until("the first client scrolled", |c| c.scrolled_up(pane) == 40);
+    let back = first.text(pane);
+    // The other client copies a line of its own from the live screen.
+    for action in [
+        CopyAction::Enter,
+        CopyAction::Search("77".to_owned()),
+        CopyAction::Yank,
+    ] {
+        second.send(&ToDaemon::Copy(action)).expect("copy");
+    }
+    let copied = second.expect("the copy", |message| match message {
+        FromDaemon::Clipboard { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(copied, "77");
+    // What the other client types brings only that one to the live screen,
+    // and its output moves the first one's text nowhere.
+    second.type_text("typed\r");
+    second.wait_until("the other client at the live screen", |c| {
+        c.scrolled_up(pane) == 0 && c.text(pane).matches("typed").count() == 2
+    });
+    first.wait_until("the lines below counted", |c| c.scrolled_up(pane) == 42);
+    assert_eq!(first.text(pane), back);
+
+    // A client that asks for the screen gets its own view of it.
+    first
+        .send(&ToDaemon::Snapshot { pane })
+        .expect("ask for the screen");
+    settle(&mut first);
+    assert_eq!(first.text(pane), back);
+
+    // Its own key brings it back, and it follows the pane from there.
+    first.type_text("here\r");
+    first.wait_until("the first client at the live screen", |c| {
+        c.scrolled_up(pane) == 0 && c.text(pane).matches("here").count() == 2
+    });
+    second.wait_until("the other client sees it too", |c| {
+        c.text(pane) == first.text(pane)
+    });
+}
+
+#[test]
+fn an_older_holders_copy_mode_closes_with_the_last_client_that_has_it_open() {
+    let mut sandbox = Sandbox::new("copyshared");
+    let pane = 7;
+    let hear = holder_at_minor(&sandbox, pane, 8);
+    sandbox.start();
+    let mut first = sandbox.connect(80, 12);
+    let mut second = sandbox.connect(80, 12);
     for client in [&mut first, &mut second] {
+        focus_pane(client, pane);
         client
             .send(&ToDaemon::Copy(CopyAction::Enter))
             .expect("open copy mode");
         settle(client);
     }
-    first
-        .send(&ToDaemon::Copy(CopyAction::Move(CopyMotion::PageUp)))
-        .expect("move up a page");
-    second.wait_until("copy mode up in the history", |c| c.scrolled_up(pane) > 0);
-    let up = second.scrolled_up(pane);
     drop(first);
     std::thread::sleep(Duration::from_millis(300));
-    settle(&mut second);
-    assert_eq!(second.scrolled_up(pane), up, "copy mode is still open");
-    second
-        .send(&ToDaemon::Copy(CopyAction::Exit))
-        .expect("close copy mode");
-    second.wait_until("the pane back at its live screen", |c| {
-        c.scrolled_up(pane) == 0
-    });
+    second.type_text("k");
+    let heard = heard_until_input(&hear);
+    assert!(
+        !heard.contains(&ToHolder::Copy(CopyAction::Exit)),
+        "{heard:?}"
+    );
+    drop(second);
+    let closed = std::iter::from_fn(|| hear.recv_timeout(Duration::from_secs(5)).ok())
+        .any(|message| message == ToHolder::Copy(CopyAction::Exit));
+    assert!(closed, "the last client closes it");
 }
 
 /// A holder from an older build that outlived an upgrade, which welcomes
@@ -1732,6 +1785,7 @@ fn holder_at_minor(
         viewport: Viewport::default(),
         copy: Default::default(),
         selects: false,
+        fresh_lines: 0,
     })
     .expect("encode a snapshot");
     let (heard, hear) = std::sync::mpsc::channel();
@@ -2068,6 +2122,10 @@ fn a_split_and_a_new_tab_start_where_the_focused_shell_is_now() {
     );
     client.type_text(&format!("cd '{}'; echo moved-on\r", dir.display()));
     client.wait_for_text(shell, "\nmoved-on");
+    // A shell that reports its directory does so with its next prompt.
+    client.wait_until("the pane named after its directory", |c| {
+        c.panes[&shell].name == "went-deeper"
+    });
     let focused = client.panes[&shell].clone();
     assert_eq!(focused.cwd, sandbox.cwd(), "the pane started at the root");
 

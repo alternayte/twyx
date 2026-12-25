@@ -208,6 +208,8 @@ impl Daemon {
         }
         // Ticks are not written by themselves.
         if changed {
+            self.name_panes();
+            self.send_overview();
             self.save();
         }
     }

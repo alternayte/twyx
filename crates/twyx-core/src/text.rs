@@ -1,4 +1,48 @@
-//! Text from repositories and panes, made safe to print to a terminal.
+//! Text from repositories and panes, made safe to print to a terminal and cut
+//! to the room there is.
+
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// The terminal cells `text` takes.
+pub fn width(text: &str) -> usize {
+    text.width()
+}
+
+/// `text` in at most `room` cells: a name that does not fit ends with `…`.
+pub fn cut(text: &str, room: usize) -> String {
+    if width(text) <= room {
+        return text.to_owned();
+    }
+    let kept = keep(text.chars(), room);
+    match room {
+        0 => String::new(),
+        _ => format!("{}…", kept.iter().collect::<String>()),
+    }
+}
+
+/// `path` in at most `room` cells: a path that does not fit starts with `…`,
+/// so its last part stays.
+pub fn cut_path(path: &str, room: usize) -> String {
+    if width(path) <= room {
+        return path.to_owned();
+    }
+    let kept = keep(path.chars().rev(), room);
+    match room {
+        0 => String::new(),
+        _ => format!("…{}", kept.iter().rev().collect::<String>()),
+    }
+}
+
+/// The first characters that fit in `room` beside a `…`.
+fn keep(chars: impl Iterator<Item = char>, room: usize) -> Vec<char> {
+    let mut used = 1;
+    chars
+        .take_while(|ch| {
+            used += ch.width().unwrap_or(0);
+            used <= room
+        })
+        .collect()
+}
 
 /// `text` with every control character written as an escape, such as
 /// `\u{1b}`, so a file name or a commit subject cannot move the cursor,
@@ -44,6 +88,16 @@ pub fn link_allowed(uri: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_name_keeps_its_start_and_a_cut_path_its_end() {
+        assert_eq!(cut("session", 7), "session");
+        assert_eq!(cut("session", 5), "sess…");
+        assert_eq!(cut("日本語", 5), "日本…");
+        assert_eq!(cut("日本語", 4), "日…");
+        assert_eq!(cut_path("src/daemon/names.rs", 9), "…names.rs");
+        assert_eq!(cut_path("src/names.rs", 0), "");
+    }
 
     #[test]
     fn control_characters_print_as_escapes() {

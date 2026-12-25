@@ -57,6 +57,7 @@ pub fn connect(
             panes: Vec::new(),
             clients: 0,
             legacy: Vec::new(),
+            sidebar: None,
         },
     };
     connection.send(&ToDaemon::Hello(ClientHello {
@@ -404,6 +405,7 @@ mod tests {
                 panes: Vec::new(),
                 clients: 0,
                 legacy: Vec::new(),
+                sidebar: None,
             },
         };
         let parts = connection.split();

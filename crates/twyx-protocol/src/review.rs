@@ -102,7 +102,7 @@ pub fn notes_target<'a>(
         .enumerate()
         .map(|(number, info)| {
             let kind = info.agent.as_ref().map_or("", |agent| agent.kind.as_str());
-            format!("{} {kind} · {}", number + 1, info.title)
+            format!("{} {kind} · {}", number + 1, info.name)
         })
         .collect();
     let keys = (1..=agents.len())

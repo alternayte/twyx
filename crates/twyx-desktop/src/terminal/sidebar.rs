@@ -223,6 +223,9 @@ impl Terminal {
         } else {
             row.detail.clone()
         };
+        // An agent session's name and state stand together; its workspace
+        // takes the room they leave.
+        let agent = !row.word.is_empty();
         let label_colour = if focused_pane {
             tones.accent
         } else if row.kind == Kind::Pane {
@@ -262,7 +265,7 @@ impl Terminal {
             .child(mark_cell(fade, row.bell, tones))
             .child(
                 div()
-                    .flex_1()
+                    .when(!agent, |label| label.flex_1())
                     .min_w(px(0.0))
                     .truncate()
                     .text_color(label_colour)
@@ -275,14 +278,36 @@ impl Terminal {
                     })
                     .child(row.label),
             )
-            .when(!detail.is_empty() || row.dirty, |line| {
+            .when(agent, |line| {
                 line.child(
                     div()
                         .flex_shrink_0()
                         .pl(px(DESKTOP.gap))
                         .text_size(px(DESKTOP.size.caption))
                         .text_color(tones.graphite)
-                        .child(format!("{detail}{}", if row.dirty { "*" } else { "" })),
+                        .child(row.word),
+                )
+            })
+            .when(!detail.is_empty(), |line| {
+                line.child(
+                    div()
+                        .min_w(px(0.0))
+                        .when(agent, |detail| detail.flex_1().text_right())
+                        .truncate()
+                        .pl(px(DESKTOP.gap))
+                        .text_size(px(DESKTOP.size.caption))
+                        .text_color(tones.graphite)
+                        .child(detail),
+                )
+            })
+            .when(row.dirty, |line| {
+                line.child(
+                    div()
+                        .flex_shrink_0()
+                        .pl(px(DESKTOP.unit / 2.0))
+                        .text_size(px(DESKTOP.size.caption))
+                        .text_color(tones.graphite)
+                        .child("*"),
                 )
             })
     }

@@ -1,5 +1,6 @@
 //! Holders: starting one, connecting to one, and relaying its messages.
 
+use std::collections::BTreeSet;
 use std::io::{BufReader, BufWriter};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use anyhow::{Context, Result, bail};
 
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
-use twyx_protocol::holder::{FromHolder, Hello, ToHolder, Welcome};
+use twyx_protocol::holder::{ClientAct, FromHolder, Hello, ToHolder, Welcome};
 use twyx_protocol::wire;
 
 use crate::daemon::Event;
@@ -24,6 +25,10 @@ pub(crate) struct HolderLink {
     minor: u16,
     /// The holder's process, as its socket says.
     pid: Option<u32>,
+    /// The most bytes of scrollback the pane keeps.
+    pub(crate) budget: usize,
+    /// The clients that have a view of their own of the pane.
+    pub(crate) own: BTreeSet<u64>,
 }
 
 impl std::fmt::Debug for HolderLink {
@@ -122,6 +127,9 @@ impl HolderLink {
                 out,
                 minor: welcome.minor,
                 pid: peer,
+                // A holder that says its budget does so next.
+                budget: tuning::PANE_SCROLLBACK_BYTES,
+                own: BTreeSet::new(),
             },
             welcome,
             Reader { reader, pane },
@@ -166,6 +174,27 @@ impl HolderLink {
     /// Whether the holder keeps a mouse selection.
     pub(crate) fn selects(&self) -> bool {
         self.minor >= 8
+    }
+
+    /// Whether the holder keeps a view of the pane for each client.
+    pub(crate) fn separates(&self) -> bool {
+        self.minor >= 9
+    }
+
+    /// Sends what one client does to its view of the pane, which an older
+    /// holder does to every client's.
+    pub(crate) fn send_from(&self, client: u64, act: ClientAct) {
+        if self.separates() {
+            self.send(ToHolder::From { client, act });
+            return;
+        }
+        match act {
+            ClientAct::Input(event) => self.send(ToHolder::Input(event)),
+            ClientAct::Copy(action) => self.send(ToHolder::Copy(action)),
+            ClientAct::Scroll { lines } => self.send(ToHolder::Scroll { lines }),
+            ClientAct::Snapshot => self.send(ToHolder::Snapshot),
+            ClientAct::Leave => {}
+        }
     }
 
     /// Whether the holder reports the colours a client gives it.
@@ -310,6 +339,9 @@ pub(crate) struct Start<'a> {
     /// The lines of history the pane keeps, as `[terminal]
     /// scrollback-lines` says; fewer for a pane too wide for its budget.
     pub scrollback: u32,
+    /// The most scrollback in bytes, when the lines would take more than
+    /// what all panes together may keep.
+    pub scrollback_bytes: Option<usize>,
     /// Where the holder writes the pane's history, if it keeps one.
     pub history: Option<PathBuf>,
     /// A history to show above the new output.
@@ -364,6 +396,11 @@ pub(crate) fn start(
         .arg(start.rows.to_string())
         .arg("--scrollback-lines")
         .arg(scrollback_lines.to_string())
+        .args(
+            start
+                .scrollback_bytes
+                .map(|bytes| format!("--scrollback-bytes={bytes}")),
+        )
         .arg("--cwd")
         .arg(start.cwd)
         .arg("--")
@@ -460,7 +497,16 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind");
         assert!(connect_now(&socket).is_ok());
         drop(listener);
-        let refused = connect_now(&socket).expect_err("a stale socket");
+        // A process another test starts holds the listener too, from its
+        // fork until its exec.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let refused = loop {
+            match connect_now(&socket) {
+                Err(refused) => break refused,
+                Ok(_) => assert!(Instant::now() < deadline, "a stale socket connects"),
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
         assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
         let _ = std::fs::remove_dir_all(&dir);
     }

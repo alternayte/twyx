@@ -226,20 +226,11 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-/// Whether the bytes draw a pane's place in its history, as `[9/312]`.
-fn has_badge(bytes: &[u8]) -> bool {
-    bytes.iter().enumerate().any(|(at, byte)| {
-        if *byte != b'[' || (at > 0 && bytes[at - 1] == 0x1b) {
-            return false;
-        }
-        let rest = &bytes[at + 1..];
-        let up = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-        let Some(rest) = rest.get(up..).and_then(|rest| rest.strip_prefix(b"/")) else {
-            return false;
-        };
-        let lines = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-        up > 0 && lines > 0 && rest.get(lines) == Some(&b']')
-    })
+/// Whether the bytes draw a pane's place in its history, as `9 / 312`.
+fn has_place(bytes: &[u8]) -> bool {
+    bytes
+        .windows(5)
+        .any(|at| at[0].is_ascii_digit() && &at[1..4] == b" / " && at[4].is_ascii_digit())
 }
 
 /// The bytes after the client took the screen.
@@ -414,7 +405,7 @@ fn the_wheel_scrolls_a_shell_back_without_copy_mode_and_typing_reaches_it() {
     std::thread::sleep(Duration::from_millis(300));
     let after_down = &outer.seen()[before..];
     assert!(
-        !has_badge(after_down) && !contains(after_down, b"COPY"),
+        !has_place(after_down) && !contains(after_down, b"COPY"),
         "{:?}",
         String::from_utf8_lossy(after_down)
     );
@@ -422,8 +413,8 @@ fn the_wheel_scrolls_a_shell_back_without_copy_mode_and_typing_reaches_it() {
         outer.wheel(true, 10, 10);
     }
     // Three notches of three lines, shown on the pane's frame.
-    outer.wait_for_after(before, b"[9/");
-    assert!(has_badge(&outer.seen()[before..]));
+    outer.wait_for_after(before, b"9 / ");
+    assert!(has_place(&outer.seen()[before..]));
     std::thread::sleep(Duration::from_millis(300));
     outer.send(b"echo typed$((3+4))\r");
     outer.wait_for_after(before, b"typed7");

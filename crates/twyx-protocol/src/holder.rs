@@ -10,7 +10,7 @@ use twyx_core::keys::CopyMotion;
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 1;
-pub const MINOR: u16 = 8;
+pub const MINOR: u16 = 9;
 
 /// Sent by the daemon when it connects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,8 +76,9 @@ pub struct ScreenMatch {
     pub rule: String,
 }
 
-/// What copy mode does. The holder keeps one copy cursor, selection and
-/// search per pane, so every client of the pane sees the same.
+/// What copy mode does. The holder keeps a copy cursor, selection and
+/// search for each client; for a daemon before minor 9 it keeps one per
+/// pane, so every client of the pane sees the same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CopyAction {
     Enter,
@@ -205,6 +206,31 @@ pub enum ToHolder {
         lines: Option<u32>,
         ansi: bool,
     },
+    /// What one client does to its own view of the pane. Since minor 9.
+    From {
+        client: u64,
+        act: ClientAct,
+    },
+}
+
+/// What a client does to its own view of a pane, which no other client
+/// sees. A client that scrolls back, selects or opens copy mode has a view
+/// of its own until it is at the live screen again with nothing selected.
+/// Since minor 9.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClientAct {
+    /// The user's own input: `ToHolder::Input`, and this client's view goes
+    /// to the live screen first.
+    Input(InputEvent),
+    Copy(CopyAction),
+    /// `ToHolder::Scroll` for this client's view.
+    Scroll {
+        lines: i32,
+    },
+    /// Ask for this client's whole view.
+    Snapshot,
+    /// The client is gone, and its view with it.
+    Leave,
 }
 
 /// What a press selects. Since minor 8.
@@ -220,8 +246,8 @@ pub enum SelectUnit {
     Line,
 }
 
-/// The mouse selection, one per pane. The holder keeps it as the engine's
-/// own selection, so its text is the engine's (a soft-wrapped line copies
+/// The mouse selection, one per client, or one per pane for a daemon
+/// before minor 9. The holder keeps it as the engine's own selection, so its text is the engine's (a soft-wrapped line copies
 /// as one line, a wide character as itself), it stays on its text while
 /// the viewport scrolls and output arrives, and frames show it as reverse
 /// video. Points are cells of the viewport. A key or a paste the user
@@ -314,6 +340,34 @@ pub enum FromHolder {
         id: u64,
         text: String,
         truncated: bool,
+    },
+    /// Whether a client has a view of its own from here on: then `Frame` and
+    /// `Snapshot` are not for it, and `OwnFrame` is. Since minor 9.
+    Own {
+        client: u64,
+        own: bool,
+    },
+    /// A frame body of one client's own view. The first after `Own` carries
+    /// every row. Since minor 9.
+    OwnFrame {
+        client: u64,
+        seq: u64,
+        body: Vec<u8>,
+    },
+    /// The text one client's copy mode copied. Since minor 9.
+    /// A client's own view of the pane, whole: the answer to its `Snapshot`.
+    OwnSnapshot {
+        client: u64,
+        seq: u64,
+        body: Vec<u8>,
+    },
+    OwnCopied {
+        client: u64,
+        text: String,
+    },
+    /// The most scrollback the pane keeps, in bytes. Since minor 9.
+    Budget {
+        bytes: u64,
     },
 }
 

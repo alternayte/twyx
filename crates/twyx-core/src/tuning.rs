@@ -39,8 +39,8 @@ pub const SYNC_HOLD_MAX: Duration = Duration::from_secs(1);
 pub const MAX_MESSAGE_BYTES: usize = 16 << 20;
 
 /// The most scrollback one pane may hold, in bytes of the engine's memory.
-/// It keeps about 11,000 lines of 120 columns.
-pub const PANE_SCROLLBACK_BYTES: usize = 12 << 20;
+/// It keeps 10,000 full lines of 200 columns.
+pub const PANE_SCROLLBACK_BYTES: usize = 20 << 20;
 
 /// The most scrollback lines one pane keeps, as many as Zellij keeps.
 pub const PANE_SCROLLBACK_LINES: u32 = 10_000;
@@ -51,7 +51,7 @@ pub const PANE_SCROLLBACK_LINES: u32 = 10_000;
 pub const SCROLLBACK_CELL_BYTES: usize = 8;
 
 /// The most scrollback all panes may hold together, in bytes.
-pub const SCROLLBACK_BYTES: usize = 512 << 20;
+pub const SCROLLBACK_BYTES: usize = 2 << 30;
 
 /// How long a holder keeps a finished pane's exit status and screen while it
 /// waits for the daemon to acknowledge them.
@@ -138,6 +138,9 @@ pub const SCREEN_SETTLE: Duration = Duration::from_millis(250);
 /// The longest the holder goes without reading a changing screen, so an
 /// agent that animates without pause is still read.
 pub const SCREEN_READ_MAX: Duration = Duration::from_secs(1);
+
+/// The fewest columns a terminal has for the TUI's sidebar to open by itself.
+pub const SIDEBAR_COLS: u16 = 140;
 
 /// How often the holder looks at the pane's foreground process.
 pub const FOREGROUND_POLL: Duration = Duration::from_millis(500);

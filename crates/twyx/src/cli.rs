@@ -203,6 +203,9 @@ enum Command {
         /// Lines of scrollback to keep.
         #[arg(long)]
         scrollback_lines: Option<u32>,
+        /// The most scrollback in bytes, below what the lines may take.
+        #[arg(long)]
+        scrollback_bytes: Option<usize>,
         /// Where to write the pane's history.
         #[arg(long)]
         history: Option<PathBuf>,
@@ -513,6 +516,7 @@ pub fn run() -> Result<()> {
             rows,
             cwd,
             scrollback_lines,
+            scrollback_bytes,
             history,
             after,
             env,
@@ -526,6 +530,7 @@ pub fn run() -> Result<()> {
             rows,
             cwd,
             scrollback_lines,
+            scrollback_bytes,
             history,
             after,
             env,
@@ -1108,6 +1113,7 @@ struct HolderArgs {
     rows: u16,
     cwd: Option<PathBuf>,
     scrollback_lines: Option<u32>,
+    scrollback_bytes: Option<usize>,
     history: Option<PathBuf>,
     after: Option<PathBuf>,
     env: Vec<String>,
@@ -1124,6 +1130,7 @@ fn holder(args: HolderArgs) -> Result<()> {
         rows,
         cwd,
         scrollback_lines,
+        scrollback_bytes,
         history,
         after,
         env: overrides,
@@ -1205,6 +1212,7 @@ fn holder(args: HolderArgs) -> Result<()> {
         build: twyx_holder::runtime::build_id(),
         spawn,
         scrollback_lines,
+        scrollback_bytes,
         exit_grace: twyx_core::tuning::EXIT_GRACE,
         history,
     };

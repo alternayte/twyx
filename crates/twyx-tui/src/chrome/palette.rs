@@ -4,6 +4,8 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::Widget;
+use twyx_core::palette::fitted;
+use twyx_core::text::{cut_path, width};
 use twyx_core::theme::{Face, RULES, SPACE};
 use twyx_protocol::field::Field;
 
@@ -18,6 +20,8 @@ pub struct Entry<'a> {
     pub kind: &'a str,
     /// The character positions of `text` that match the query.
     pub matched: &'a [usize],
+    /// Whether `text` is a path, which keeps its end when it does not fit.
+    pub path: bool,
 }
 
 /// What the top line of the palette shows.
@@ -42,10 +46,19 @@ pub struct Palette<'a> {
 /// The widest the palette grows, in cells.
 const WIDTH: u16 = 72;
 
+fn sheet_width(area: Rect) -> u16 {
+    area.width.saturating_sub(4).min(WIDTH)
+}
+
 impl Palette<'_> {
+    /// The cells the query line has on a sheet in `area`, after its marker.
+    pub fn line(area: Rect) -> usize {
+        usize::from(sheet_width(area).saturating_sub(2 + 2 * SPACE.pad + 2))
+    }
+
     /// Where the palette sits in `area`: centred, a third of the way down.
     pub fn place(&self, area: Rect) -> Rect {
-        let width = area.width.saturating_sub(4).min(WIDTH);
+        let width = sheet_width(area);
         // The query line alone needs no rule under it.
         let height = if self.entries.is_empty() {
             3
@@ -135,11 +148,15 @@ impl Palette<'_> {
             let selected = number == self.selected;
             let marker = if selected { "› " } else { "  " };
             let mut x = put(buf, left, y, right, marker, pen.accent());
-            let kind_width = entry.kind.chars().count() as u16;
+            // The kind can be the path of a found line; the text keeps half.
+            let caption = cut_path(entry.kind, usize::from(right.saturating_sub(x)) / 2);
+            let kind_width = width(&caption) as u16;
             let text_limit = right.saturating_sub(kind_width + 2 * SPACE.gap);
+            let room = usize::from(text_limit.saturating_sub(x));
+            let (text, matched) = fitted(entry.text, entry.matched, entry.path, room);
             let base = if selected { kind.title } else { kind.label };
-            for (position, ch) in entry.text.chars().enumerate() {
-                let face = if entry.matched.contains(&position) {
+            for (position, ch) in text.chars().enumerate() {
+                let face = if matched.contains(&position) {
                     Face {
                         bold: base.bold,
                         ..kind.matched
@@ -155,7 +172,7 @@ impl Palette<'_> {
                     right - kind_width,
                     y,
                     right,
-                    entry.kind,
+                    &caption,
                     pen.face(kind.caption),
                 );
             }

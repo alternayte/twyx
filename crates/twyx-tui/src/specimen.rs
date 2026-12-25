@@ -105,6 +105,7 @@ fn draw(pen: &Pen, scene: usize, area: Rect, buf: &mut Buffer) {
             (AgentState::Working, 2),
             (AgentState::Idle, 1),
         ],
+        prefix: "ctrl-g",
     }
     .render(
         Rect {
@@ -124,6 +125,7 @@ fn draw(pen: &Pen, scene: usize, area: Rect, buf: &mut Buffer) {
                 HintBar {
                     pen,
                     hints: &[
+                        ("esc", "back"),
                         ("p", "pane"),
                         ("t", "tab"),
                         ("r", "resize"),
@@ -244,21 +246,25 @@ fn palette(pen: &Pen, sheet: Rect, buf: &mut Buffer) {
             text: "split pane right",
             kind: "command",
             matched: &[0, 1, 9],
+            path: false,
         },
         Entry {
             text: "twyx / spec-theme",
             kind: "worktree",
             matched: &[7, 8, 9],
+            path: false,
         },
         Entry {
             text: "claude · twyx / main",
             kind: "agent session",
             matched: &[],
+            path: false,
         },
         Entry {
             text: "specimen",
             kind: "pane",
             matched: &[0, 1, 2],
+            path: false,
         },
     ];
     Palette {

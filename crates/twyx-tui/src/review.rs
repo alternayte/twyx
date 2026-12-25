@@ -9,6 +9,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::widgets::Widget;
 use twyx_core::diff::{FileDiff, LineKind};
+use twyx_core::text::cut_path;
 use twyx_core::theme::{RULES, SPACE, Tone};
 use twyx_protocol::client::{IndexState, NoteInfo, NoteState, ReviewInfo, Reviewed};
 pub use twyx_protocol::review::{Action, Cursor, Reviews};
@@ -136,8 +137,10 @@ impl Widget for ReviewView<'_> {
             }
         } else {
             let file = &info.files[selected];
-            let line = format!("{}/{} {}", selected + 1, info.files.len(), file.path);
-            put(buf, left, body.y, right, &line, pen.face(kind.label));
+            let count = format!("{}/{} ", selected + 1, info.files.len());
+            let x = put(buf, left, body.y, right, &count, pen.face(kind.label));
+            let path = cut_path(&file.path, usize::from(right.saturating_sub(x)));
+            put(buf, x, body.y, right, &path, pen.face(kind.label));
             Rect {
                 y: body.y + 1,
                 height: body.height.saturating_sub(1),
@@ -245,7 +248,8 @@ impl ReviewView<'_> {
                 IndexState::Committed | IndexState::Unstaged => " ",
             };
             let x = put(buf, x, y, area.right(), staged, pen.face(kind.caption));
-            put(buf, x + 1, y, area.right(), &file.path, pen.face(face));
+            let path = cut_path(&file.path, usize::from(area.right().saturating_sub(x + 1)));
+            put(buf, x + 1, y, area.right(), &path, pen.face(face));
         }
     }
 

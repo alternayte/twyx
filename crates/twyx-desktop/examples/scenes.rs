@@ -136,6 +136,113 @@ fn shot(
     Ok(())
 }
 
+/// Types text and enter. GPUI reads a typed dash as a separator, so the text
+/// has none.
+fn type_line(cx: &mut HeadlessAppContext, window: AnyWindowHandle, text: &str) -> Result<()> {
+    for character in text.chars() {
+        let key = match character {
+            ' ' => "space".to_owned(),
+            other => other.to_string(),
+        };
+        let mut keystroke = Keystroke::parse(&key)?;
+        keystroke.key_char = Some(character.to_string());
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_keystroke(keystroke, cx);
+        })?;
+    }
+    keys(cx, window, &["enter"])
+}
+
+/// Two panes: the top one scrolled back under the pointer while the bottom
+/// one has the focus, output that arrives meanwhile, typing, copy mode, and a
+/// drag past the top edge.
+fn scroll(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
+    // The escape before this left a shell with vi keys in its command mode;
+    // a new prompt takes text.
+    keys(cx, window, &["enter"])?;
+    type_line(cx, window, "seq 300; sleep 9; seq 301 312")?;
+    keys(cx, window, &["ctrl-g", "p", "d", "escape"])?;
+    pump(cx, window, Duration::from_secs(1))?;
+    let top = at(200.0, 300.0);
+    for _ in 0..10 {
+        mouse(cx, window, wheel(top, 1.0))?;
+    }
+    shot(cx, window, out, "s1-top-scrolled-bottom-focused")?;
+    type_line(cx, window, "echo to the bottom")?;
+    pump(cx, window, Duration::from_secs(7))?;
+    shot(cx, window, out, "s2-typed-bottom-new-output-top")?;
+    click(cx, window, top)?;
+    type_line(cx, window, "echo hello")?;
+    shot(cx, window, out, "s3-typed-top-is-live")?;
+    for _ in 0..5 {
+        mouse(cx, window, wheel(top, 1.0))?;
+    }
+    keys(cx, window, &["ctrl-g", "c", "k", "k", "v", "k", "k"])?;
+    shot(cx, window, out, "s4-copy-mode-at-the-view")?;
+    keys(cx, window, &["escape"])?;
+    // Out of the window's top, and held there.
+    mouse(cx, window, down(top))?;
+    mouse(cx, window, drag_to(at(200.0, 100.0)))?;
+    mouse(cx, window, drag_to(at(200.0, -20.0)))?;
+    pump(cx, window, Duration::from_secs(1))?;
+    shot(cx, window, out, "s5-dragged-past-the-top")?;
+    mouse(cx, window, up(at(200.0, -20.0)))?;
+    keys(cx, window, &["cmd-c"])?;
+    pump(cx, window, Duration::from_millis(500))?;
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    let copied = copied.context("the selection on the clipboard")?;
+    let lines: Vec<&str> = copied.lines().collect();
+    println!(
+        "copied {} lines: {:?} to {:?}",
+        lines.len(),
+        lines.first(),
+        lines.last()
+    );
+    Ok(())
+}
+
+/// What tells panes apart: shells in one directory over two tabs, Neovim, and
+/// then what takes the focus from them.
+fn names(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
+    keys(cx, window, &["enter"])?;
+    keys(cx, window, &["ctrl-g", "n"])?;
+    keys(cx, window, &["ctrl-g", "p", "d", "escape"])?;
+    keys(cx, window, &["ctrl-g", "t", "n", "escape"])?;
+    keys(cx, window, &["ctrl-g", "n"])?;
+    pump(cx, window, Duration::from_secs(1))?;
+    shot(cx, window, out, "n1-five-shells")?;
+    type_line(cx, window, "nvim")?;
+    shot(cx, window, out, "n2-neovim")?;
+    keys(cx, window, &["ctrl-g", ":"])?;
+    shot(cx, window, out, "n3-palette")?;
+    keys(cx, window, &["escape", "ctrl-g", "?"])?;
+    shot(cx, window, out, "n4-keys")?;
+    keys(cx, window, &["escape", "ctrl-g", "i"])?;
+    shot(cx, window, out, "n5-inbox")?;
+    keys(cx, window, &["escape", "ctrl-g", "c"])?;
+    shot(cx, window, out, "n6-copy-mode")
+}
+
+/// What the daemon already has open, such as agents a TUI started.
+fn open(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
+    shot(cx, window, out, "o1-open")?;
+    keys(cx, window, &["ctrl-g", "s"])?;
+    shot(cx, window, out, "o2-switcher")
+}
+
+/// The smallest window: every mode's way out, and a key sheet that does not
+/// fit.
+fn smallest(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
+    keys(cx, window, &["ctrl-g", "c"])?;
+    shot(cx, window, out, "m1-copy-mode")?;
+    keys(cx, window, &["escape", "ctrl-g", "b", "ctrl-g", "c"])?;
+    shot(cx, window, out, "m2-copy-mode-no-sidebar")?;
+    keys(cx, window, &["escape", "ctrl-g", "?"])?;
+    shot(cx, window, out, "m3-keys")?;
+    keys(cx, window, &["end"])?;
+    shot(cx, window, out, "m4-keys-end")
+}
+
 fn main() -> Result<()> {
     let out = std::path::PathBuf::from(std::env::args().nth(1).context("an output directory")?);
     let text = gpui_platform::current_platform(true).text_system();
@@ -149,8 +256,13 @@ fn main() -> Result<()> {
         .config
         .join("config.toml");
     let watch = twyx_core::config::Watch::new(&file);
+    let scenes = std::env::args().nth(2);
+    let [width, height] = match scenes.as_deref() {
+        Some("smallest") => twyx_core::theme::DESKTOP.window_min,
+        _ => [1280.0, 800.0],
+    };
     let window: AnyWindowHandle = cx
-        .open_window(size(px(1280.0), px(800.0)), |window, cx| {
+        .open_window(size(px(width), px(height)), |window, cx| {
             cx.new(|cx| {
                 terminal::Terminal::new(
                     window,
@@ -166,9 +278,14 @@ fn main() -> Result<()> {
     pump(cx, window, Duration::from_secs(3))?;
     // The first window offers the agent integrations when any is on PATH.
     keys(cx, window, &["escape"])?;
-    // `review` as the second argument renders only the review scenes.
-    if std::env::args().nth(2).as_deref() == Some("review") {
-        return review(cx, window, &out, &file);
+    // The second argument renders only the scenes of one subject.
+    match scenes.as_deref() {
+        Some("review") => return review(cx, window, &out, &file),
+        Some("scroll") => return scroll(cx, window, &out),
+        Some("names") => return names(cx, window, &out),
+        Some("open") => return open(cx, window, &out),
+        Some("smallest") => return smallest(cx, window, &out),
+        _ => {}
     }
     shot(cx, window, &out, "1-one-pane")?;
     keys(cx, window, &["ctrl-g", "n"])?;

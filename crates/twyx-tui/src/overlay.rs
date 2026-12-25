@@ -80,6 +80,18 @@ impl Overlay {
         Overlay::Picker(Picker::switcher())
     }
 
+    /// What the status bar calls it.
+    pub fn name(&self) -> &str {
+        match self {
+            Overlay::Picker(picker) => picker.scope.title(),
+            Overlay::Dialog(dialog) => dialog.title(),
+            Overlay::Inbox { .. } => "inbox",
+            Overlay::Keys { .. } => "keys",
+            Overlay::Checks { .. } => "checks",
+            Overlay::Find(_) => "find in files",
+        }
+    }
+
     /// Takes one key. Typing edits the line, up and down move the choice,
     /// enter takes it, and esc closes.
     pub fn key(&mut self, scene: &Scene<'_>, chord: Chord) -> Outcome {
@@ -183,6 +195,7 @@ impl Overlay {
                             text: &entry.label,
                             kind: &entry.kind,
                             matched: &found.positions,
+                            path: matches!(entry.choice, Choice::File(_)),
                         }
                     })
                     .collect();
@@ -195,6 +208,7 @@ impl Overlay {
                         text: error,
                         kind: "",
                         matched: &[],
+                        path: false,
                     });
                 }
                 // The list scrolls so the choice stays in view.
@@ -227,6 +241,7 @@ impl Overlay {
                         text,
                         kind,
                         matched: &[],
+                        path: false,
                     })
                     .collect();
                 if let (true, Some(error)) = (
@@ -240,6 +255,7 @@ impl Overlay {
                         text: error,
                         kind: "",
                         matched: &[],
+                        path: false,
                     });
                 }
                 let room = usize::from(area.height.saturating_sub(6)).max(1);
@@ -247,7 +263,7 @@ impl Overlay {
                 let skip = selected.saturating_sub(room - 1);
                 Palette {
                     pen: scene.pen,
-                    title: "find in files",
+                    title: self.name(),
                     query: Query::Field(&finder.query),
                     entries: &entries[skip.min(entries.len())..],
                     selected: selected - skip.min(selected),
@@ -279,6 +295,7 @@ impl Overlay {
                         text,
                         kind,
                         matched: &[],
+                        path: false,
                     })
                     .collect();
                 let room = usize::from(area.height.saturating_sub(6)).max(1);
@@ -286,8 +303,8 @@ impl Overlay {
                 let skip = selected.saturating_sub(room - 1);
                 Palette {
                     pen: scene.pen,
-                    title: "inbox",
-                    query: Query::Hint(lists::INBOX_KEYS),
+                    title: self.name(),
+                    query: Query::Hint(lists::fitting(lists::INBOX_KEYS, Palette::line(area))),
                     entries: &entries[skip.min(entries.len())..],
                     selected: selected - skip.min(selected),
                 }
@@ -318,6 +335,7 @@ impl Overlay {
                         text,
                         kind,
                         matched: &[],
+                        path: false,
                     })
                     .collect();
                 let room = usize::from(area.height.saturating_sub(6)).max(1);
@@ -327,10 +345,10 @@ impl Overlay {
                     .checks
                     .and_then(|info| info.file.as_ref())
                     .is_some_and(|file| !file.trusted);
-                let query = lists::checks_keys(untrusted);
+                let query = lists::fitting(lists::checks_keys(untrusted), Palette::line(area));
                 Palette {
                     pen: scene.pen,
-                    title: "checks",
+                    title: self.name(),
                     query: Query::Hint(query),
                     entries: &entries[skip.min(entries.len())..],
                     selected: selected - skip.min(selected),

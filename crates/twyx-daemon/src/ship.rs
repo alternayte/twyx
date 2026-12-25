@@ -192,6 +192,7 @@ impl Daemon {
             cwd,
             last_cwd: None,
             title: command.clone(),
+            name: String::new(),
             history: self.config.history,
             workspace,
             env: Vec::new(),

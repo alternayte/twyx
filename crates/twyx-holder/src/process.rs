@@ -33,10 +33,16 @@ fn argv(pid: u32) -> Option<Vec<String>> {
     )
 }
 
+/// Whether these are what `ps` shows for a process that ended and waits for
+/// its parent: its name in parentheses.
+fn ended(argv: &[String]) -> bool {
+    matches!(argv, [name] if name.starts_with('(') && name.ends_with(')'))
+}
+
 /// The name of process `pid`, or `None` when it is gone.
 pub fn name(pid: u32) -> Option<String> {
     let argv = argv(pid)?;
-    if argv.is_empty() {
+    if argv.is_empty() || ended(&argv) {
         return None;
     }
     Some(twyx_core::agent::process_name(&argv))

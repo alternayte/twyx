@@ -159,6 +159,7 @@ impl Daemon {
                     tab: *id,
                     name: tab.name.clone(),
                     layout: tab.layout.clone(),
+                    focus: tab.focus,
                     lease: tab.lease,
                     cols: tab.area.0,
                     rows: tab.area.1,

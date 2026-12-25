@@ -98,6 +98,7 @@ mod tests {
             tab,
             name: String::new(),
             layout,
+            focus: None,
             lease: None,
             cols: 80,
             rows: 24,

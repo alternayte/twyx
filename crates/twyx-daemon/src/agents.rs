@@ -29,6 +29,15 @@ use crate::daemon::Daemon;
 use crate::store::SavedAgent;
 
 impl PaneAgent {
+    /// Whether the pane's agent session is its foreground process, so what
+    /// the pane says of itself is the agent's.
+    pub(crate) fn in_front(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            let foreground = self.foreground.as_ref().map(|(pid, _)| *pid);
+            session.pid.is_none() || foreground.is_none() || session.pid == foreground
+        })
+    }
+
     /// The foreground process's pid and program name, while the pane runs.
     pub(crate) fn foreground(&self) -> Option<(u32, &str)> {
         self.foreground
@@ -240,6 +249,7 @@ impl Daemon {
             }
         }
         entry.agent.session = Some(session);
+        entry.title.clear();
         if let Some(row) = old.and_then(|old| old.row)
             && let Err(error) = self.store.end_agent(row)
         {
@@ -271,8 +281,11 @@ impl Daemon {
             } else if live {
                 entry.agent.session = Some(session);
                 self.send_rules(pane);
-            } else if let Err(error) = self.store.end_agent(row) {
-                eprintln!("twyx daemon: {error:#}");
+            } else {
+                entry.title.clear();
+                if let Err(error) = self.store.end_agent(row) {
+                    eprintln!("twyx daemon: {error:#}");
+                }
             }
         }
     }
@@ -311,6 +324,7 @@ impl Daemon {
         let Some(session) = entry.agent.session.take() else {
             return;
         };
+        entry.title.clear();
         if let Some(row) = session.row
             && let Err(error) = self.store.end_agent(row)
         {

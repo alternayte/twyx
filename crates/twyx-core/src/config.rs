@@ -57,8 +57,8 @@ pub struct Config {
 /// terminals.
 pub const SCROLL_LINES: u16 = 3;
 
-/// The most `[terminal] scrollback-lines` takes. The engine keeps about a
-/// kilobyte a line, so this is about 120 MiB for one pane.
+/// The most `[terminal] scrollback-lines` takes: from 120 MiB for one pane,
+/// at usual widths, to 200 MiB.
 pub const MAX_SCROLLBACK_LINES: u32 = 100_000;
 
 /// Which panes may set the clipboard with OSC 52. No pane reads it.
