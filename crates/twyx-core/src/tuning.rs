@@ -128,6 +128,19 @@ pub const GIT_POLL: Duration = Duration::from_secs(1);
 /// nothing in its Git dir changed, to catch edits to the files.
 pub const GIT_STATUS_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How often the daemon reads a watched pull request while its CI runs.
+pub const PULL_CI_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often the daemon reads a watched pull request otherwise.
+pub const PULL_INTERVAL: Duration = Duration::from_secs(300);
+
+/// How long a pull request's new commit may have no CI job before twyx
+/// takes it that none will start.
+pub const PULL_CI_START: Duration = Duration::from_secs(120);
+
+/// How long one `gh` read may take.
+pub const PULL_READ_LIMIT: Duration = Duration::from_secs(30);
+
 /// The most unpushed commits a removal prompt lists; it counts the rest.
 pub const PROMPT_COMMITS: usize = 20;
 

@@ -20,12 +20,14 @@ use twyx_core::loops::{self, Report, State, Target};
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
 use twyx_protocol::client::{
-    FromDaemon, Launch, LoopInfo, LoopItem, LoopSpec, PaneState, StepInfo,
+    Fix, FromDaemon, Launch, LoopInfo, LoopItem, LoopSpec, PaneState, StepInfo,
 };
 use twyx_protocol::holder::ToHolder;
 
 use crate::agents::now_ms;
 use crate::daemon::{Daemon, Pane};
+use crate::landing::{Goal, Verdict};
+use crate::ship::After;
 use crate::worktrees::Done;
 
 /// One loop, as the database keeps it.
@@ -65,7 +67,24 @@ pub(crate) struct Loop {
     pub gate: Option<Gate>,
     /// When the loop joined its worktree's queue.
     pub queued_ms: u64,
+    /// The loop fixes its worktree's branch until it is ready to land.
+    #[serde(default)]
+    pub ready: bool,
+    /// The commit a finished step has yet to push.
+    #[serde(default)]
+    pub push: Option<String>,
 }
+
+/// What a step of a loop that fixes a branch left to push.
+#[derive(Debug)]
+pub(crate) enum Commits {
+    New { argv: Vec<String>, head: String },
+    None { dirty: usize },
+}
+
+/// The prompt of such a loop. A step gets the failure itself.
+const READY: &str =
+    "Get this branch ready to land: fix what fails, and commit everything that belongs to it.";
 
 /// What a step's pane runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +111,37 @@ pub(crate) enum Ending {
     Turn,
     /// The pane's process exited.
     Exited,
+}
+
+impl Loop {
+    fn new(agent: String, prompt: String, spec: LoopSpec, headless: bool, worktree: u64) -> Self {
+        Self {
+            agent,
+            prompt: prompt.clone(),
+            cap: spec.cap,
+            granted: spec.cap,
+            steps: 0,
+            checks: spec.checks,
+            headless,
+            state: State::Running,
+            worktree,
+            pane: None,
+            report: None,
+            held: None,
+            text: prompt,
+            next: None,
+            answer: None,
+            target: None,
+            detail: None,
+            step: None,
+            stopping: false,
+            restarting: None,
+            gate: None,
+            queued_ms: 0,
+            ready: false,
+            push: None,
+        }
+    }
 }
 
 impl Daemon {
@@ -263,7 +313,7 @@ impl Daemon {
                 client,
                 FromDaemon::LoopStarted {
                     id,
-                    pane: pane.raw(),
+                    pane: Some(pane.raw()),
                     note,
                 },
             ),
@@ -297,30 +347,7 @@ impl Daemon {
                 "loop {other} runs a step in this worktree; twyx loop list shows it"
             ));
         }
-        let entry = Loop {
-            agent,
-            prompt: prompt.clone(),
-            cap: spec.cap,
-            granted: spec.cap,
-            steps: 0,
-            checks: spec.checks,
-            headless,
-            state: State::Running,
-            worktree,
-            pane: None,
-            report: None,
-            held: None,
-            text: prompt,
-            next: None,
-            answer: None,
-            target: None,
-            detail: None,
-            step: None,
-            stopping: false,
-            restarting: None,
-            gate: None,
-            queued_ms: 0,
-        };
+        let entry = Loop::new(agent, prompt, spec, headless, worktree);
         let id = self
             .store
             .new_loop(&entry)
@@ -525,7 +552,7 @@ impl Daemon {
         let items: Vec<u64> = self
             .inbox
             .iter()
-            .filter(|(_, item)| item.pane == pane)
+            .filter(|(_, item)| item.about == crate::inbox::About::Pane(pane))
             .map(|(id, _)| *id)
             .collect();
         for item in items {
@@ -714,6 +741,30 @@ impl Daemon {
             return;
         };
         let report = entry.report.take();
+        if entry.ready {
+            // Without a pull request the landing itself runs the checks.
+            let worktree = entry.worktree;
+            let checks = if self.watches_pull(worktree) {
+                self.landing_checks(worktree)
+            } else {
+                Ok(Vec::new())
+            };
+            match checks {
+                Ok(checks) => {
+                    if let Some(entry) = self.loops.get_mut(&id) {
+                        entry.checks = checks;
+                    }
+                }
+                Err(reason) => {
+                    self.end_record(id, None);
+                    self.block(id, reason);
+                    return;
+                }
+            }
+        }
+        let Some(entry) = self.loops.get_mut(&id) else {
+            return;
+        };
         if entry.stopping {
             entry.stopping = false;
             entry.state = State::Stopped;
@@ -772,6 +823,10 @@ impl Daemon {
         let Some(entry) = self.loops.get_mut(&id) else {
             return;
         };
+        if entry.ready && matches!(report, Report::Continue { .. } | Report::Done { .. }) {
+            self.step_settled(id, Some(report));
+            return;
+        }
         match report {
             Report::Continue { next, .. } => {
                 entry.next = next;
@@ -835,6 +890,13 @@ impl Daemon {
         let Some(entry) = self.loops.get_mut(&id) else {
             return;
         };
+        // Before its first step there is nothing to answer or continue.
+        if entry.ready && entry.pane.is_none() {
+            entry.state = State::Stopped;
+            entry.detail = Some(detail);
+            self.loop_changed(id, false);
+            return;
+        }
         entry.state = State::Blocked;
         entry.report = None;
         entry.held = None;
@@ -861,6 +923,10 @@ impl Daemon {
             }
             State::Running | State::Gating => {
                 self.refuse(client, format!("loop {id} runs a step"));
+                return;
+            }
+            State::WaitingForCi => {
+                self.refuse(client, format!("loop {id} waits for CI"));
                 return;
             }
             State::Done | State::Stopped => {
@@ -1046,6 +1112,15 @@ impl Daemon {
             step.gates.push((name.to_owned(), outcome));
         }
         self.end_record(id, None);
+        // A failed check is the next thing to fix, not a question.
+        if self.loops.get(&id).is_some_and(|entry| entry.ready)
+            && matches!(outcome, Outcome::Fail | Outcome::TimedOut)
+            && let Some(failure) = self.failed_landing_check(id, name)
+        {
+            self.fix_next(id, failure);
+            self.dequeue_loops();
+            return;
+        }
         self.block(id, format!("check {name}: {}", outcome.name()));
         self.dequeue_loops();
     }
@@ -1088,6 +1163,267 @@ impl Daemon {
             self.block(id, format!("check {name}: {reason}"));
         }
         self.dequeue_loops();
+        self.landing_check_failed(worktree, name, reason);
+    }
+
+    /// Whether the kind, the cap and the checks can fix this worktree's
+    /// branch until it is ready.
+    pub(crate) fn may_fix(&self, worktree: u64, fix: &Fix) -> Result<Option<String>, String> {
+        if fix.cap == 0 {
+            return Err("the cap is a number of steps, 1 or more".to_owned());
+        }
+        if let Some((other, _)) = self.fixer(worktree) {
+            return Err(format!("loop {other} fixes this worktree's branch already"));
+        }
+        self.landing_checks(worktree)?;
+        self.loop_mode(&fix.agent).map(|(_, note)| note)
+    }
+
+    /// Starts a loop that waits for the branch to be ready to land and
+    /// fixes what is in the way, a step at a time.
+    pub(crate) fn new_ready_loop(
+        &mut self,
+        client: u64,
+        worktree: u64,
+        fix: Fix,
+    ) -> Result<(u64, Option<String>), String> {
+        self.reload_config();
+        if !self.worktrees.contains_key(&worktree) {
+            return Err(format!("no worktree {worktree}"));
+        }
+        let note = self.may_fix(worktree, &fix)?;
+        let (headless, _) = self.loop_mode(&fix.agent)?;
+        let spec = LoopSpec {
+            cap: fix.cap,
+            checks: Vec::new(),
+        };
+        let mut entry = Loop::new(fix.agent, READY.to_owned(), spec, headless, worktree);
+        entry.ready = true;
+        entry.state = State::WaitingForCi;
+        let id = self
+            .store
+            .new_loop(&entry)
+            .map_err(|error| format!("{error:#}"))?;
+        self.loops.insert(id, entry);
+        self.wait_ready(client, id);
+        // Said to the user already, or in the loop's detail.
+        match self.loops.get(&id) {
+            Some(entry) if entry.state == State::Stopped => {
+                Err(entry.detail.clone().unwrap_or_default())
+            }
+            _ => Ok((id, note)),
+        }
+    }
+
+    /// The loop that fixes a worktree's branch, while it has not ended.
+    fn fixer(&self, worktree: u64) -> Option<(u64, &Loop)> {
+        self.loops
+            .iter()
+            .find(|(_, entry)| entry.ready && entry.worktree == worktree && !entry.state.ended())
+            .map(|(id, entry)| (*id, entry))
+    }
+
+    /// Whether a loop acts on the landing's failures.
+    pub(crate) fn fixes(&self, worktree: u64) -> bool {
+        self.fixer(worktree).is_some()
+    }
+
+    pub(crate) fn fix_count(&self, worktree: u64) -> Option<(u32, u32)> {
+        self.fixer(worktree)
+            .map(|(_, entry)| (entry.steps, entry.granted))
+    }
+
+    /// Waits for what CI, or a landing that does not move the base, says of
+    /// the branch.
+    fn wait_ready(&mut self, client: u64, id: u64) {
+        let Some(entry) = self.loops.get_mut(&id) else {
+            return;
+        };
+        entry.state = State::WaitingForCi;
+        let worktree = entry.worktree;
+        if self.watches_pull(worktree) || self.awaits_pull(worktree) {
+            self.loop_changed(id, false);
+            self.ready_pull_moved(worktree);
+            return;
+        }
+        if let Some(entry) = self.loops.get_mut(&id) {
+            entry.detail = Some("the landing checks run".to_owned());
+        }
+        self.loop_changed(id, false);
+        if let Err(reason) = self.begin_landing(client, worktree, Goal::Ready(id), None) {
+            self.block(id, reason);
+        }
+    }
+
+    /// The watched pull request was read: the loop that waits for it goes
+    /// on, or ends.
+    pub(crate) fn ready_pull_moved(&mut self, worktree: u64) {
+        let Some(id) = self
+            .fixer(worktree)
+            .filter(|(_, entry)| entry.state == State::WaitingForCi && entry.push.is_none())
+            .map(|(id, _)| id)
+        else {
+            return;
+        };
+        if self.lands_locally(worktree) {
+            return;
+        }
+        match self.pull_verdict(worktree) {
+            Verdict::Fix(failure) => self.fix_next(id, failure),
+            Verdict::Ready(why) => self.loop_ready(id, why),
+            Verdict::Over(why) => {
+                if let Some(entry) = self.loops.get_mut(&id) {
+                    entry.state = State::Stopped;
+                    entry.detail = Some(why);
+                }
+                self.loop_changed(id, true);
+            }
+            Verdict::Wait(what) => {
+                let detail = Some(format!("waits for {what}"));
+                if let Some(entry) = self.loops.get_mut(&id)
+                    && entry.detail != detail
+                {
+                    entry.detail = detail;
+                    self.loop_changed(id, false);
+                }
+            }
+        }
+    }
+
+    /// The next step gets what failed.
+    fn fix_next(&mut self, id: u64, failure: String) {
+        if let Some(entry) = self.loops.get_mut(&id) {
+            entry.next = Some(failure);
+            self.next_step(id);
+        }
+    }
+
+    /// The branch is ready: the landing's own inbox item says so.
+    pub(crate) fn loop_ready(&mut self, id: u64, why: &str) {
+        if let Some(entry) = self.waiting_fixer(id) {
+            entry.state = State::Done;
+            entry.detail = Some(why.to_owned());
+            self.loop_changed(id, false);
+        }
+    }
+
+    pub(crate) fn loop_not_ready(&mut self, id: u64, failure: String) {
+        if self.waiting_fixer(id).is_some() {
+            self.fix_next(id, failure);
+        }
+    }
+
+    pub(crate) fn loop_stuck(&mut self, id: u64, reason: String) {
+        if self.waiting_fixer(id).is_some() {
+            self.block(id, reason);
+        }
+    }
+
+    fn waiting_fixer(&mut self, id: u64) -> Option<&mut Loop> {
+        self.loops
+            .get_mut(&id)
+            .filter(|entry| entry.state == State::WaitingForCi)
+    }
+
+    /// A step ended and its checks passed: its commits go to the pull
+    /// request, or the landing checks run again. Without a report this only
+    /// finishes a push that a daemon stop cut short.
+    fn step_settled(&mut self, id: u64, report: Option<Report>) {
+        let Some(entry) = self.loops.get_mut(&id) else {
+            return;
+        };
+        let worktree = entry.worktree;
+        entry.state = State::WaitingForCi;
+        let path = std::path::PathBuf::from(self.worktree_path(worktree));
+        let Some(pushed) = self
+            .pull_head(worktree)
+            .filter(|_| self.watches_pull(worktree))
+        else {
+            self.wait_ready(0, id);
+            return;
+        };
+        if let Some(entry) = self.loops.get_mut(&id) {
+            entry.detail = Some("pushes the branch".to_owned());
+        }
+        self.loop_changed(id, false);
+        self.job(move || Done::LoopCommitted {
+            id,
+            report,
+            push: (|| {
+                if crate::git::landing::ahead_of(&path, &pushed)? == 0 {
+                    let dirty = crate::git::status(&path)?.changes.len();
+                    return Ok(Commits::None { dirty });
+                }
+                anyhow::Ok(Commits::New {
+                    argv: crate::git::ship::push_argv(&path)?,
+                    head: crate::git::landing::commit_of(&path, "HEAD")?,
+                })
+            })()
+            .map_err(|error| format!("{error:#}")),
+        });
+    }
+
+    pub(crate) fn loop_committed(
+        &mut self,
+        id: u64,
+        report: Option<Report>,
+        push: Result<Commits, String>,
+    ) {
+        let Some(entry) = self.waiting_fixer(id) else {
+            return;
+        };
+        let worktree = entry.worktree;
+        match (push, report) {
+            (Err(reason), _) => self.block(id, reason),
+            (Ok(Commits::New { argv, head }), _) => {
+                entry.push = Some(head.clone());
+                self.save_loop(id);
+                self.ship_ready(0, worktree, Ok(argv), After::LoopPushed { id, head });
+            }
+            (Ok(Commits::None { .. }), None) => {
+                entry.push = None;
+                self.ready_pull_moved(worktree);
+            }
+            (Ok(Commits::None { .. }), Some(Report::Continue { next, .. })) => {
+                entry.next = next.or_else(|| Some(entry.text.clone()));
+                self.next_step(id);
+            }
+            (Ok(Commits::None { dirty }), Some(_)) => {
+                let left = match dirty {
+                    0 => String::new(),
+                    1 => "; it left 1 change uncommitted".to_owned(),
+                    count => format!("; it left {count} changes uncommitted"),
+                };
+                self.block(id, format!("the step ended without a new commit{left}"));
+            }
+        }
+    }
+
+    pub(crate) fn loop_pushed(&mut self, id: u64, head: String, result: Result<(), String>) {
+        let Some(entry) = self.loops.get_mut(&id) else {
+            return;
+        };
+        entry.push = None;
+        let (worktree, waits) = (entry.worktree, entry.state == State::WaitingForCi);
+        match result {
+            Ok(()) => self.expect_head(worktree, head),
+            Err(reason) if waits => self.block(id, reason),
+            Err(_) => {}
+        }
+        if waits {
+            self.save_loop(id);
+            self.ready_pull_moved(worktree);
+        }
+    }
+
+    fn failed_landing_check(&self, id: u64, name: &str) -> Option<String> {
+        let worktree = self.loops.get(&id)?.worktree;
+        self.store
+            .last_checks(worktree)
+            .ok()?
+            .iter()
+            .find(|run| run.name == name)
+            .map(crate::landing::failed_check)
     }
 
     /// Writes the loop, tells every client, and raises its inbox item when
@@ -1167,6 +1503,8 @@ impl Daemon {
                     }
                 }
                 (State::Gating, _) => self.take_gate_key(id),
+                (State::WaitingForCi, _) if entry.push.is_some() => self.step_settled(id, None),
+                (State::WaitingForCi, _) => self.wait_ready(0, id),
                 _ => {}
             }
         }

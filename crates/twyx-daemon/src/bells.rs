@@ -137,7 +137,7 @@ impl Daemon {
                 title,
                 body,
                 sound: false,
-                pane: pane.raw(),
+                pane: Some(pane.raw()),
             },
         );
         self.notified.insert(pane, now);

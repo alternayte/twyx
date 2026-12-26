@@ -19,6 +19,8 @@ use twyx_core::layout::{Layout, LeafId};
 use twyx_core::pane::PaneId;
 use twyx_protocol::client::{CheckRun, Launch, NoteState, PaneState, StepInfo};
 
+use crate::inbox::About;
+
 /// Each entry moves the schema one version on. Never edit one; add another.
 const MIGRATIONS: &[&str] = &[
     "
@@ -178,6 +180,28 @@ const MIGRATIONS: &[&str] = &[
         WHERE last_title NOT LIKE 'check %'
             AND id NOT IN (SELECT pane FROM agent_sessions WHERE ended_at IS NULL);
 ",
+    "
+    CREATE TABLE inbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pane INTEGER REFERENCES panes(id) ON DELETE CASCADE,
+        worktree INTEGER REFERENCES worktrees(id),
+        agent_session INTEGER REFERENCES agent_sessions(id) ON DELETE SET NULL,
+        kind TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        read_at INTEGER,
+        dismissed_at INTEGER,
+        CHECK ((pane IS NULL) <> (worktree IS NULL))
+    );
+    INSERT INTO inbox (id, pane, agent_session, kind, created_at, read_at, dismissed_at)
+        SELECT id, pane, agent_session, kind, created_at, read_at, dismissed_at
+        FROM inbox_items;
+    DROP TABLE inbox_items;
+    ALTER TABLE inbox RENAME TO inbox_items;
+    CREATE TABLE landings (
+        worktree INTEGER PRIMARY KEY REFERENCES worktrees(id),
+        data TEXT NOT NULL
+    );
+",
 ];
 
 #[derive(Debug)]
@@ -242,7 +266,7 @@ pub(crate) struct SavedNote {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SavedItem {
     pub id: u64,
-    pub pane: PaneId,
+    pub about: About,
     pub reason: Reason,
     pub created_ms: u64,
     pub read: bool,
@@ -931,12 +955,15 @@ impl Store {
 
     pub(crate) fn inbox(&self) -> Result<Vec<SavedItem>> {
         self.rows(
-            "SELECT id, pane, kind, created_at, read_at IS NOT NULL FROM inbox_items
+            "SELECT id, pane, kind, created_at, read_at IS NOT NULL, worktree FROM inbox_items
              WHERE dismissed_at IS NULL ORDER BY id",
             |row| {
                 Ok(SavedItem {
                     id: row.get(0)?,
-                    pane: PaneId::from_raw(row.get(1)?),
+                    about: match row.get::<_, Option<u64>>(1)? {
+                        Some(pane) => About::Pane(PaneId::from_raw(pane)),
+                        None => About::Landing(row.get(5)?),
+                    },
                     reason: Reason::from_name(&row.get::<_, String>(2)?)
                         .unwrap_or(Reason::TurnFinished),
                     created_ms: row.get(3)?,
@@ -950,7 +977,7 @@ impl Store {
     pub(crate) fn raise_item(
         &self,
         id: Option<u64>,
-        pane: PaneId,
+        about: About,
         session: Option<i64>,
         reason: Reason,
         created_ms: u64,
@@ -968,11 +995,15 @@ impl Store {
                 Ok(id)
             }
             None => {
+                let (pane, worktree) = match about {
+                    About::Pane(pane) => (Some(pane.raw()), None),
+                    About::Landing(worktree) => (None, Some(worktree)),
+                };
                 self.db
                     .execute(
-                        "INSERT INTO inbox_items (pane, agent_session, kind, created_at)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        params![pane.raw(), session, reason.name(), created_ms],
+                        "INSERT INTO inbox_items (pane, worktree, agent_session, kind, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![pane, worktree, session, reason.name(), created_ms],
                     )
                     .context("add an inbox item")?;
                 Ok(self.db.last_insert_rowid() as u64)
@@ -1038,6 +1069,43 @@ impl Store {
             .into_iter()
             .filter_map(|(id, data)| Some((id, serde_json::from_str(&data).ok()?)))
             .collect())
+    }
+
+    /// Every landing, by worktree. A row this build cannot read is left out.
+    pub(crate) fn landings(&self) -> Result<Vec<(u64, crate::landing::Landing)>> {
+        let rows: Vec<(u64, String)> = self.rows("SELECT worktree, data FROM landings", |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(worktree, data)| Some((worktree, serde_json::from_str(&data).ok()?)))
+            .collect())
+    }
+
+    pub(crate) fn save_landing(
+        &self,
+        worktree: u64,
+        entry: &crate::landing::Landing,
+    ) -> Result<()> {
+        let data = serde_json::to_string(entry).context("write a landing")?;
+        self.db
+            .execute(
+                "INSERT INTO landings (worktree, data) VALUES (?1, ?2)
+                 ON CONFLICT (worktree) DO UPDATE SET data = ?2",
+                params![worktree, data],
+            )
+            .context("save a landing")?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_landing(&self, worktree: u64) -> Result<()> {
+        self.db
+            .execute(
+                "DELETE FROM landings WHERE worktree = ?1",
+                params![worktree],
+            )
+            .context("delete a landing")?;
+        Ok(())
     }
 
     pub(crate) fn new_step(&self, id: u64, step: &StepInfo) -> Result<u64> {

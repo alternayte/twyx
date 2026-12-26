@@ -314,6 +314,8 @@ pub enum Command {
     Review,
     /// Show this worktree's checks and their results.
     Checks,
+    /// Show what stops this worktree's branch from landing.
+    Landing,
     /// Choose a file of this workspace to open in Neovim.
     OpenFile,
     /// Find text in this workspace's files.
@@ -410,6 +412,7 @@ impl Command {
             Command::NewLoop => "new-loop".to_owned(),
             Command::Review => "review".to_owned(),
             Command::Checks => "checks".to_owned(),
+            Command::Landing => "landing".to_owned(),
             Command::OpenFile => "open-file".to_owned(),
             Command::FindInFiles => "find-in-files".to_owned(),
             Command::Files => "files".to_owned(),
@@ -481,6 +484,7 @@ impl Command {
             Command::NewLoop => "loop".to_owned(),
             Command::Review => "review".to_owned(),
             Command::Checks => "checks".to_owned(),
+            Command::Landing => "landing".to_owned(),
             Command::OpenFile => "open file".to_owned(),
             Command::FindInFiles => "find".to_owned(),
             Command::Files => "files".to_owned(),
@@ -605,6 +609,7 @@ impl Command {
             Command::NewLoop,
             Command::Review,
             Command::Checks,
+            Command::Landing,
             Command::OpenFile,
             Command::FindInFiles,
             Command::Files,
@@ -739,6 +744,7 @@ impl Default for Keymap {
             key('i', C::Inbox),
             key('v', C::Review),
             key('e', C::Checks),
+            key('L', C::Landing),
             key('o', C::OpenFile),
             key('/', C::FindInFiles),
             key('F', C::Files),

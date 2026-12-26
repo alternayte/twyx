@@ -1099,11 +1099,12 @@ fn inbox(json: bool) -> Result<()> {
             None => "-".to_owned(),
         };
         say!(
-            "{}  {}  {}  {place}  pane {}  {}  {}s ago{}",
+            "{}  {}  {}  {place}  {}  {}  {}s ago{}",
             item.item,
             twyx_protocol::lists::state(&item),
             state,
-            item.pane,
+            item.pane
+                .map_or("landing".to_owned(), |pane| format!("pane {pane}")),
             twyx_protocol::lists::summary(&item),
             now.saturating_sub(item.created_ms / 1000),
             if item.read { "" } else { "  unread" },

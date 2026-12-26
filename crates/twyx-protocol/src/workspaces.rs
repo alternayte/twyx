@@ -8,10 +8,12 @@ use twyx_core::keys::Command;
 use twyx_core::layout::LeafId;
 
 use crate::client::{
-    ChecksInfo, FromDaemon, InboxItem, Overview, PaneInfo, RemovalPlan, ToDaemon, WorkspaceInfo,
+    ChecksInfo, Fix, FromDaemon, InboxItem, LandingInfo, Overview, PaneInfo, RemovalPlan, ToDaemon,
+    WorkspaceInfo,
 };
 use crate::dialog::{Dialog, Purpose};
 use crate::field::Field;
+use crate::landing::{self, LandingKey};
 use crate::lists::{CheckKey, InboxKey};
 use crate::sidebar::{self, Kind, Row, Target};
 
@@ -28,6 +30,8 @@ pub struct Effect {
     pub resized: bool,
     /// Close the open list.
     pub close: bool,
+    /// Open the landing view of this worktree.
+    pub landing: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -50,6 +54,10 @@ pub struct Workspaces {
     setup_for: Option<u64>,
     /// The checks of the worktree the checks overlay last asked for.
     pub checks: Option<ChecksInfo>,
+    /// The landing the landing view last got, and the worktree it is open
+    /// for.
+    pub landing: Option<LandingInfo>,
+    landing_for: Option<u64>,
     /// The files of the workspace the client last asked about.
     pub files: crate::files::FileTree,
     /// Whether the client's dialog shows these lines in full; every line
@@ -393,6 +401,36 @@ impl Workspaces {
                 }
             }
             Purpose::Push { worktree } => effect.requests.push(ToDaemon::Push { worktree }),
+            Purpose::SendText { text, panes } => {
+                if let Some(pane) = key
+                    .to_digit(10)
+                    .and_then(|digit| panes.get((digit as usize).checked_sub(1)?))
+                {
+                    effect
+                        .requests
+                        .push(ToDaemon::SendText { pane: *pane, text });
+                }
+            }
+            Purpose::Land {
+                worktree,
+                head,
+                pull,
+            } => {
+                effect.requests.push(ToDaemon::Land {
+                    worktree,
+                    head,
+                    pull,
+                });
+                if pull.is_none() {
+                    // Its progress shows there.
+                    effect.landing = Some(worktree);
+                }
+            }
+            Purpose::Landed { worktree } => effect.requests.push(if key == 'p' {
+                ToDaemon::PushBase { worktree }
+            } else {
+                ToDaemon::PlanRemoval { worktree }
+            }),
             Purpose::TrustChecks { worktree, hash } => {
                 effect
                     .requests
@@ -406,6 +444,7 @@ impl Workspaces {
             Purpose::NewWorktree { .. }
             | Purpose::Commit { .. }
             | Purpose::PullRequest { .. }
+            | Purpose::FixUntilReady { .. }
             | Purpose::Integrations
             | Purpose::RenameTab { .. }
             | Purpose::CopySearch { .. }
@@ -532,6 +571,28 @@ impl Workspaces {
                 });
             }
             FromDaemon::Shipped(report) => self.message = Some(shipped(report)),
+            FromDaemon::Landing(info) => self.landing = Some((**info).clone()),
+            FromDaemon::LandingMoved { worktree } if self.landing_for == Some(*worktree) => {
+                effect.requests.push(ToDaemon::Landing {
+                    worktree: *worktree,
+                    read: false,
+                });
+            }
+            FromDaemon::Landed {
+                worktree,
+                base,
+                commit,
+                push,
+            } => {
+                let at = twyx_core::landing::short(commit);
+                self.message = Some(format!("{base} is at {at}"));
+                // Only over the view that waits for it: a prompt that
+                // appears by itself would take the keys meant for a pane.
+                if self.landing_for == Some(*worktree) {
+                    effect.dialog = Some(landing::landed(*worktree, base, at, push.as_deref()));
+                    self.landing_for = None;
+                }
+            }
             FromDaemon::Checks(info) => self.checks = Some(info.clone()),
             FromDaemon::Files(list) => self.files.answer(list.clone()),
             FromDaemon::CheckStarted { worktree, name, .. } => {
@@ -630,7 +691,7 @@ impl Workspaces {
         effect
     }
 
-    /// Does what a loop key in the inbox asks.
+    /// Does what a loop key or a landing in the inbox asks.
     pub fn inbox_loop(&mut self, key: InboxKey) -> Effect {
         let mut effect = Effect::default();
         match key {
@@ -638,6 +699,10 @@ impl Workspaces {
                 effect
                     .requests
                     .push(ToDaemon::ContinueLoop { id, answer: None });
+            }
+            InboxKey::Landing(worktree) => effect.landing = Some(worktree),
+            InboxKey::CleanUp(worktree) => {
+                effect.requests.push(ToDaemon::PlanRemoval { worktree });
             }
             InboxKey::Answer(id) => {
                 effect.dialog = Some(Dialog::Prompt {
@@ -660,11 +725,38 @@ impl Workspaces {
         let mut effect = Effect::default();
         let field = |at: usize| values.get(at).cloned().unwrap_or_default();
         if let Purpose::PullRequest { worktree } = purpose {
-            effect.requests.push(ToDaemon::OpenPullRequest {
-                worktree,
-                title: field(0),
-                body: field(1),
-            });
+            let fix = match (field(2).is_empty(), cap(&field(3))) {
+                (true, _) => Ok(None),
+                (false, Some(cap)) => Ok(Some(Fix {
+                    agent: field(2),
+                    cap,
+                })),
+                (false, None) => Err(CAP),
+            };
+            match fix {
+                Ok(fix) => effect.requests.push(ToDaemon::OpenPullRequest {
+                    worktree,
+                    title: field(0),
+                    body: field(1),
+                    fix,
+                }),
+                Err(why) => self.message = Some(why.to_owned()),
+            }
+        }
+        if let Purpose::FixUntilReady { worktree } = purpose {
+            match cap(&field(1)) {
+                Some(cap) => {
+                    effect.requests.push(ToDaemon::FixUntilReady {
+                        worktree,
+                        fix: Fix {
+                            agent: field(0),
+                            cap,
+                        },
+                    });
+                    effect.landing = Some(worktree);
+                }
+                None => self.message = Some(CAP.to_owned()),
+            }
         }
         if let Purpose::NewTask { workspace } = purpose {
             let named: Vec<String> = field(2).split(',').map(str::to_owned).collect();
@@ -685,8 +777,8 @@ impl Workspaces {
             });
         }
         if let Purpose::NewLoop { worktree } = purpose {
-            match field(1).parse::<u32>() {
-                Ok(cap) if cap > 0 => {
+            match cap(&field(1)) {
+                Some(cap) => {
                     effect.requests.push(ToDaemon::StartLoop {
                         worktree,
                         agent: field(0),
@@ -702,7 +794,7 @@ impl Workspaces {
                         },
                     });
                 }
-                _ => self.message = Some("the cap is a number of steps, 1 or more".to_owned()),
+                None => self.message = Some(CAP.to_owned()),
             }
         }
         effect
@@ -768,6 +860,139 @@ impl Workspaces {
         effect
     }
 
+    /// Opens the landing view of a worktree: what to ask the daemon.
+    pub fn open_landing(&mut self, worktree: u64) -> ToDaemon {
+        self.landing_for = Some(worktree);
+        self.landing = self.landing.take().filter(|info| info.worktree == worktree);
+        ToDaemon::Landing {
+            worktree,
+            read: true,
+        }
+    }
+
+    /// The landing of `worktree`, once the daemon sent it.
+    pub fn landing_of(&self, worktree: u64) -> Option<&LandingInfo> {
+        self.landing
+            .as_ref()
+            .filter(|info| info.worktree == worktree)
+    }
+
+    /// The agent panes of a worktree's workspace: each pane and its kind.
+    fn agents_of(&self, worktree: u64) -> Vec<(u64, String)> {
+        self.overview
+            .iter()
+            .flat_map(|overview| &overview.workspaces)
+            .filter(|summary| summary.worktree == Some(worktree))
+            .flat_map(|summary| &summary.panes)
+            .filter_map(|pane| Some((pane.pane, pane.agent.clone()?)))
+            .take(9)
+            .collect()
+    }
+
+    /// Does what a key in the landing view of `worktree` asks.
+    pub fn land(&mut self, worktree: u64, key: LandingKey, default_agent: Option<&str>) -> Effect {
+        let mut effect = Effect::default();
+        let Some(info) = self.landing_of(worktree).cloned() else {
+            effect.close = key == LandingKey::Close;
+            return effect;
+        };
+        let agents = self.agents_of(worktree);
+        match key {
+            LandingKey::Stay => {}
+            LandingKey::Close => {
+                self.landing_for = None;
+                effect.close = true;
+            }
+            LandingKey::Merge => match landing::merge(&info) {
+                Ok(dialog) => effect.dialog = Some(dialog),
+                Err(why) => self.message = Some(why),
+            },
+            LandingKey::Watch => effect.requests.push(ToDaemon::WatchPull {
+                worktree,
+                watch: !info.watching,
+            }),
+            LandingKey::Fix => match (&info.failure, agents.as_slice()) {
+                (None, _) => self.message = Some("nothing failed here".to_owned()),
+                (Some(_), []) => {
+                    self.message = Some("no agent runs in this worktree's workspace".to_owned());
+                }
+                (Some(text), [(pane, _)]) => effect.requests.push(ToDaemon::SendText {
+                    pane: *pane,
+                    text: text.clone(),
+                }),
+                (Some(text), agents) => {
+                    effect.dialog = Some(landing::send("send the failure to", &[], text, agents));
+                }
+            },
+            LandingKey::Comments | LandingKey::Thread(_) => {
+                let chosen: Vec<String> = info
+                    .threads
+                    .iter()
+                    .enumerate()
+                    .filter(|(at, thread)| match key {
+                        LandingKey::Thread(chosen) => *at == chosen,
+                        _ => thread.open,
+                    })
+                    .map(|(_, thread)| twyx_core::landing::thread_text(thread))
+                    .collect();
+                let text = chosen.join("\n\n");
+                let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+                if chosen.is_empty() {
+                    self.message = Some("no open review comment".to_owned());
+                } else if agents.is_empty() {
+                    self.message = Some("no agent runs in this worktree's workspace".to_owned());
+                } else {
+                    let dialog = landing::send("send these comments to", &lines, &text, &agents);
+                    // The agent gets nothing that the user could not read.
+                    let whole = match &dialog {
+                        Dialog::Confirm { lines, .. } => self.fits.is_none_or(|fits| fits(lines)),
+                        _ => true,
+                    };
+                    if whole {
+                        effect.dialog = Some(dialog);
+                    } else {
+                        self.message = Some(match key {
+                            LandingKey::Thread(at) => format!(
+                                "too long to show whole here: {}",
+                                info.threads.get(at).map_or("", |thread| &thread.link)
+                            ),
+                            _ => "too long to show whole: choose one comment and press enter"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+            LandingKey::UntilReady => {
+                effect.dialog = Some(Dialog::Form {
+                    title: "fix until ready".to_owned(),
+                    fields: vec![
+                        (
+                            "agent".to_owned(),
+                            Field::filled(default_agent.unwrap_or("")),
+                        ),
+                        ("cap".to_owned(), Field::new()),
+                    ],
+                    at: usize::from(default_agent.is_some()),
+                    purpose: Purpose::FixUntilReady { worktree },
+                });
+            }
+            LandingKey::Push => match (&info.merged, &info.push_base, &info.base) {
+                (Some(_), Some((remote, ahead)), Some(base)) if *ahead > 0 => {
+                    effect.dialog = Some(landing::push_base(worktree, base, remote, *ahead));
+                }
+                (Some(_), _, _) => self.message = Some("the base has nothing to push".to_owned()),
+                (None, _, _) => {
+                    effect.dialog = crate::review::Action::Push.dialog(worktree);
+                }
+            },
+            LandingKey::OpenPull => {
+                effect.dialog = crate::review::Action::PullRequest.dialog(worktree);
+            }
+            LandingKey::CleanUp => effect.requests.push(ToDaemon::PlanRemoval { worktree }),
+        }
+        effect
+    }
+
     /// The prompt for a tab's new name, with its name now.
     pub fn rename_tab(shown: Option<&WorkspaceInfo>, tab: Option<u64>) -> Option<Dialog> {
         let tab = tab?;
@@ -826,6 +1051,12 @@ impl Workspaces {
     }
 }
 
+const CAP: &str = "the cap is a number of steps, 1 or more";
+
+fn cap(text: &str) -> Option<u32> {
+    text.parse().ok().filter(|cap| *cap > 0)
+}
+
 /// A shipping step for the status bar: its command and how it went, with a
 /// pull request's URL.
 fn shipped(report: &crate::client::ShipReport) -> String {
@@ -862,6 +1093,9 @@ fn removal(plan: &RemovalPlan) -> Dialog {
     if plan.dirty.len() > 8 {
         lines.push(format!("discards {} more changes", plan.dirty.len() - 8));
     }
+    if let Some(landed) = &plan.landed {
+        lines.push(format!("landed as {}", landed.how));
+    }
     match plan.unpushed_total {
         0 => {}
         1 => lines.push("1 commit is on no remote".to_owned()),
@@ -889,7 +1123,11 @@ fn removal(plan: &RemovalPlan) -> Dialog {
     }
     let mut keys = vec![('y', "remove".to_owned())];
     if let Some(branch) = &plan.branch {
-        let how = if plan.unmerged.is_empty() { "-d" } else { "-D" };
+        let how = if plan.unmerged.is_empty() && plan.landed.is_none() {
+            "-d"
+        } else {
+            "-D"
+        };
         keys.push(('d', format!("remove and delete {branch} ({how})")));
     }
     Dialog::Confirm {
@@ -923,6 +1161,7 @@ mod tests {
             }),
             error: None,
             workspace,
+            landing: None,
         };
         let summary = |id: u64, worktree: Option<u64>, project: Option<u64>| WorkspaceSummary {
             workspace: id,
@@ -1250,6 +1489,7 @@ mod tests {
             unpushed_total: 0,
             unmerged: Vec::new(),
             base: None,
+            landed: None,
             branch: Some("fix".to_owned()),
             panes: Vec::new(),
         };

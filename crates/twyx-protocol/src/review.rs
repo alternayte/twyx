@@ -75,6 +75,8 @@ impl Action {
                 fields: vec![
                     ("title".to_owned(), Field::new()),
                     ("body".to_owned(), Field::new()),
+                    ("fix with".to_owned(), Field::new()),
+                    ("cap".to_owned(), Field::new()),
                 ],
                 at: 0,
                 purpose: Purpose::PullRequest { worktree },

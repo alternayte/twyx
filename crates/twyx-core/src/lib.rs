@@ -10,6 +10,7 @@ pub mod diff;
 pub mod inbox;
 pub mod integration;
 pub mod keys;
+pub mod landing;
 pub mod launch;
 pub mod layout;
 pub mod links;

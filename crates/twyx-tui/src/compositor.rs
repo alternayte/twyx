@@ -72,6 +72,8 @@ pub struct Scene<'a> {
     pub tops: &'a Tops,
     /// The checks of the worktree the checks overlay last asked for.
     pub checks: Option<&'a twyx_protocol::client::ChecksInfo>,
+    /// The landing the landing view last got.
+    pub landing: Option<&'a twyx_protocol::client::LandingInfo>,
     /// The shown workspace's files, for quick open.
     pub files: &'a [String],
     /// Why the shown workspace has no files, such as the default one.
@@ -213,6 +215,11 @@ impl<'a> Scene<'a> {
         self.checks
             .filter(|info| info.worktree == worktree)
             .map_or(&[], |info| info.checks.as_slice())
+    }
+
+    /// The landing of `worktree`, once the daemon sent it.
+    pub fn landing_of(&self, worktree: u64) -> Option<&'a twyx_protocol::client::LandingInfo> {
+        self.landing.filter(|info| info.worktree == worktree)
     }
 
     /// A pane's status mark, from the overview.
@@ -1049,6 +1056,7 @@ mod tests {
                 documents: &Documents::default(),
                 tops: &Tops::default(),
                 checks: None,
+                landing: None,
                 files: &[],
                 files_error: None,
                 sidebar: None,

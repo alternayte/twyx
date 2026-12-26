@@ -8,6 +8,7 @@
 //! name = "test"
 //! command = "cargo test"
 //! timeout = 600   # seconds; optional
+//! land = true     # landing needs it to pass; optional
 //! ```
 
 use std::path::Path;
@@ -30,6 +31,8 @@ pub struct Check {
     /// A command for `/bin/sh -c`.
     pub command: String,
     pub timeout: Option<Duration>,
+    /// Whether a landing needs it to pass.
+    pub land: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +41,8 @@ pub(crate) struct RawCheck {
     name: Spanned<String>,
     command: Spanned<String>,
     timeout: Option<Spanned<u64>>,
+    #[serde(default)]
+    land: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,6 +101,7 @@ pub(crate) fn read(
             name: name.to_owned(),
             command: check.command.into_inner(),
             timeout,
+            land: check.land,
         });
     }
     Ok(checks)

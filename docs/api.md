@@ -83,7 +83,7 @@ IDs come from earlier results: `open` and `overview` give workspace, project and
 | `loop.show` | `id` | `loop` and its `steps`: each prompt, report, source key and gate result |
 | `loop.stop` | `id`, `now` (bool: end the agent's process too) | `null` |
 | `loop.continue` | `id`, `answer` | `null`: the approved step, or a fresh step after a block or the cap |
-| `inbox.list` | | the inbox, newest first |
+| `inbox.list` | | the inbox, newest first. An item about a landing has `pane` `null`, and `landing` with its `worktree` and `state` |
 | `inbox.mark_unread` | `item` | `null` |
 | `inbox.dismiss` | `item` | `null` |
 | `review.status` | `worktree` | the base and each changed file, with its diff and index state |
@@ -154,7 +154,9 @@ An event can arrive between a request and its answer. A client that reads answer
 
 ## Check results
 
-A loop's `state` is `Running`, `Gating` (its gate checks run), `AwaitingApproval`, `Queued` (it waits for its worktree's running step), `Blocked`, `CapReached`, `Done` or `Stopped`.
+A loop's `state` is `Running`, `Gating` (its gate checks run), `AwaitingApproval`, `Queued` (it waits for its worktree's running step), `Blocked`, `CapReached`, `WaitingForCi` (it waits for the branch to be ready to land), `Done` or `Stopped`.
+
+A worktree's `landing` in the overview is `CiRunning`, `CiFailed`, `Conflict`, `ChangesAsked`, `Ready`, `Merged` or `null`. Landing itself has no method: only the user merges, in the TUI or the desktop app.
 
 A run's `outcome` is `Pass`, `Fail`, `Inconclusive` (the source changed during the run), `TimedOut` or `Cancelled`. `check.list` marks a pass or a fail `stale` once the worktree's source changes after it. A pass is evidence, not proof: the command exited 0 on that source.
 

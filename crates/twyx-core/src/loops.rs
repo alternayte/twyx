@@ -93,6 +93,9 @@ pub enum State {
     Done,
     /// The user stopped the loop.
     Stopped,
+    /// The branch is up, or merges with its base, and the loop waits for
+    /// what comes of it.
+    WaitingForCi,
 }
 
 impl State {
@@ -106,6 +109,7 @@ impl State {
             State::CapReached => "cap reached",
             State::Done => "done",
             State::Stopped => "stopped",
+            State::WaitingForCi => "waiting for ci",
         }
     }
 

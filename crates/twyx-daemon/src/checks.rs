@@ -89,6 +89,15 @@ impl Daemon {
         checks
     }
 
+    /// Every check a worktree has, trusted or not.
+    pub(crate) fn worktree_checks(&self, worktree: u64) -> Vec<Check> {
+        let file = self.check_file(worktree);
+        self.all_checks(file.as_ref())
+            .into_iter()
+            .map(|(check, _)| check)
+            .collect()
+    }
+
     pub(crate) fn checks(&self, client: u64, worktree: u64) {
         let Some(entry) = self.worktrees.get(&worktree) else {
             self.refuse(client, format!("no worktree {worktree}"));
@@ -518,6 +527,7 @@ impl Daemon {
         let (worktree, name) = (running.run.worktree, running.run.name.clone());
         self.broadcast(FromDaemon::CheckEnded(running.run));
         self.loop_check_ended(worktree, &name);
+        self.landing_check_ended(worktree);
     }
 
     /// The run's pane went before its exit: closed by the user, or its

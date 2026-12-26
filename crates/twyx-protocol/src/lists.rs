@@ -3,6 +3,7 @@
 
 use twyx_core::inbox::Reason;
 use twyx_core::keys::{Chord, Key};
+use twyx_core::landing::State;
 use twyx_core::text::width;
 
 use crate::client::{CheckInfo, InboxItem, Overview};
@@ -15,6 +16,10 @@ pub enum InboxKey {
     Close,
     /// Show the item's pane.
     Jump(u64),
+    /// Show the landing of the item's worktree.
+    Landing(u64),
+    /// Ask to remove the item's worktree, whose branch landed.
+    CleanUp(u64),
     Unread(u64),
     Dismiss(u64),
     /// Move the item's loop on: the approved step, or a fresh step.
@@ -37,7 +42,7 @@ pub fn inbox_key(selected: &mut usize, items: &[InboxItem], chord: Chord) -> Inb
             *selected = (*selected + 1).min(items.len().saturating_sub(1));
             InboxKey::Stay
         }
-        (Key::Enter, _) => item.map_or(InboxKey::Stay, |item| InboxKey::Jump(item.pane)),
+        (Key::Enter, _) => item.map_or(InboxKey::Stay, open),
         (_, Some('u')) => item.map_or(InboxKey::Stay, |item| InboxKey::Unread(item.item)),
         (_, Some('x')) => item.map_or(InboxKey::Stay, |item| InboxKey::Dismiss(item.item)),
         (_, Some('c')) => item
@@ -49,6 +54,17 @@ pub fn inbox_key(selected: &mut usize, items: &[InboxItem], chord: Chord) -> Inb
             .filter(|looped| looped.answers && looped.state.continues())
             .map_or(InboxKey::Stay, |looped| InboxKey::Answer(looped.id)),
         _ => InboxKey::Stay,
+    }
+}
+
+/// What choosing an inbox item does: its pane shows, or its landing, or
+/// the cleanup of a branch that landed.
+pub fn open(item: &InboxItem) -> InboxKey {
+    match (&item.landing, item.pane) {
+        (Some(landing), _) if landing.state == State::Merged => InboxKey::CleanUp(landing.worktree),
+        (Some(landing), _) => InboxKey::Landing(landing.worktree),
+        (None, Some(pane)) => InboxKey::Jump(pane),
+        (None, None) => InboxKey::Stay,
     }
 }
 
@@ -65,7 +81,7 @@ pub fn jump(pane: u64, overview: Option<&Overview>) -> Choice {
 
 /// The keys of the inbox list, for its hint line: the way out first, and two
 /// spaces between hints.
-pub const INBOX_KEYS: &str = "esc close  enter jump  c continue  a answer  u unread  x dismiss";
+pub const INBOX_KEYS: &str = "esc close  enter open  c continue  a answer  u unread  x dismiss";
 
 /// The hints of a hint line that fit whole in `room` cells.
 pub fn fitting(hints: &str, room: usize) -> &str {
@@ -123,7 +139,7 @@ pub fn checks_keys(untrusted: bool) -> &'static str {
     }
 }
 
-fn typed(chord: Chord) -> Option<char> {
+pub(crate) fn typed(chord: Chord) -> Option<char> {
     match chord.key {
         Key::Char(ch) if !chord.ctrl && !chord.alt => Some(ch),
         _ => None,
@@ -174,6 +190,9 @@ pub fn summary(item: &InboxItem) -> String {
 /// An inbox item's state word: its mark's, else its reason's. A pane that
 /// asked for the user and has no state now waits no longer.
 pub fn state(item: &InboxItem) -> &'static str {
+    if let Some(landing) = &item.landing {
+        return landing.state.word();
+    }
     match (item.mark, item.reason) {
         (Some(mark), _) => mark.word(),
         (None, Reason::NeedsApproval) => "no longer waits",

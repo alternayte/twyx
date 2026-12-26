@@ -11,6 +11,7 @@ use toml::Spanned;
 
 use crate::inbox::Reason;
 use crate::keys::{Chord, Command, Keymap, Mode};
+use crate::landing::Method;
 use crate::theme::{Rgb, Theme, Variant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub struct Config {
     pub notifications: Notifications,
     /// `[[check]]`: the user's checks, for every worktree.
     pub checks: Vec<crate::check::Check>,
+    /// `[landing] method`: the commits a landing makes.
+    pub landing: Method,
     /// `[clipboard] osc52`: which panes may set the clipboard.
     pub osc52: Osc52,
     /// `[clipboard] native`: whether a client on this machine also copies
@@ -94,6 +97,7 @@ pub struct Notifications {
     pub check_ended: Notice,
     /// Never `Off`: a loop that stops needs its inbox item.
     pub looped: Notice,
+    pub landing: Notice,
     /// A sound file the desktop client plays in place of its own.
     pub sound: Option<String>,
 }
@@ -106,6 +110,7 @@ impl Default for Notifications {
             failed: Notice::Notify,
             check_ended: Notice::Notify,
             looped: Notice::Notify,
+            landing: Notice::Notify,
             sound: None,
         }
     }
@@ -119,6 +124,7 @@ impl Notifications {
             Reason::Failed => self.failed,
             Reason::CheckEnded => self.check_ended,
             Reason::Loop => self.looped,
+            Reason::Landing => self.landing,
         }
     }
 }
@@ -134,6 +140,7 @@ impl Default for Config {
             default_agent: None,
             notifications: Notifications::default(),
             checks: Vec::new(),
+            landing: Method::default(),
             osc52: Osc52::default(),
             native_clipboard: true,
             scroll_lines: SCROLL_LINES,
@@ -221,10 +228,17 @@ struct Raw {
     notifications: Option<RawNotifications>,
     #[serde(default)]
     check: Vec<crate::check::RawCheck>,
+    landing: Option<RawLanding>,
     clipboard: Option<RawClipboard>,
     mouse: Option<RawMouse>,
     bell: Option<RawBell>,
     terminal: Option<RawTerminal>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLanding {
+    method: Option<Spanned<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -262,6 +276,7 @@ struct RawNotifications {
     check_ended: Option<Spanned<String>>,
     #[serde(rename = "loop")]
     looped: Option<Spanned<String>>,
+    landing: Option<Spanned<String>>,
     sound: Option<String>,
 }
 
@@ -440,10 +455,23 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
                 }
                 value => notice(value, notifications.looped)?,
             },
+            landing: notice(raw_notifications.landing, notifications.landing)?,
             sound: raw_notifications.sound,
         };
     }
     let checks = crate::check::read(raw.check, fail)?;
+    let landing = match raw.landing.and_then(|landing| landing.method) {
+        None => Method::default(),
+        Some(method) => Method::from_name(method.get_ref()).ok_or_else(|| {
+            fail(
+                Some(method.span()),
+                format!(
+                    "method {:?} is not squash, merge or rebase",
+                    method.get_ref()
+                ),
+            )
+        })?,
+    };
     let native_clipboard = raw
         .clipboard
         .as_ref()
@@ -490,6 +518,7 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         default_agent,
         notifications,
         checks,
+        landing,
         osc52,
         native_clipboard,
         scroll_lines,

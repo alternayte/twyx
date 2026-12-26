@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
-use twyx_protocol::client::{FromDaemon, Launch, PaneState, ShipReport};
+use twyx_protocol::client::{Fix, FromDaemon, Launch, PaneState, ShipReport};
 use twyx_protocol::holder::ToHolder;
 
 use crate::daemon::{Daemon, Pane};
@@ -23,6 +23,26 @@ pub(crate) struct Ship {
     command: String,
     exit: Option<u32>,
     link: Option<HolderLink>,
+    after: After,
+}
+
+/// What a step that ends well leads to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum After {
+    Nothing,
+    /// Commits went to a remote.
+    Moved,
+    /// A pull request exists: watch it, and fix it until it is ready.
+    Opened {
+        fix: Option<Fix>,
+    },
+    /// GitHub merged the pull request, or queued it.
+    Merged,
+    /// A loop's commits, up to `head`, are on the remote.
+    LoopPushed {
+        id: u64,
+        head: String,
+    },
 }
 
 /// The command as the user would type it.
@@ -41,19 +61,13 @@ fn line(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// Finds `program` on `PATH`.
-fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
-}
-
 fn pull_request_argv(
     worktree: &Path,
     title: &str,
     body: &str,
     base: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
-    if !on_path("gh") {
+    if !crate::github::on_path("gh") {
         anyhow::bail!(
             "opening a pull request needs the GitHub CLI: install gh (https://cli.github.com), then run gh auth login"
         );
@@ -100,7 +114,7 @@ impl Daemon {
         let argv = ["git", "commit", "--message", &message]
             .map(str::to_owned)
             .to_vec();
-        self.ship_ready(client, worktree, Ok(argv));
+        self.ship_ready(client, worktree, Ok(argv), After::Nothing);
     }
 
     pub(crate) fn push(&mut self, client: u64, worktree: u64) {
@@ -111,6 +125,7 @@ impl Daemon {
             client,
             worktree,
             argv: git::ship::push_argv(&path).map_err(|error| format!("{error:#}")),
+            after: After::Moved,
         });
     }
 
@@ -120,6 +135,7 @@ impl Daemon {
         worktree: u64,
         title: String,
         body: String,
+        fix: Option<Fix>,
     ) {
         if title.trim().is_empty() {
             self.refuse(client, "a pull request needs a title".to_owned());
@@ -128,16 +144,20 @@ impl Daemon {
         let Some(path) = self.ship_path(client, worktree) else {
             return;
         };
-        let base = self
-            .worktrees
-            .get(&worktree)
-            .and_then(|entry| self.projects.get(&entry.project))
-            .and_then(|project| project.base_branch.clone());
+        // Better now than once the pull request is open.
+        if let Some(fix) = &fix
+            && let Err(reason) = self.may_fix(worktree, fix)
+        {
+            self.refuse(client, reason);
+            return;
+        }
+        let base = self.wanted_base(worktree);
         self.job(move || Done::ShipReady {
             client,
             worktree,
             argv: pull_request_argv(&path, &title, &body, base.as_deref())
                 .map_err(|error| format!("{error:#}")),
+            after: After::Opened { fix },
         });
     }
 
@@ -147,10 +167,12 @@ impl Daemon {
         client: u64,
         worktree: u64,
         argv: Result<Vec<String>, String>,
+        after: After,
     ) {
         let argv = match argv {
             Ok(argv) => argv,
             Err(error) => {
+                self.landing_shipped(client, worktree, after, &Err(error.clone()));
                 self.reply(
                     client,
                     FromDaemon::Shipped(ShipReport {
@@ -167,7 +189,9 @@ impl Daemon {
         let workspace = match self.worktree_workspace(worktree) {
             Ok(workspace) => workspace,
             Err(error) => {
-                self.refuse(client, format!("{error:#}"));
+                let error = format!("{error:#}");
+                self.landing_shipped(client, worktree, after, &Err(error.clone()));
+                self.refuse(client, error);
                 return;
             }
         };
@@ -211,6 +235,7 @@ impl Daemon {
                         command: command.clone(),
                         exit: None,
                         link: None,
+                        after,
                     },
                 );
                 self.reply(
@@ -224,7 +249,10 @@ impl Daemon {
                     }),
                 );
             }
-            Err(error) => self.refuse(client, error),
+            Err(error) => {
+                self.landing_shipped(client, worktree, after, &Err(error.clone()));
+                self.refuse(client, error);
+            }
         }
     }
 
@@ -274,6 +302,19 @@ impl Daemon {
             Some(code) => Err(format!("exited {code}")),
             None => Err("ended by a signal".to_owned()),
         };
+        // A loop pushes after every step: only a failed push keeps its tab.
+        if matches!(ship.after, After::LoopPushed { .. })
+            && result.is_ok()
+            && let Some((tab, leaf)) = self.leaf_of(pane)
+        {
+            self.close_leaf(tab, leaf.id);
+        }
+        let last = tail.lines().rev().find(|line| !line.trim().is_empty());
+        let outcome = result.clone().map_err(|error| match last {
+            Some(last) => format!("{}: {error}: {}", ship.command, last.trim()),
+            None => format!("{}: {error}", ship.command),
+        });
+        self.landing_shipped(ship.client, ship.worktree, ship.after, &outcome);
         self.reply(
             ship.client,
             FromDaemon::Shipped(ShipReport {

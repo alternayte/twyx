@@ -68,6 +68,31 @@ pub fn printable(text: &str) -> String {
         .join("\n")
 }
 
+/// Whether a character shows nothing itself but can change how the text
+/// around it reads, or carry text that nobody sees.
+pub fn unseen(ch: char) -> bool {
+    matches!(ch,
+        '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
+        | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// `text` as `printable` writes it, with the characters nobody sees as
+/// escapes too: for text of strangers that the user reads before an agent
+/// gets it.
+pub fn honest(text: &str) -> String {
+    printable(text)
+        .chars()
+        .map(|ch| {
+            if unseen(ch) {
+                ch.escape_unicode().to_string()
+            } else {
+                ch.to_string()
+            }
+        })
+        .collect()
+}
+
 /// Whether `text` holds a control character other than a line break or a
 /// tab. A repository command with one could show the user one thing and
 /// run another, so twyx refuses it.

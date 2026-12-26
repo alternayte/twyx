@@ -215,7 +215,7 @@ impl Daemon {
                         client,
                         FromDaemon::LoopStarted {
                             id,
-                            pane: pane.raw(),
+                            pane: Some(pane.raw()),
                             note: note.clone(),
                         },
                     );

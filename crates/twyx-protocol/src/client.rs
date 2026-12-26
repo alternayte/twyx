@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use twyx_core::agent::{AgentState, Need, Source};
 use twyx_core::inbox::Reason;
 use twyx_core::keys::Command;
+use twyx_core::landing;
 use twyx_core::layout::{Axis, Content, Drop, Fractions, Layout, Leaf, LeafId, Side};
 use twyx_core::runs::{Run, RunDir, RunPlace};
 use twyx_core::theme::AgentState as Mark;
@@ -19,7 +20,7 @@ use crate::input::InputEvent;
 pub const MAJOR: u16 = 4;
 /// New messages and new last variants need a new minor, which goes on
 /// counting when the major changes.
-pub const MINOR: u16 = 23;
+pub const MINOR: u16 = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -167,6 +168,8 @@ pub struct WorktreeInfo {
     pub error: Option<String>,
     /// The worktree's workspace, once it has one.
     pub workspace: Option<u64>,
+    /// Where its landing is, when twyx has a word for it.
+    pub landing: Option<landing::State>,
 }
 
 /// What a frame, a tab and the palette call a leaf: its pane's name, or what
@@ -367,11 +370,13 @@ pub struct NoteInfo {
     pub state: NoteState,
 }
 
-/// One inbox item: an agent session or a pane that needs the user.
+/// One inbox item: an agent session, a pane or a landing that needs the
+/// user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxItem {
     pub item: u64,
-    pub pane: u64,
+    /// `None` for a landing.
+    pub pane: Option<u64>,
     pub reason: Reason,
     /// The pane's agent state and its source now, if an agent runs there.
     pub agent: Option<(AgentState, Source)>,
@@ -379,7 +384,8 @@ pub struct InboxItem {
     /// When the item appeared, in milliseconds since the Unix epoch.
     pub created_ms: u64,
     pub read: bool,
-    pub workspace: u64,
+    /// `None` for a landing whose worktree has no workspace.
+    pub workspace: Option<u64>,
     pub project: Option<String>,
     pub worktree: Option<String>,
     pub title: String,
@@ -387,6 +393,78 @@ pub struct InboxItem {
     pub message: Option<String>,
     /// The loop the pane runs, when the item is the loop's. Since minor 17.
     pub looped: Option<LoopItem>,
+    /// The landing, when the item is a worktree's.
+    pub landing: Option<LandingItem>,
+}
+
+/// What an inbox item says of a worktree's landing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingItem {
+    pub worktree: u64,
+    pub state: landing::State,
+}
+
+/// A worktree's landing: what stands between its branch and its base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingInfo {
+    pub worktree: u64,
+    pub branch: Option<String>,
+    /// The base branch's name; `None` on the base itself.
+    pub base: Option<String>,
+    /// HEAD's commit.
+    pub head: String,
+    pub state: Option<landing::State>,
+    pub method: landing::Method,
+    /// The commits the base does not have.
+    pub commits: u32,
+    /// Uncommitted paths.
+    pub dirty: u32,
+    /// Hunks not marked reviewed; `None` when they could not be read.
+    pub unreviewed: Option<u32>,
+    /// The paths in conflict with the base.
+    pub conflicts: Vec<String>,
+    /// Why a landing without a pull request cannot move the base.
+    pub fixed: Option<String>,
+    pub checks: Vec<LandCheck>,
+    pub pull: Option<landing::PullRequest>,
+    /// The pull request's threads, reviews and comments: text of strangers.
+    pub threads: Vec<landing::Thread>,
+    /// Whether twyx reads the pull request by itself.
+    pub watching: bool,
+    /// The worktree's commits that the pull request does not have.
+    pub unpushed: u32,
+    /// What a running local landing does now.
+    pub doing: Option<String>,
+    /// The loop that fixes the branch until it is ready: steps started and
+    /// granted.
+    pub fixing: Option<(u32, u32)>,
+    /// How HEAD landed, if it did.
+    pub merged: Option<landing::Merged>,
+    /// The base's remote, and how many commits of the base it lacks.
+    pub push_base: Option<(String, u32)>,
+    /// What an agent gets to fix the failure, if there is one.
+    pub failure: Option<String>,
+    /// The last read or landing that failed.
+    pub error: Option<String>,
+}
+
+/// A check as the landing sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandCheck {
+    pub name: String,
+    /// Whether the landing needs it.
+    pub land: bool,
+    pub running: bool,
+    /// The last result, and whether the source changed since.
+    pub outcome: Option<(twyx_core::check::Outcome, bool)>,
+}
+
+/// The agent that fixes a branch until it is ready to land, and the most
+/// steps it may take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fix {
+    pub agent: String,
+    pub cap: u32,
 }
 
 /// What an inbox item says of its pane's loop.
@@ -471,6 +549,9 @@ pub struct RemovalPlan {
     /// Commits the base branch does not have, and the base.
     pub unmerged: Vec<CommitInfo>,
     pub base: Option<String>,
+    /// How the branch landed, if it did: neither list has the commits that
+    /// landed.
+    pub landed: Option<landing::Merged>,
     /// The branch a confirmation may delete; `None` when HEAD is detached.
     pub branch: Option<String>,
     /// Live panes that the removal kills: those spawned in the worktree and
@@ -888,12 +969,14 @@ pub enum ToDaemon {
     Push {
         worktree: u64,
     },
-    /// Runs `gh pr create` for the worktree's branch in a pane.
-    /// Since minor 10.
+    /// Runs `gh pr create` for the worktree's branch in a pane, then
+    /// watches the pull request, and with `fix` starts a loop that fixes it
+    /// until it is ready. Since minor 10.
     OpenPullRequest {
         worktree: u64,
         title: String,
         body: String,
+        fix: Option<Fix>,
     },
     /// Answered with `Synced` once every request before it is handled, so a
     /// request with no answer of its own can tell it was not refused.
@@ -1096,6 +1179,42 @@ pub enum ToDaemon {
         state: AgentState,
         timeout_ms: u64,
     },
+    /// Answered with `Landing`. With `read`, a watched pull request and its
+    /// comments are read again. Since minor 24.
+    Landing {
+        worktree: u64,
+        read: bool,
+    },
+    /// Starts or stops watching the pull request of the worktree's branch.
+    /// Since minor 24.
+    WatchPull {
+        worktree: u64,
+        watch: bool,
+    },
+    /// Lands the branch while it is at `head`, the commit the user saw:
+    /// merges pull request `pull` in a pane, or without one moves the base
+    /// once the checks passed. Since minor 24.
+    Land {
+        worktree: u64,
+        head: String,
+        pull: Option<u64>,
+    },
+    /// Pushes the base branch in a pane. Since minor 24.
+    PushBase {
+        worktree: u64,
+    },
+    /// Starts a loop that fixes the branch until it is ready to land.
+    /// Answered with `LoopStarted`. Since minor 24.
+    FixUntilReady {
+        worktree: u64,
+        fix: Fix,
+    },
+    /// Pastes text the user chose into an agent's prompt, or gives it back
+    /// for the clipboard. Answered with `Delivered`. Since minor 24.
+    SendText {
+        pane: u64,
+        text: String,
+    },
 }
 
 /// What a `Close` closes. Since minor 21.
@@ -1211,8 +1330,9 @@ pub enum FromDaemon {
         title: String,
         body: String,
         sound: bool,
-        /// The pane the item is for, to show on a click. Since minor 13.
-        pane: u64,
+        /// The pane the item is for, to show on a click; `None` for a
+        /// landing. Since minor 13.
+        pane: Option<u64>,
     },
     /// A worktree's review. Since minor 6.
     Review(ReviewInfo),
@@ -1250,11 +1370,11 @@ pub enum FromDaemon {
     Found(FoundText),
     /// The text of a document leaf's file. Since minor 16.
     Document(DocumentText),
-    /// A loop started; `note` says when its steps run headless.
-    /// Since minor 17.
+    /// A loop started; `note` says when its steps run headless. A loop that
+    /// waits for CI first has no pane yet. Since minor 17.
     LoopStarted {
         id: u64,
-        pane: u64,
+        pane: Option<u64>,
         note: Option<String>,
     },
     /// Every loop, newest first. Since minor 17.
@@ -1308,6 +1428,22 @@ pub enum FromDaemon {
         token: u64,
         pane: u64,
         result: Result<(String, bool), String>,
+    },
+    /// A worktree's landing, for this client. Since minor 24.
+    Landing(Box<LandingInfo>),
+    /// A worktree's landing changed: a client that shows it asks again.
+    /// Since minor 24.
+    LandingMoved {
+        worktree: u64,
+    },
+    /// A landing without a pull request moved the base to `commit`. `push`
+    /// names the base's remote, if any. For the client that asked. Since
+    /// minor 24.
+    Landed {
+        worktree: u64,
+        base: String,
+        commit: String,
+        push: Option<String>,
     },
 }
 
@@ -1522,6 +1658,7 @@ pub fn request(command: Command, focused: Option<&PaneInfo>, minor: u16) -> Opti
         | Command::Files
         | Command::NewTask
         | Command::NewLoop
+        | Command::Landing
         | Command::ToggleSidebar
         | Command::Switcher
         | Command::SidebarUp

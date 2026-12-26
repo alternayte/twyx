@@ -96,7 +96,12 @@ impl Daemon {
                 shipped,
             }
         });
-        // One worktree's reviews run in order, on a thread of their own.
+        self.review_job(worktree, job);
+    }
+
+    /// Runs a job on a worktree's review index: one at a time and in order,
+    /// on a thread of their own.
+    pub(crate) fn review_job(&mut self, worktree: u64, job: Job) {
         if !self.review_queues.contains_key(&worktree) {
             let (queue, jobs) = mpsc::channel::<Job>();
             let events = self.events.clone();
@@ -104,7 +109,7 @@ impl Daemon {
                 .name("twyx-daemon-review".to_owned())
                 .spawn(move || {
                     for job in jobs {
-                        let _ = events.send(Event::Git(job()));
+                        let _ = events.send(Event::Git(Box::new(job())));
                     }
                 });
             match started {
@@ -117,7 +122,7 @@ impl Daemon {
                     eprintln!(
                         "twyx daemon: start a thread for the review of worktree {worktree}, so it runs on the daemon's own: {error}"
                     );
-                    let _ = self.events.send(Event::Git(job()));
+                    let _ = self.events.send(Event::Git(Box::new(job())));
                     return;
                 }
             }

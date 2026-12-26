@@ -89,6 +89,7 @@ Each kind of inbox item can be `off` (no inbox item), `inbox` (an inbox item onl
 | `failed` | `off`, `inbox`, `notify`, `sound` | `notify` |
 | `check-ended` | `off`, `inbox`, `notify`, `sound` | `notify` |
 | `loop` | `inbox`, `notify`, `sound` | `notify` |
+| `landing` | `off`, `inbox`, `notify`, `sound` | `notify` |
 | `sound` | a path to a sound file for the desktop client | its own sound |
 
 No notification fires for a pane you can see in a focused client. When several clients are attached, the focused one notifies; when none is focused, the one you used last does. The TUI sends OSC 9 to Ghostty, iTerm2, WezTerm and kitty, and OSC 777 to foot and urxvt. Inside tmux it wraps OSC 9 in tmux's passthrough, which reaches your terminal only with `set -g allow-passthrough on`. With `sound`, the TUI also rings the bell.
@@ -202,6 +203,7 @@ A check is a command whose result twyx ties to the source it ran on. Your checks
 | `name` | the name you run it by |
 | `command` | a command for `/bin/sh -c`, run in the worktree's directory |
 | `timeout` | seconds; optional |
+| `land` | `true`: a [landing](#landing) needs this check to pass; `false` when left out |
 
 ```toml
 [[check]]
@@ -221,3 +223,32 @@ twyx takes the source key, the Git tree of the tracked files and the untracked f
 - `cancelled`: you stopped the run, or closed its pane.
 
 A pass or a fail shows as `stale` once the source changes after it. A result keeps the exit code and the last 20 lines of output. A pass is evidence, not proof: the command exited 0 on that source.
+
+## `[landing]`
+
+Landing gets a worktree's branch into its base branch. `ctrl-g L` opens the landing view. It shows what stops the merge: uncommitted changes, unreviewed hunks, checks, conflicts, and the CI, reviews and comments of a watched pull request. The sidebar shows the state as a word: `ci running`, `ci failed`, `conflict`, `changes asked`, `ready` or `merged`.
+
+| Key | Values | Default |
+|---|---|---|
+| `method` | `squash`: one commit; `merge`: a merge commit; `rebase`: each commit again on the base | `squash` |
+
+```toml
+[landing]
+method = "merge"
+
+[[check]]
+name = "test"
+command = "cargo test"
+land = true
+```
+
+`m` merges. twyx lists what is not in order and asks first.
+
+- With an open pull request, twyx runs `gh pr merge --match-head-commit` in a pane. GitHub's rules decide.
+- Without one, twyx merges the base into the branch and runs the checks with `land = true` on the result. Then it moves the base to that exact tree. When a check fails or the merge conflicts, the base does not move. One branch of a project lands at a time. After the landing, twyx offers to push the base.
+
+twyx reads GitHub only for a pull request you watch: one you open from twyx, or one you choose with `w`. It reads with `gh`, once a minute while CI runs and every five minutes otherwise. It stops when the pull request merges or closes.
+
+`f` puts the failed jobs or the files in conflict into the prompt of the worktree's agent. `c` does the same with the open review comments, and `enter` with one comment. twyx shows you the text first, because anyone can comment on a public pull request. You send the prompt.
+
+`u` fixes until ready. An agent gets each failure in a fresh step, up to the cap you set. twyx pushes the branch after a step whose `land` checks pass, and never forces a push. The loop waits as `waiting for ci`, and ends when the branch is ready. You merge.

@@ -9,6 +9,7 @@ use twyx_core::keys::{Chord, Key};
 pub use twyx_protocol::dialog::Purpose;
 use twyx_protocol::dialog::{Answer, Dialog};
 use twyx_protocol::files::{FindKey, Finder};
+use twyx_protocol::landing::{self, LandingKey};
 use twyx_protocol::lists::{self, CheckKey, InboxKey};
 pub use twyx_protocol::palette::Choice;
 use twyx_protocol::palette::{self, Pick, Picker};
@@ -47,6 +48,11 @@ pub enum Outcome {
         worktree: u64,
         key: CheckKey,
     },
+    /// A key in the landing view of `worktree`.
+    Landing {
+        worktree: u64,
+        key: LandingKey,
+    },
     /// A form's values, in field order.
     Submitted {
         purpose: Purpose,
@@ -67,6 +73,8 @@ pub enum Overlay {
     Keys { scroll: usize },
     /// A worktree's checks with their last results.
     Checks { worktree: u64, selected: usize },
+    /// What stands between a worktree's branch and its base.
+    Landing { worktree: u64, selected: usize },
     /// The search of the workspace's files.
     Find(Finder),
 }
@@ -88,6 +96,7 @@ impl Overlay {
             Overlay::Inbox { .. } => "inbox",
             Overlay::Keys { .. } => "keys",
             Overlay::Checks { .. } => "checks",
+            Overlay::Landing { .. } => "landing",
             Overlay::Find(_) => "find in files",
         }
     }
@@ -148,7 +157,10 @@ impl Overlay {
                     item,
                     dismiss: true,
                 },
-                key @ (InboxKey::Continue(_) | InboxKey::Answer(_)) => Outcome::Loop(key),
+                key @ (InboxKey::Continue(_)
+                | InboxKey::Answer(_)
+                | InboxKey::Landing(_)
+                | InboxKey::CleanUp(_)) => Outcome::Loop(key),
             },
             Overlay::Find(finder) => match finder.key(chord) {
                 FindKey::Stay => Outcome::Stay,
@@ -165,6 +177,15 @@ impl Overlay {
                     },
                 }
             }
+            Overlay::Landing { worktree, selected } => {
+                match landing::key(selected, scene.landing_of(*worktree), chord) {
+                    LandingKey::Stay => Outcome::Stay,
+                    key => Outcome::Landing {
+                        worktree: *worktree,
+                        key,
+                    },
+                }
+            }
         }
     }
 
@@ -176,7 +197,10 @@ impl Overlay {
             Overlay::Find(finder) => {
                 finder.paste(text);
             }
-            Overlay::Inbox { .. } | Overlay::Checks { .. } | Overlay::Keys { .. } => {}
+            Overlay::Inbox { .. }
+            | Overlay::Checks { .. }
+            | Overlay::Landing { .. }
+            | Overlay::Keys { .. } => {}
         }
     }
 
@@ -350,6 +374,40 @@ impl Overlay {
                     pen: scene.pen,
                     title: self.name(),
                     query: Query::Hint(query),
+                    entries: &entries[skip.min(entries.len())..],
+                    selected: selected - skip.min(selected),
+                }
+                .draw(area, buf)
+            }
+            Overlay::Landing { worktree, selected } => {
+                let info = scene.landing_of(*worktree);
+                let lines: Vec<(String, String)> = match info {
+                    None => vec![("reading the landing".to_owned(), String::new())],
+                    Some(info) => landing::rows(info)
+                        .into_iter()
+                        .map(|row| {
+                            let mark = row.mark.map_or(' ', |mark| mark.glyph());
+                            (format!("{mark} {}", row.text), row.detail)
+                        })
+                        .collect(),
+                };
+                let entries: Vec<Entry<'_>> = lines
+                    .iter()
+                    .map(|(text, kind)| Entry {
+                        text,
+                        kind,
+                        matched: &[],
+                        path: false,
+                    })
+                    .collect();
+                let room = usize::from(area.height.saturating_sub(6)).max(1);
+                let selected = (*selected).min(entries.len().saturating_sub(1));
+                let skip = selected.saturating_sub(room - 1);
+                let keys = landing::keys(info);
+                Palette {
+                    pen: scene.pen,
+                    title: self.name(),
+                    query: Query::Hint(lists::fitting(&keys, Palette::line(area))),
                     entries: &entries[skip.min(entries.len())..],
                     selected: selected - skip.min(selected),
                 }

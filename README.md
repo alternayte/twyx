@@ -92,6 +92,10 @@ twyx knows Claude Code, Codex, Cursor CLI, OpenCode and Pi. Claude Code, Codex a
 
 `twyx review status` prints the review state, and `twyx review stage|commit|push|pr` ship from a shell.
 
+## Landing
+
+`ctrl-g L` shows what stands between a branch and its base: uncommitted changes, unreviewed hunks, checks, conflicts, and the CI and reviews of a pull request you watch. `m` merges, with a pull request through `gh` or with no forge at all. `f` sends a failure to the worktree's agent, and `u` lets an agent fix the branch until it is ready. [docs/config.md](docs/config.md#landing) has the details.
+
 ## Checks
 
 A check is a command, such as your tests, whose result twyx ties to the exact files it ran on. Add checks to `config.toml`, or to `.twyx/checks.toml` in a repository, which runs only after you trust it. `ctrl-g e` lists them and runs one. A result turns `stale` when the files change after it. [docs/config.md](docs/config.md) has the details.

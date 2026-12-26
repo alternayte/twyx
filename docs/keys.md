@@ -219,6 +219,7 @@ The new pane takes the focus, and the mode closes. When the program ends, its pa
 | `i` | `inbox` |
 | `v` | `review` |
 | `e` | `checks` |
+| `L` | `landing` |
 | `o` | `open-file` |
 | `/` | `find-in-files` |
 | `F` | `files` |
@@ -449,6 +450,10 @@ These keys work while a review leaf has the focus. They are fixed. The view show
 ## Checks
 
 `ctrl-g e` lists the checks of the worktree. In the list, `enter` runs the check, `o` shows its last run's pane, `x` cancels a running check, and `t` asks to trust the repository's check file.
+
+## Landing
+
+`ctrl-g L` shows the landing of the worktree. In the view, `m` merges, `w` watches the branch's pull request or stops, `f` sends the failure to the worktree's agent, `c` sends the open comments and `enter` sends the one under the cursor. `u` fixes until ready, `P` pushes the branch, `O` opens a pull request, and `x` removes the worktree after the merge. In the inbox, `enter` on a landing opens the view, or the removal once the branch landed. See [`[landing]`](config.md#landing).
 
 ## Loops
 

@@ -525,6 +525,7 @@ fn run(
                 documents: &documents,
                 tops: &tops,
                 checks: workspaces.checks.as_ref(),
+                landing: workspaces.landing.as_ref(),
                 files: workspaces
                     .files
                     .list
@@ -554,7 +555,16 @@ fn run(
             }
             let opened = match effect.dialog {
                 Some(dialog) => Some(Overlay::Dialog(dialog)),
-                None => effect.switcher.then(Overlay::switcher),
+                None => match effect.landing {
+                    Some(worktree) => {
+                        let _ = daemon.outgoing.send(workspaces.open_landing(worktree));
+                        Some(Overlay::Landing {
+                            worktree,
+                            selected: 0,
+                        })
+                    }
+                    None => effect.switcher.then(Overlay::switcher),
+                },
             };
             if opened.is_some() {
                 keymap.reset();
@@ -735,6 +745,9 @@ fn run(
                 | FromDaemon::Files(_)
                 | FromDaemon::LoopStarted { .. }
                 | FromDaemon::Shipped(_)
+                | FromDaemon::Landing(_)
+                | FromDaemon::LandingMoved { .. }
+                | FromDaemon::Landed { .. }
                 | FromDaemon::ConfirmClose { .. }
                 | FromDaemon::Bells { .. }) => apply!(workspaces.answer(&answer)),
             }
@@ -1101,9 +1114,19 @@ fn run(
                             apply!(effect);
                             None
                         }
+                        OverlayOutcome::Landing { worktree, key } => {
+                            let effect = workspaces.land(worktree, key, default_agent.as_deref());
+                            if effect.close {
+                                overlay = None;
+                            }
+                            apply!(effect);
+                            None
+                        }
                         OverlayOutcome::Loop(key) => {
                             let effect = workspaces.inbox_loop(key);
-                            if effect.dialog.is_some() {
+                            if effect.dialog.is_some()
+                                || matches!(key, twyx_protocol::lists::InboxKey::CleanUp(_))
+                            {
                                 overlay = None;
                             }
                             apply!(effect);
@@ -1313,6 +1336,20 @@ fn run(
                                     selected: 0,
                                 });
                             }
+                            None => workspaces.message = Some("not in a Git worktree".to_owned()),
+                        }
+                    }
+                    Some(Command::Landing) => {
+                        keymap.reset();
+                        match follow
+                            .workspace
+                            .as_ref()
+                            .and_then(|shown| shown.worktree.as_ref())
+                        {
+                            Some(shown) => apply!(Effect {
+                                landing: Some(shown.worktree),
+                                ..Effect::default()
+                            }),
                             None => workspaces.message = Some("not in a Git worktree".to_owned()),
                         }
                     }

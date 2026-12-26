@@ -931,6 +931,7 @@ impl Session {
                         worktree: asked.worktree,
                         title: asked.title,
                         body: asked.body,
+                        fix: None,
                     },
                     asked.wait,
                 )

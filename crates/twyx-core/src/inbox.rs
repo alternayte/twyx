@@ -17,6 +17,8 @@ pub enum Reason {
     CheckEnded,
     /// A loop stopped, or waits for the user.
     Loop,
+    /// A worktree's landing needs the user.
+    Landing,
 }
 
 impl Reason {
@@ -27,6 +29,7 @@ impl Reason {
             Reason::Failed => "failed",
             Reason::CheckEnded => "check-ended",
             Reason::Loop => "loop",
+            Reason::Landing => "landing",
         }
     }
 
@@ -37,6 +40,7 @@ impl Reason {
             Reason::Failed,
             Reason::CheckEnded,
             Reason::Loop,
+            Reason::Landing,
         ]
         .into_iter()
         .find(|reason| reason.name() == name)

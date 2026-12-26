@@ -1,6 +1,6 @@
-//! The inbox and a worktree's checks on a sheet over the panes, with the
-//! keys both clients share. A click takes a row: it shows an inbox item's
-//! pane, or runs a check.
+//! The inbox, a worktree's checks and its landing on a sheet over the
+//! panes, with the keys both clients share. A click takes a row: it opens an
+//! inbox item, runs a check, or chooses a comment.
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, Window, div, px};
@@ -8,6 +8,7 @@ use twyx_core::check::Outcome;
 use twyx_core::keys::Chord;
 use twyx_core::theme::{AgentState, DESKTOP};
 use twyx_protocol::client::ToDaemon;
+use twyx_protocol::landing::{self, LandingKey};
 use twyx_protocol::lists::{self, CheckKey, InboxKey};
 
 use super::Terminal;
@@ -21,6 +22,7 @@ const ROWS: usize = 12;
 pub(super) enum List {
     Inbox { selected: usize },
     Checks { worktree: u64, selected: usize },
+    Landing { worktree: u64, selected: usize },
 }
 
 /// One row of a list: a glyph and its colour, the text, and a caption.
@@ -60,10 +62,19 @@ impl Terminal {
                 self.list = Some(list);
                 self.check(worktree, key);
             }
+            List::Landing { worktree, selected } => {
+                let worktree = *worktree;
+                let key = {
+                    let shared = self.shared();
+                    landing::key(selected, shared.workspaces.landing_of(worktree), chord)
+                };
+                self.list = Some(list);
+                self.landing(worktree, key);
+            }
         }
     }
 
-    fn inbox(&mut self, key: InboxKey) {
+    pub(super) fn inbox(&mut self, key: InboxKey) {
         match key {
             InboxKey::Stay => {}
             InboxKey::Close => self.list = None,
@@ -73,9 +84,12 @@ impl Terminal {
             }
             InboxKey::Unread(item) => self.request(ToDaemon::MarkUnread { item }),
             InboxKey::Dismiss(item) => self.request(ToDaemon::Dismiss { item }),
-            key @ (InboxKey::Continue(_) | InboxKey::Answer(_)) => {
+            key @ (InboxKey::Continue(_)
+            | InboxKey::Answer(_)
+            | InboxKey::Landing(_)
+            | InboxKey::CleanUp(_)) => {
                 let effect = self.shared().workspaces.inbox_loop(key);
-                if effect.dialog.is_some() {
+                if effect.dialog.is_some() || matches!(key, InboxKey::CleanUp(_)) {
                     self.list = None;
                 }
                 self.apply(effect);
@@ -86,6 +100,17 @@ impl Terminal {
     fn check(&mut self, worktree: u64, key: CheckKey) {
         let effect = self.shared().workspaces.check(worktree, key);
         if effect.close || effect.dialog.is_some() {
+            self.list = None;
+        }
+        self.apply(effect);
+    }
+
+    fn landing(&mut self, worktree: u64, key: LandingKey) {
+        let effect = self
+            .shared()
+            .workspaces
+            .land(worktree, key, self.default_agent.as_deref());
+        if effect.close {
             self.list = None;
         }
         self.apply(effect);
@@ -123,7 +148,7 @@ impl Terminal {
                         })
                         .collect();
                     let note = lines.is_empty().then(|| "the inbox is empty".to_owned());
-                    ("inbox", lists::INBOX_KEYS, lines, selected, note)
+                    ("inbox", lists::INBOX_KEYS.to_owned(), lines, selected, note)
                 }
                 List::Checks { worktree, selected } => {
                     let info = shared
@@ -180,11 +205,30 @@ impl Terminal {
                     };
                     (
                         "checks",
-                        lists::checks_keys(untrusted),
+                        lists::checks_keys(untrusted).to_owned(),
                         lines,
                         selected,
                         note,
                     )
+                }
+                List::Landing { worktree, selected } => {
+                    let info = shared.workspaces.landing_of(worktree);
+                    let lines: Vec<Line> = info
+                        .map(landing::rows)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|row| Line {
+                            glyph: row
+                                .mark
+                                .map_or(" ".to_owned(), |mark| mark.glyph().to_string()),
+                            colour: row.mark.map_or(tones.graphite, |mark| tones.agent(mark)),
+                            text: row.text,
+                            detail: row.detail,
+                            strong: false,
+                        })
+                        .collect();
+                    let note = info.is_none().then(|| "reading the landing".to_owned());
+                    ("landing", landing::keys(info), lines, selected, note)
                 }
             }
         };
@@ -238,13 +282,15 @@ impl Terminal {
                                     })
                                     .child(line.text),
                             )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(DESKTOP.size.caption))
-                                    .text_color(tones.graphite)
-                                    .child(line.detail),
-                            ),
+                            .when(!line.detail.is_empty(), |text| {
+                                text.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(DESKTOP.size.caption))
+                                        .text_color(tones.graphite)
+                                        .child(line.detail),
+                                )
+                            }),
                     ),
             );
         }
@@ -291,12 +337,16 @@ impl Terminal {
             .into_any_element()
     }
 
-    /// A click on a row: the inbox shows the item's pane, the checks run
-    /// the check.
+    /// A click on a row: the inbox opens the item, the checks run the check,
+    /// and the landing chooses a comment.
     fn list_click(&mut self, list: List, index: usize) {
         let list = match list {
             List::Inbox { .. } => List::Inbox { selected: index },
             List::Checks { worktree, .. } => List::Checks {
+                worktree,
+                selected: index,
+            },
+            List::Landing { worktree, .. } => List::Landing {
                 worktree,
                 selected: index,
             },

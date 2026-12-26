@@ -191,6 +191,14 @@ pub(crate) fn push_argv(worktree: &Path) -> Result<Vec<String>> {
     if upstream.is_ok() {
         return Ok(vec!["git".to_owned(), "push".to_owned()]);
     }
+    let remote = remote(worktree, &branch)?;
+    Ok(["git", "push", "--set-upstream", "--", &remote, &branch]
+        .map(str::to_owned)
+        .to_vec())
+}
+
+/// The remote a branch goes to: its own, else `origin` or the only one.
+pub(crate) fn remote(worktree: &Path, branch: &str) -> Result<String> {
     let configured = run(background(
         worktree,
         &["config", "--get", &format!("branch.{branch}.remote")],
@@ -205,18 +213,16 @@ pub(crate) fn push_argv(worktree: &Path) -> Result<Vec<String>> {
     let remote = configured
         .or_else(|| remotes.iter().find(|remote| *remote == "origin").cloned())
         .or_else(|| (remotes.len() == 1).then(|| remotes[0].clone()));
-    let Some(remote) = remote else {
-        bail!(match remotes.len() {
-            0 => "the repository has no remote; add one with git remote add".to_owned(),
-            _ => format!(
-                "no upstream and no origin; push once from a shell to one of: {}",
-                remotes.join(", ")
-            ),
-        });
-    };
-    Ok(["git", "push", "--set-upstream", "--", &remote, &branch]
-        .map(str::to_owned)
-        .to_vec())
+    match remote {
+        Some(remote) => Ok(remote),
+        None if remotes.is_empty() => {
+            bail!("the repository has no remote; add one with git remote add")
+        }
+        None => bail!(
+            "no upstream and no origin; push once from a shell to one of: {}",
+            remotes.join(", ")
+        ),
+    }
 }
 
 /// The worktree's branch, for a pull request's head.

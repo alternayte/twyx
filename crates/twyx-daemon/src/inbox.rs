@@ -1,6 +1,7 @@
-//! The inbox: one item per pane that needs the user, kept until the user
-//! dismisses it. An item is read once its pane comes into view in a focused
-//! client; "mark unread" holds until the pane comes into view again.
+//! The inbox: one item per pane, and one per worktree's landing, that needs
+//! the user, kept until the user dismisses it. A pane's item is read once
+//! its pane comes into view in a focused client, and a landing's once its
+//! landing view opens; "mark unread" holds until that happens again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -11,16 +12,24 @@ use twyx_core::inbox::{Reason, mark, plain, waits};
 use twyx_core::pane::PaneId;
 use twyx_core::theme::AgentState as Mark;
 use twyx_core::tuning;
-use twyx_protocol::client::{FromDaemon, InboxItem, PaneState};
+use twyx_protocol::client::{FromDaemon, InboxItem, LandingItem, PaneState};
 use twyx_protocol::holder::ProgramState;
 
 use crate::agents::{Session, now_ms};
 use crate::daemon::Daemon;
 use crate::store::SavedItem;
 
+/// What an item is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum About {
+    Pane(PaneId),
+    /// The landing of this worktree.
+    Landing(u64),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Item {
-    pub pane: PaneId,
+    pub about: About,
     pub reason: Reason,
     pub created_ms: u64,
     pub read: bool,
@@ -29,7 +38,7 @@ pub(crate) struct Item {
 impl From<SavedItem> for Item {
     fn from(saved: SavedItem) -> Self {
         Self {
-            pane: saved.pane,
+            about: saved.about,
             reason: saved.reason,
             created_ms: saved.created_ms,
             read: saved.read,
@@ -52,7 +61,7 @@ impl Daemon {
         let existing = self
             .inbox
             .iter()
-            .find(|(_, item)| item.pane == pane)
+            .find(|(_, item)| item.about == About::Pane(pane))
             .map(|(id, _)| *id);
         let session = self
             .panes
@@ -61,20 +70,21 @@ impl Daemon {
             .and_then(|session| session.to_saved())
             .map(|saved| saved.row);
         let created_ms = now_ms();
-        let id = match self
-            .store
-            .raise_item(existing, pane, session, reason, created_ms)
-        {
-            Ok(id) => id,
-            Err(error) => {
-                eprintln!("twyx daemon: {error:#}");
-                return;
-            }
-        };
+        let id =
+            match self
+                .store
+                .raise_item(existing, About::Pane(pane), session, reason, created_ms)
+            {
+                Ok(id) => id,
+                Err(error) => {
+                    eprintln!("twyx daemon: {error:#}");
+                    return;
+                }
+            };
         self.inbox.insert(
             id,
             Item {
-                pane,
+                about: About::Pane(pane),
                 reason,
                 created_ms,
                 read: false,
@@ -88,6 +98,75 @@ impl Daemon {
             self.send_notice(pane, reason, notice == Notice::Sound);
         }
         self.inbox_changed = true;
+    }
+
+    /// A landing reached a state that needs the user: its one item comes
+    /// back unread, or a new one appears.
+    pub(crate) fn raise_landing(&mut self, worktree: u64, body: &str) {
+        let notice = self.config.notifications.landing;
+        if notice == Notice::Off {
+            return;
+        }
+        let about = About::Landing(worktree);
+        let existing = self.item_about(about);
+        let created_ms = now_ms();
+        match self
+            .store
+            .raise_item(existing, about, None, Reason::Landing, created_ms)
+        {
+            Ok(id) => {
+                self.inbox.insert(
+                    id,
+                    Item {
+                        about,
+                        reason: Reason::Landing,
+                        created_ms,
+                        read: false,
+                    },
+                );
+            }
+            Err(error) => {
+                eprintln!("twyx daemon: {error:#}");
+                return;
+            }
+        }
+        self.inbox_changed = true;
+        let now = Instant::now();
+        let soon = self
+            .last_notice
+            .is_some_and(|last| now.duration_since(last) < tuning::NOTIFY_GAP);
+        if !matches!(notice, Notice::Notify | Notice::Sound) || soon {
+            return;
+        }
+        if let Some(client) = self.notice_client() {
+            self.post(
+                &client.out,
+                FromDaemon::Notify {
+                    title: "twyx".to_owned(),
+                    body: plain(body, tuning::NOTIFY_TEXT_MAX),
+                    sound: notice == Notice::Sound,
+                    pane: None,
+                },
+            );
+            self.last_notice = Some(now);
+        }
+    }
+
+    /// The item about a pane or a landing, if there is one.
+    pub(crate) fn item_about(&self, about: About) -> Option<u64> {
+        self.inbox
+            .iter()
+            .find(|(_, item)| item.about == about)
+            .map(|(id, _)| *id)
+    }
+
+    /// The client that gets a notification: the focused one with the latest
+    /// input, else any with the latest input.
+    fn notice_client(&self) -> Option<&crate::daemon::Client> {
+        self.clients
+            .values()
+            .filter(|client| client.interactive)
+            .max_by_key(|client| (client.focused, client.used))
     }
 
     /// Sends a notification to one client: the focused one with the latest
@@ -105,12 +184,7 @@ impl Daemon {
         {
             return;
         }
-        let Some(client) = self
-            .clients
-            .values()
-            .filter(|client| client.interactive)
-            .max_by_key(|client| (client.focused, client.used))
-        else {
+        let Some(client) = self.notice_client() else {
             return;
         };
         let Some(entry) = self.panes.get(&pane) else {
@@ -127,7 +201,7 @@ impl Daemon {
             Reason::NeedsApproval => waits(need).word(),
             Reason::TurnFinished => "is done",
             Reason::Failed => "failed",
-            Reason::CheckEnded | Reason::Loop => "",
+            Reason::CheckEnded | Reason::Loop | Reason::Landing => "",
         };
         let place = self
             .workspaces
@@ -157,7 +231,7 @@ impl Daemon {
                 title: "twyx".to_owned(),
                 body,
                 sound,
-                pane: pane.raw(),
+                pane: Some(pane.raw()),
             },
         );
         self.notified.insert(pane, now);
@@ -232,7 +306,9 @@ impl Daemon {
         let unread: Vec<u64> = self
             .inbox
             .iter()
-            .filter(|(_, item)| !item.read && arrived.contains(&item.pane))
+            .filter(|(_, item)| {
+                !item.read && matches!(&item.about, About::Pane(pane) if arrived.contains(pane))
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in unread {
@@ -273,7 +349,7 @@ impl Daemon {
         let unread = self
             .inbox
             .values()
-            .any(|item| item.pane == pane && !item.read);
+            .any(|item| item.about == About::Pane(pane) && !item.read);
         if let Some(program) = &entry.agent.program {
             let state = (program.state.agent(), program.state.need());
             let failed = failed || (unread && program.state == ProgramState::Error);
@@ -295,7 +371,11 @@ impl Daemon {
             .inbox
             .iter()
             .filter_map(|(id, item)| {
-                let entry = self.panes.get(&item.pane)?;
+                let pane = match item.about {
+                    About::Pane(pane) => pane,
+                    About::Landing(worktree) => return self.landing_item(*id, item, worktree),
+                };
+                let entry = self.panes.get(&pane)?;
                 let workspace = self.workspaces.get(&entry.workspace);
                 let worktree = entry
                     .spawn_worktree
@@ -306,27 +386,53 @@ impl Daemon {
                     .and_then(|project| self.projects.get(&project));
                 Some(InboxItem {
                     item: *id,
-                    pane: item.pane.raw(),
+                    pane: Some(pane.raw()),
                     reason: item.reason,
                     agent: entry.agent.session.as_ref().map(|session| {
                         let info = session.info();
                         (info.state, info.source)
                     }),
-                    mark: self.mark(item.pane),
+                    mark: self.mark(pane),
                     created_ms: item.created_ms,
                     read: item.read,
-                    workspace: entry.workspace,
+                    workspace: Some(entry.workspace),
                     project: project.map(|project| project.name.clone()),
                     worktree: worktree.map(|worktree| worktree.admin.clone()),
-                    title: self.pane_info(item.pane, entry).name,
-                    message: self.program_words(item.pane).1,
+                    title: self.pane_info(pane, entry).name,
+                    message: self.program_words(pane).1,
                     looped: (item.reason == Reason::Loop)
-                        .then(|| self.loop_item(item.pane))
+                        .then(|| self.loop_item(pane))
                         .flatten(),
+                    landing: None,
                 })
             })
             .collect();
         items.sort_by_key(|item| std::cmp::Reverse(item.created_ms));
         items
+    }
+
+    fn landing_item(&self, id: u64, item: &Item, worktree: u64) -> Option<InboxItem> {
+        let info = self.worktree_info(worktree)?;
+        let state = info.landing.or_else(|| self.landing_told(worktree))?;
+        let (title, message) = self.landing_words(worktree);
+        Some(InboxItem {
+            item: id,
+            pane: None,
+            reason: item.reason,
+            agent: None,
+            mark: Some(state.mark()),
+            created_ms: item.created_ms,
+            read: item.read,
+            workspace: info.workspace,
+            project: self
+                .projects
+                .get(&info.project)
+                .map(|project| project.name.clone()),
+            worktree: Some(info.name),
+            title,
+            message,
+            looped: None,
+            landing: Some(LandingItem { worktree, state }),
+        })
     }
 }

@@ -141,8 +141,17 @@ impl Dialog<'_> {
         let right = outer.right() - 1 - SPACE.pad;
         let fits = usize::from(height - 4);
         let shown = rows.len().min(fits);
+        // A small screen shows the rows around the field being typed in.
+        let skip = rows
+            .iter()
+            .position(|(line, _)| Some(*line) == field_line)
+            .map_or(0, |at| {
+                (at + 2)
+                    .saturating_sub(shown)
+                    .min(rows.len().saturating_sub(shown))
+            });
         let mut cursor = None;
-        for (number, (line, row)) in rows.iter().take(shown).enumerate() {
+        for (number, (line, row)) in rows.iter().skip(skip).take(shown).enumerate() {
             let face = if *line == 0 { kind.label } else { kind.caption };
             let y = outer.y + 1 + number as u16;
             let x = put(buf, left, y, right, row, pen.face(face));
@@ -157,10 +166,11 @@ impl Dialog<'_> {
                 );
             }
         }
-        if rows.len() > shown && shown > 0 {
+        let below = rows.len() - skip - shown;
+        if below > 0 && shown > 0 {
             // The note takes the last row shown, and the cursor with it.
             cursor = cursor.filter(|at| at.y != outer.y + shown as u16);
-            let more = format!("and {} more lines", rows.len() - shown + 1);
+            let more = format!("and {} more lines", below + 1);
             put(
                 buf,
                 left,

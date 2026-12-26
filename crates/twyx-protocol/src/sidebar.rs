@@ -39,7 +39,8 @@ pub struct Row {
     /// How far the row is indented: 0 for a project or a loose workspace.
     pub depth: u8,
     pub label: String,
-    /// The state of an agent session, in a word; empty on any other row.
+    /// The state of an agent session or of a worktree's landing, in a word;
+    /// empty on any other row.
     pub word: String,
     /// The branch of a worktree, `detached` when HEAD is; the workspace of
     /// an agent session, after its pane's name when the workspace runs more
@@ -167,7 +168,10 @@ pub fn rows(
                 kind: Kind::Worktree,
                 depth: 1,
                 label: worktree.name.clone(),
-                word: String::new(),
+                word: worktree
+                    .landing
+                    .map_or("", twyx_core::landing::State::word)
+                    .to_owned(),
                 detail: branch(worktree),
                 dirty: worktree.git.as_ref().is_some_and(|git| git.changed > 0),
                 current: worktree.workspace.is_some() && worktree.workspace == shown,
@@ -387,6 +391,7 @@ mod tests {
             }),
             error: None,
             workspace,
+            landing: None,
         }
     }
 

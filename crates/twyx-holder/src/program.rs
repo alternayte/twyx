@@ -134,11 +134,7 @@ fn decode(value: &str) -> Option<String> {
 /// what is around it, and no longer than a notification's field.
 fn shown(text: &str) -> String {
     text.chars()
-        .filter(|ch| {
-            !matches!(ch,
-                '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
-        })
+        .filter(|ch| !twyx_core::text::unseen(*ch))
         .take(tuning::NOTIFICATION_CHARS)
         .collect::<String>()
         .trim()

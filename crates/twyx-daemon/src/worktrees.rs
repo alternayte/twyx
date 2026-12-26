@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
+use twyx_core::landing::Merged;
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
 use twyx_protocol::client::{
@@ -77,17 +78,21 @@ pub(crate) struct Deletion {
     branch: String,
     base: Option<String>,
     listed: Vec<String>,
+    /// The commit up to which it landed.
+    landed: Option<String>,
 }
 
 /// Deletes a removed worktree's branch: `-D` only when every unmerged
 /// commit it has now was listed in the prompt, else `-d`.
 fn delete_branch(main: &Path, deletion: &Deletion) -> Result<String, String> {
     let head = format!("refs/heads/{}", deletion.branch);
+    let landed = deletion.landed.as_deref();
     let unmerged = match &deletion.base {
-        Some(base) => git::unmerged(main, base, &head).map_err(|error| message(&error))?,
+        Some(base) => git::unmerged(main, base, &head, landed).map_err(|error| message(&error))?,
         None => Vec::new(),
     };
-    let force = !unmerged.is_empty()
+    // Git does not know a branch that landed as other commits as merged.
+    let force = (landed.is_some() || !unmerged.is_empty())
         && unmerged
             .iter()
             .all(|commit| deletion.listed.contains(&commit.oid));
@@ -120,6 +125,7 @@ pub(crate) enum Done {
     Status {
         worktree: u64,
         status: Result<git::Status, String>,
+        against: Option<git::landing::Against>,
     },
     Added {
         client: u64,
@@ -178,6 +184,33 @@ pub(crate) enum Done {
         client: u64,
         worktree: u64,
         argv: Result<Vec<String>, String>,
+        after: crate::ship::After,
+    },
+    PullRead {
+        client: u64,
+        worktree: u64,
+        read: Result<crate::landing::PullRead, String>,
+    },
+    LandingSeen {
+        client: u64,
+        worktree: u64,
+        seen: Result<crate::landing::Seen, String>,
+    },
+    LandPrepared {
+        worktree: u64,
+        prepared: Result<git::landing::Prepared, String>,
+    },
+    Landed {
+        worktree: u64,
+        landing: git::landing::Landing,
+        landed: Result<git::landing::Landed, String>,
+        push: Option<String>,
+    },
+    /// What a loop's step left to push.
+    LoopCommitted {
+        id: u64,
+        report: Option<twyx_core::loops::Report>,
+        push: Result<crate::loops::Commits, String>,
     },
     Files {
         client: u64,
@@ -214,6 +247,7 @@ pub(crate) struct Findings {
     unpushed_total: u32,
     unmerged: Vec<CommitInfo>,
     base: Option<String>,
+    landed: Option<Merged>,
 }
 
 fn message(error: &anyhow::Error) -> String {
@@ -224,7 +258,7 @@ impl Daemon {
     pub(crate) fn job(&self, work: impl FnOnce() -> Done + Send + 'static) {
         let events = self.events.clone();
         crate::daemon::run_aside("twyx-daemon-git", move || {
-            let _ = events.send(Event::Git(work()));
+            let _ = events.send(Event::Git(Box::new(work())));
         });
     }
 
@@ -243,6 +277,7 @@ impl Daemon {
                 .iter()
                 .find(|(_, workspace)| workspace.worktree == Some(id))
                 .map(|(id, _)| *id),
+            landing: self.landing_state(id),
         })
     }
 
@@ -346,7 +381,11 @@ impl Daemon {
                 }
                 self.answer_overviews();
             }
-            Done::Status { worktree, status } => self.status_done(worktree, status),
+            Done::Status {
+                worktree,
+                status,
+                against,
+            } => self.status_done(worktree, status, against),
             Done::Added {
                 client,
                 project,
@@ -445,7 +484,26 @@ impl Daemon {
                 client,
                 worktree,
                 argv,
-            } => self.ship_ready(client, worktree, argv),
+                after,
+            } => self.ship_ready(client, worktree, argv, after),
+            Done::PullRead {
+                client,
+                worktree,
+                read,
+            } => self.pull_read(client, worktree, read),
+            Done::LandingSeen {
+                client,
+                worktree,
+                seen,
+            } => self.landing_viewed(client, worktree, seen),
+            Done::LandPrepared { worktree, prepared } => self.land_prepared(worktree, prepared),
+            Done::Landed {
+                worktree,
+                landing,
+                landed,
+                push,
+            } => self.land_moved(worktree, landing, landed, push),
+            Done::LoopCommitted { id, report, push } => self.loop_committed(id, report, push),
         }
     }
 
@@ -676,13 +734,38 @@ impl Daemon {
         worktree.refresh.last = Some(Instant::now());
         let path = PathBuf::from(&worktree.path);
         worktree.refresh.seen = marks(&path);
-        self.job(move || Done::Status {
-            worktree: id,
-            status: git::status(&path).map_err(|error| message(&error)),
+        let wanted = self.wanted_base(id);
+        let known = self.landings.against.get(&id).cloned();
+        self.job(move || {
+            let status = git::status(&path);
+            let against = status.as_ref().ok().and_then(|status| {
+                let branch = status.branch.as_deref()?;
+                git::landing::against(&path, branch, &status.head, wanted.as_deref(), known)
+                    .ok()
+                    .flatten()
+            });
+            Done::Status {
+                worktree: id,
+                status: status.map_err(|error| message(&error)),
+                against,
+            }
         });
     }
 
-    fn status_done(&mut self, id: u64, status: Result<git::Status, String>) {
+    fn status_done(
+        &mut self,
+        id: u64,
+        status: Result<git::Status, String>,
+        against: Option<git::landing::Against>,
+    ) {
+        if let Ok(status) = &status {
+            self.landing_seen(
+                id,
+                status.branch.as_deref(),
+                status.changes.is_empty(),
+                against,
+            );
+        }
         let Some(worktree) = self.worktrees.get_mut(&id) else {
             return;
         };
@@ -742,6 +825,7 @@ impl Daemon {
                 .values()
                 .filter(|client| client.interactive)
                 .filter_map(|client| self.workspaces.get(&client.workspace)?.worktree)
+                .chain(self.landings.watched())
                 .collect()
         };
         let mut stale = Vec::new();
@@ -762,6 +846,7 @@ impl Daemon {
             self.request_status(id);
         }
         self.advance_removals();
+        self.read_pulls();
     }
 
     pub(crate) fn new_worktree(
@@ -827,10 +912,8 @@ impl Daemon {
             return;
         }
         let path = PathBuf::from(&entry.path);
-        let base_branch = self
-            .projects
-            .get(&entry.project)
-            .and_then(|project| project.base_branch.clone());
+        let base_branch = self.wanted_base(worktree);
+        let landed = self.landed(worktree);
         self.job(move || {
             let findings = (|| {
                 if !path.is_dir() {
@@ -840,8 +923,11 @@ impl Daemon {
                         unpushed_total: 0,
                         unmerged: Vec::new(),
                         base: None,
+                        landed: None,
                     });
                 }
+                let landed = landed.filter(|landed| git::landing::has_commit(&path, &landed.head));
+                let head = landed.as_ref().map(|landed| landed.head.as_str());
                 let status = git::status(&path)?;
                 let commits = |commits: Vec<git::Commit>| {
                     commits
@@ -852,10 +938,11 @@ impl Daemon {
                         })
                         .collect()
                 };
-                let (unpushed, unpushed_total) = git::unpushed(&path, tuning::PROMPT_COMMITS)?;
+                let (unpushed, unpushed_total) =
+                    git::unpushed(&path, tuning::PROMPT_COMMITS, head)?;
                 let base = git::base_branch(&path, base_branch.as_deref());
                 let unmerged = match &base {
-                    Some(base) => commits(git::unmerged(&path, base, "HEAD")?),
+                    Some(base) => commits(git::unmerged(&path, base, "HEAD", head)?),
                     None => Vec::new(),
                 };
                 anyhow::Ok(Findings {
@@ -868,6 +955,7 @@ impl Daemon {
                     unpushed_total,
                     unmerged,
                     base,
+                    landed,
                 })
             })();
             Done::Planned {
@@ -930,6 +1018,7 @@ impl Daemon {
                         .iter()
                         .map(|commit| commit.oid.clone())
                         .collect(),
+                    landed: findings.landed.as_ref().map(|landed| landed.head.clone()),
                 }),
             },
         );
@@ -947,6 +1036,7 @@ impl Daemon {
                 unpushed_total: findings.unpushed_total,
                 unmerged: findings.unmerged,
                 base: findings.base,
+                landed: findings.landed,
                 branch,
                 panes,
             }),
@@ -1084,6 +1174,7 @@ impl Daemon {
         if let Err(error) = self.store.remove_worktree(worktree) {
             eprintln!("twyx daemon: {error:#}");
         }
+        self.forget_landing(worktree);
         self.worktrees.remove(&worktree);
         // Its review leaves have nothing left to show.
         for (_, tab) in &mut self.tabs {

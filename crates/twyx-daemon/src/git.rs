@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 
 pub(crate) mod checks;
 pub(crate) mod files;
+pub(crate) mod landing;
 pub(crate) mod review;
 pub(crate) mod ship;
 
@@ -281,6 +282,8 @@ pub(crate) struct Change {
 /// A worktree's branch and dirty state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Status {
+    /// HEAD's commit; empty before the first one.
+    pub head: String,
     /// `None` when HEAD is detached.
     pub branch: Option<String>,
     pub upstream: Option<String>,
@@ -311,6 +314,7 @@ fn parse_status(out: &str) -> Status {
         if let Some(header) = field.strip_prefix("# ") {
             let (key, value) = header.split_once(' ').unwrap_or((header, ""));
             match key {
+                "branch.oid" if value != "(initial)" => status.head = value.to_owned(),
                 "branch.head" if value != "(detached)" => status.branch = Some(value.to_owned()),
                 "branch.upstream" => status.upstream = Some(value.to_owned()),
                 "branch.ab" => {
@@ -362,23 +366,38 @@ pub(crate) struct Commit {
 
 /// The newest `limit` commits of a worktree's HEAD that no remote-tracking
 /// branch has, and how many there are in all. Without a remote that is the
-/// whole history, so the list is cut.
-pub(crate) fn unpushed(worktree: &Path, limit: usize) -> Result<(Vec<Commit>, u32)> {
-    let total = run(background(
-        worktree,
-        &["rev-list", "--count", "HEAD", "--not", "--remotes", "--"],
-    ))?;
+/// whole history, so the list is cut. `landed` and what it holds count as
+/// saved: a landing put them in the base as other commits.
+pub(crate) fn unpushed(
+    worktree: &Path,
+    limit: usize,
+    landed: Option<&str>,
+) -> Result<(Vec<Commit>, u32)> {
+    let mut revisions = vec!["HEAD", "--not", "--remotes"];
+    revisions.extend(landed);
+    let mut count = vec!["rev-list", "--count"];
+    count.extend(&revisions);
+    count.push("--");
+    let total = run(background(worktree, &count))?;
     let total = total.trim().parse().unwrap_or(0);
     let limit = format!("--max-count={limit}");
-    Ok((
-        log(worktree, &[&limit, "HEAD", "--not", "--remotes"])?,
-        total,
-    ))
+    revisions.insert(0, &limit);
+    Ok((log(worktree, &revisions)?, total))
 }
 
-/// The commits of `head` that the base does not have.
-pub(crate) fn unmerged(dir: &Path, base: &str, head: &str) -> Result<Vec<Commit>> {
-    log(dir, &[&format!("{base}..{head}")])
+/// The commits of `head` that the base does not have, without `landed` and
+/// what it holds.
+pub(crate) fn unmerged(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    landed: Option<&str>,
+) -> Result<Vec<Commit>> {
+    let range = format!("{base}..{head}");
+    let landed = landed.map(|landed| format!("^{landed}"));
+    let mut revisions = vec![range.as_str()];
+    revisions.extend(landed.as_deref());
+    log(dir, &revisions)
 }
 
 fn log(dir: &Path, revisions: &[&str]) -> Result<Vec<Commit>> {
@@ -629,7 +648,7 @@ mod tests {
 
         let found = status(&repo.path()).unwrap();
         assert!(found.changes.is_empty(), "{found:?}");
-        unpushed(&repo.path(), 10).unwrap();
+        unpushed(&repo.path(), 10, None).unwrap();
         worktrees(&repo.path()).unwrap();
         discover(&repo.path()).unwrap();
 
@@ -740,10 +759,10 @@ mod tests {
         std::fs::write(path.join("fix.txt"), "fix\n").unwrap();
         repo.git(&["add", "fix.txt"], &path);
         repo.git(&["commit", "--quiet", "-m", "fix it"], &path);
-        let unmerged = unmerged(&path, &base, "HEAD").unwrap();
+        let unmerged = unmerged(&path, &base, "HEAD", None).unwrap();
         assert_eq!(unmerged.len(), 1);
         assert_eq!(unmerged[0].subject, "fix it");
-        let (shown, total) = unpushed(&path, 1).unwrap();
+        let (shown, total) = unpushed(&path, 1, None).unwrap();
         assert_eq!((shown[0].subject.as_str(), total), ("fix it", 2));
 
         std::fs::write(path.join("fix.txt"), "dirty\n").unwrap();

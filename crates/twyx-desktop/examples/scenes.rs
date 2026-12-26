@@ -230,6 +230,19 @@ fn open(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Res
     shot(cx, window, out, "o2-switcher")
 }
 
+/// The newest landing in the inbox of a daemon that has one: its item, its
+/// view, and the question before the merge.
+fn landing(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
+    keys(cx, window, &["ctrl-g", "i"])?;
+    shot(cx, window, out, "l1-inbox")?;
+    keys(cx, window, &["enter"])?;
+    pump(cx, window, Duration::from_secs(1))?;
+    shot(cx, window, out, "l2-landing")?;
+    keys(cx, window, &["m"])?;
+    shot(cx, window, out, "l3-merge")?;
+    keys(cx, window, &["escape"])
+}
+
 /// The smallest window: every mode's way out, and a key sheet that does not
 /// fit.
 fn smallest(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
@@ -284,6 +297,7 @@ fn main() -> Result<()> {
         Some("scroll") => return scroll(cx, window, &out),
         Some("names") => return names(cx, window, &out),
         Some("open") => return open(cx, window, &out),
+        Some("landing") => return landing(cx, window, &out),
         Some("smallest") => return smallest(cx, window, &out),
         _ => {}
     }

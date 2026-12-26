@@ -345,6 +345,9 @@ impl Client {
             | FromDaemon::CheckStarted { .. }
             | FromDaemon::CheckEnded(_)
             | FromDaemon::Shipped(_)
+            | FromDaemon::Landing(_)
+            | FromDaemon::LandingMoved { .. }
+            | FromDaemon::Landed { .. }
             | FromDaemon::Files(_)
             | FromDaemon::Found(_)
             | FromDaemon::Document(_)

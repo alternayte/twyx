@@ -86,7 +86,7 @@ struct Shared {
     documents: twyx_protocol::documents::Documents,
     /// Notifications the daemon asked this client to show: title, body,
     /// sound, and the pane.
-    notices: Vec<(String, String, bool, u64)>,
+    notices: Vec<(String, String, bool, Option<u64>)>,
     /// A pane rang its bell, and the daemon picked this client to ring.
     ring: bool,
     /// Text found in the files, for the find sheet.
@@ -361,13 +361,15 @@ impl Terminal {
         }));
         let this = cx.weak_entity();
         cx.on_system_notification_response(move |response, cx| {
-            if let Ok(pane) = response.tag.parse::<u64>() {
-                let _ = this.update(cx, |terminal, cx| {
-                    terminal.jump(pane);
-                    cx.activate(true);
-                    cx.notify();
-                });
-            }
+            let _ = this.update(cx, |terminal, cx| {
+                match response.tag.parse::<u64>() {
+                    Ok(pane) => terminal.jump(pane),
+                    // A landing has no pane: its inbox item opens it.
+                    Err(_) => terminal.list = Some(List::Inbox { selected: 0 }),
+                }
+                cx.activate(true);
+                cx.notify();
+            });
         });
         // The task that reads the daemon needs the entity to be registered,
         // so the connection starts on the first render.
@@ -632,7 +634,9 @@ impl Terminal {
                     }
                     for (title, body, sound, pane) in notices {
                         cx.show_system_notification(SystemNotification {
-                            tag: pane.to_string().into(),
+                            tag: pane
+                                .map_or("landing".to_owned(), |pane| pane.to_string())
+                                .into(),
                             title: title.into(),
                             body: body.into(),
                             actions: Vec::new(),
@@ -700,7 +704,20 @@ impl Terminal {
         }
         if let Some(dialog) = effect.dialog {
             self.keymap.reset();
+            // The question stands in for the view that asked it.
+            if matches!(self.list, Some(List::Landing { .. })) {
+                self.list = None;
+            }
             self.shared().dialog = Some(dialog);
+        }
+        if let Some(worktree) = effect.landing {
+            self.keymap.reset();
+            let request = self.shared().workspaces.open_landing(worktree);
+            self.request(request);
+            self.list = Some(List::Landing {
+                worktree,
+                selected: 0,
+            });
         }
         if effect.switcher {
             self.keymap.reset();
@@ -1029,6 +1046,7 @@ impl Terminal {
             match list {
                 List::Inbox { .. } => "inbox",
                 List::Checks { .. } => "checks",
+                List::Landing { .. } => "landing",
             }
             .to_owned()
         })
@@ -1170,6 +1188,25 @@ impl Terminal {
                             selected: 0,
                         });
                     }
+                    None => {
+                        self.shared().workspaces.message = Some("not in a Git worktree".to_owned());
+                    }
+                }
+                cx.notify();
+            }
+            Command::Landing => {
+                self.keymap.reset();
+                let worktree = self
+                    .shared()
+                    .workspace
+                    .as_ref()
+                    .and_then(|shown| shown.worktree.as_ref())
+                    .map(|worktree| worktree.worktree);
+                match worktree {
+                    Some(worktree) => self.apply(Effect {
+                        landing: Some(worktree),
+                        ..Effect::default()
+                    }),
                     None => {
                         self.shared().workspaces.message = Some("not in a Git worktree".to_owned());
                     }
@@ -2203,6 +2240,9 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::Files(_)
         | FromDaemon::LoopStarted { .. }
         | FromDaemon::Shipped(_)
+        | FromDaemon::Landing(_)
+        | FromDaemon::LandingMoved { .. }
+        | FromDaemon::Landed { .. }
         | FromDaemon::ConfirmClose { .. }
         | FromDaemon::Bells { .. }) => return Some(state.workspaces.answer(&answer)),
         FromDaemon::Found(found) => state.found.push(found),

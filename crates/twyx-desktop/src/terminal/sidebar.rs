@@ -345,7 +345,7 @@ impl Terminal {
                 .text_color(tones.graphite)
                 .child(text)
         };
-        let pane = item.pane;
+        let choice = lists::open(&item);
         div()
             .mx(px(DESKTOP.pad))
             .mb(px(DESKTOP.unit))
@@ -359,7 +359,7 @@ impl Terminal {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    this.jump(pane);
+                    this.inbox(choice);
                     cx.notify();
                     cx.stop_propagation();
                 }),

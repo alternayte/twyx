@@ -489,7 +489,7 @@ fn item(client: &Client, pane: u64) -> Option<(InboxItem, Option<Mark>)> {
     client
         .inbox
         .iter()
-        .find(|item| item.pane == pane)
+        .find(|item| item.pane == Some(pane))
         .map(|item| (item.clone(), item.mark))
 }
 
@@ -670,7 +670,7 @@ fn an_agent_the_panes_agent_runs_as_a_tool_reports_nothing_for_the_pane() {
         !client
             .inbox
             .iter()
-            .any(|item| item.pane == pane && item.reason == Reason::TurnFinished),
+            .any(|item| item.pane == Some(pane) && item.reason == Reason::TurnFinished),
         "{:?}",
         client.inbox
     );

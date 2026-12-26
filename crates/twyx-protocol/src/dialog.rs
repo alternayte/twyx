@@ -74,6 +74,26 @@ pub enum Purpose {
         worktree: u64,
         panes: Vec<u64>,
     },
+    /// Send this text to one of these agent panes, by digit.
+    SendText {
+        text: String,
+        panes: Vec<u64>,
+    },
+    /// Land the branch at this commit, by its pull request or without one.
+    Land {
+        worktree: u64,
+        head: String,
+        pull: Option<u64>,
+    },
+    /// What to do after a landing: push the base, or remove the worktree.
+    Landed {
+        worktree: u64,
+    },
+    /// The agent and the cap of a loop that fixes a branch until it is
+    /// ready to land.
+    FixUntilReady {
+        worktree: u64,
+    },
     /// Open a link from pane output, after the user saw its target.
     OpenLink {
         target: String,
@@ -120,6 +140,12 @@ impl Purpose {
             Purpose::NewLoop { .. } => Some(
                 "Each step is a fresh session with the prompt, until the agent reports done or the cap. Checks: names, comma separated; each step's report waits for them to pass.",
             ),
+            Purpose::PullRequest { .. } => Some(
+                "twyx watches the pull request. An agent kind in fix with starts a loop that fixes a failed CI run or a conflict and pushes, until it is ready or the cap.",
+            ),
+            Purpose::FixUntilReady { .. } => Some(
+                "Each step is a fresh session with the failure, until the branch is ready to land or the cap. With a pull request, twyx pushes the branch after each step that passes the landing checks.",
+            ),
             _ => None,
         }
     }
@@ -127,7 +153,9 @@ impl Purpose {
     /// What enter does in a form.
     pub fn submit(&self) -> &'static str {
         match self {
-            Purpose::NewTask { .. } | Purpose::NewLoop { .. } => "start",
+            Purpose::NewTask { .. } | Purpose::NewLoop { .. } | Purpose::FixUntilReady { .. } => {
+                "start"
+            }
             _ => "create",
         }
     }

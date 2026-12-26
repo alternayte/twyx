@@ -73,7 +73,7 @@ pub(crate) enum Event {
         socket: PathBuf,
         adoption: crate::holders::Adoption,
     },
-    Git(worktrees::Done),
+    Git(Box<worktrees::Done>),
     Tick,
 }
 
@@ -218,6 +218,7 @@ pub struct Daemon {
     pub(crate) ships: BTreeMap<PaneId, crate::ship::Ship>,
     /// Every loop, by id.
     pub(crate) loops: BTreeMap<u64, crate::loops::Loop>,
+    pub(crate) landings: crate::landing::Landings,
     /// Holders that did not answer at start-up.
     pub(crate) busy: crate::adoption::Busy,
     /// Ticks since the daemon started.
@@ -308,6 +309,7 @@ pub fn run(paths: Paths) -> Result<()> {
         checks_starting: std::collections::BTreeSet::new(),
         ships: BTreeMap::new(),
         loops: BTreeMap::new(),
+        landings: crate::landing::Landings::default(),
         busy: crate::adoption::Busy::default(),
         ticks: 0,
         pending_edits: BTreeMap::new(),
@@ -347,6 +349,7 @@ pub fn run(paths: Paths) -> Result<()> {
         }
         Err(error) => eprintln!("twyx daemon: {error:#}"),
     }
+    daemon.restore_landings();
     daemon.restore_loops();
     daemon.reconcile();
     daemon.revive_shells();
@@ -706,7 +709,7 @@ impl Daemon {
                     socket,
                     adoption,
                 } => self.adopted_later(pane, socket, adoption),
-                Event::Git(done) => self.git_done(done),
+                Event::Git(done) => self.git_done(*done),
                 Event::Tick => {
                     self.tick();
                     self.check_deadlines();
@@ -963,7 +966,23 @@ impl Daemon {
                 worktree,
                 title,
                 body,
-            } => self.open_pull_request(id, worktree, title, body),
+                fix,
+            } => self.open_pull_request(id, worktree, title, body, fix),
+            ToDaemon::Landing { worktree, read } => self.landing(id, worktree, read),
+            ToDaemon::WatchPull { worktree, watch } => self.watch_pull(id, worktree, watch),
+            ToDaemon::Land {
+                worktree,
+                head,
+                pull,
+            } => self.land(id, worktree, head, pull),
+            ToDaemon::PushBase { worktree } => self.push_base(id, worktree),
+            ToDaemon::FixUntilReady { worktree, fix } => self.fix_until_ready(id, worktree, fix),
+            ToDaemon::SendText { pane, text } => self.inject(
+                id,
+                PaneId::from_raw(pane),
+                text,
+                crate::inject::Purpose::Prompt,
+            ),
             ToDaemon::MarkReviewed {
                 worktree,
                 path,

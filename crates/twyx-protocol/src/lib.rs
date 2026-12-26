@@ -13,6 +13,7 @@ pub mod files;
 pub mod grid;
 pub mod holder;
 pub mod input;
+pub mod landing;
 pub mod lists;
 pub mod offers;
 pub mod palette;
