@@ -509,6 +509,39 @@ fn left(outer: &Outer, code: u8, col: u16, row: u16, release: bool) {
 }
 
 #[test]
+fn daemon_stop_succeeds_while_a_client_starts_the_next_daemon() {
+    let (sandbox, mut outer) = shell_ready("stop-attached");
+    let lock = sandbox.root.join("run/twyx/twyx.lock");
+    let old = std::fs::read_to_string(&lock).expect("the lock");
+    let stopped = sandbox
+        .command(&["daemon", "stop"])
+        .output()
+        .expect("run daemon stop");
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+
+    // The client is on the new daemon, with the shell it had.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let new = loop {
+        let now = std::fs::read_to_string(&lock).expect("the lock");
+        if now != old && now.trim().parse::<u32>().is_ok() {
+            break now;
+        }
+        assert!(Instant::now() < deadline, "the client started no daemon");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    outer.send(b"echo again-$((6*7))\r");
+    outer.wait_for(b"again-42");
+    outer.signal(rustix::process::Signal::TERM);
+    outer.wait_exit();
+    let _ = std::process::Command::new("kill").arg(new.trim()).status();
+}
+
+#[test]
 fn a_drag_across_a_wrapped_line_copies_it_as_one_line() {
     let (_sandbox, mut outer) = shell_ready("terminal-select");
     // The pane's cells start at column 1, row 2, and are 98 wide: the

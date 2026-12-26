@@ -87,16 +87,17 @@ pub(crate) fn greet(stream: UnixStream, hello: ClientHello, limit: Duration) -> 
         .writer
         .set_read_timeout(Some(limit))
         .context("set the welcome timeout")?;
-    let greeting = connection.receive()?;
-    connection
-        .writer
-        .set_read_timeout(None)
-        .context("clear the welcome timeout")?;
-    match greeting {
+    match connection.receive()? {
         FromDaemon::Welcome(hello) => {
+            connection
+                .writer
+                .set_read_timeout(None)
+                .context("clear the welcome timeout")?;
             connection.hello = hello;
             Ok(connection)
         }
+        // This daemon hangs up as it answers, and macOS sets no option on a
+        // socket whose other end is closed.
         FromDaemon::Unsupported { major, minor, pid } => {
             Err(Unsupported { major, minor, pid }.into())
         }
@@ -236,24 +237,37 @@ pub fn attach_api(paths: &twyx_core::paths::Paths) -> Result<crate::api::Client>
 
 /// Waits for a daemon to go, and ends it if it does not go by itself.
 fn stop(paths: &twyx_core::paths::Paths, pid: u32) -> Result<()> {
-    if wait_gone(paths, Duration::from_secs(2)).is_ok() {
+    if wait_gone(paths, pid, Duration::from_secs(2)).is_ok() {
         return Ok(());
     }
-    if let Some(pid) = rustix::process::Pid::from_raw(pid as i32) {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    if let Some(raw) = rustix::process::Pid::from_raw(pid as i32) {
+        let _ = rustix::process::kill_process(raw, rustix::process::Signal::TERM);
     }
     // A daemon that was killed leaves its socket; the next one replaces it.
-    let _ = wait_gone(paths, Duration::from_secs(2));
+    let _ = wait_gone(paths, pid, Duration::from_secs(2));
     Ok(())
 }
 
-/// Waits at most `limit` for the daemon to be gone: its socket does not
-/// answer, it no longer holds its lock, and under systemd its unit is gone,
-/// so a daemon started next finds nothing of it. Holders are not waited
-/// for; they outlive the daemon. The error says what is left.
-pub fn wait_gone(paths: &twyx_core::paths::Paths, limit: Duration) -> Result<()> {
+/// Waits at most `limit` for the daemon `pid` to be gone: its socket does
+/// not answer, it no longer holds its lock, and under systemd its unit is
+/// gone, so a daemon started next finds nothing of it. An attached client
+/// starts a new daemon as soon as the old one goes; the pid of that one is
+/// returned. Holders are not waited for; they outlive the daemon. The error
+/// says what is left.
+pub fn wait_gone(
+    paths: &twyx_core::paths::Paths,
+    pid: u32,
+    limit: Duration,
+) -> Result<Option<u32>> {
     let deadline = Instant::now() + limit;
     loop {
+        // Only one daemon holds the lock, so another one there means that
+        // `pid` let it go.
+        if let Some(next) = lock_owner(&paths.daemon_lock())
+            && next != pid
+        {
+            return Ok(Some(next));
+        }
         let left = if crate::peer::dial(&paths.socket()).is_ok() {
             Some("it still answers on its socket")
         } else if !lock_free(&paths.daemon_lock()) {
@@ -264,7 +278,7 @@ pub fn wait_gone(paths: &twyx_core::paths::Paths, limit: Duration) -> Result<()>
             None
         };
         let Some(left) = left else {
-            return Ok(());
+            return Ok(None);
         };
         if Instant::now() >= deadline {
             bail!("{left}");
@@ -284,6 +298,14 @@ fn lock_free(path: &Path) -> bool {
         rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockShared),
         Err(rustix::io::Errno::WOULDBLOCK)
     )
+}
+
+/// The daemon that holds the lock at `path`, by the pid it wrote there.
+fn lock_owner(path: &Path) -> Option<u32> {
+    if lock_free(path) {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
 pub fn ensure_daemon(paths: &twyx_core::paths::Paths) -> Result<()> {
@@ -393,6 +415,37 @@ fn keep_input(kept: &std::sync::Mutex<Vec<crate::input::InputEvent>>, message: T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_daemon_of_another_major_that_hangs_up_still_says_who_it_is() {
+        let refusal = Unsupported {
+            major: MAJOR + 1,
+            minor: 0,
+            pid: 42,
+        };
+        // The hang-up races the client, so once is not enough.
+        for _ in 0..50 {
+            let (client, mut daemon) = UnixStream::pair().unwrap();
+            let answer = std::thread::spawn(move || {
+                let mut reader = BufReader::new(daemon.try_clone().unwrap());
+                wire::read::<ToDaemon>(&mut reader).unwrap();
+                let Unsupported { major, minor, pid } = refusal;
+                wire::write(&mut daemon, &FromDaemon::Unsupported { major, minor, pid }).unwrap();
+            });
+            let hello = ClientHello {
+                major: MAJOR,
+                minor: MINOR,
+                build: String::new(),
+                cols: 80,
+                rows: 24,
+                interactive: false,
+                workspace: None,
+            };
+            let error = greet(client, hello, Duration::from_secs(5)).err().unwrap();
+            assert_eq!(error.downcast_ref(), Some(&refusal), "{error:#}");
+            answer.join().unwrap();
+        }
+    }
 
     #[test]
     fn input_a_lost_daemon_never_read_is_kept_to_send_again() {

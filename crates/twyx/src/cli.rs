@@ -646,11 +646,18 @@ fn daemon(command: DaemonCommand) -> Result<()> {
                 };
                 // The next `twyx` must start a new daemon, not reach this
                 // one as it ends. Panes keep running and are not waited for.
-                if let Err(left) = client::wait_gone(&paths, STOP_WAIT) {
-                    bail!(
+                match client::wait_gone(&paths, pid, STOP_WAIT) {
+                    Ok(None) => {}
+                    Ok(Some(next)) => {
+                        return done(
+                            json,
+                            &format!("daemon stopped; an open twyx started a new one, pid {next}"),
+                        );
+                    }
+                    Err(left) => bail!(
                         "the daemon, pid {pid}, has not gone {} seconds after it was asked to stop: {left}; `kill {pid}` ends it, and the panes keep running",
                         STOP_WAIT.as_secs()
-                    );
+                    ),
                 }
             }
             done(json, "daemon stopped")
