@@ -92,6 +92,8 @@ twyx knows Claude Code, Codex, Cursor CLI, OpenCode and Pi. Claude Code, Codex a
 
 ![The review view: a note on a hunk, one file reviewed, and the diff side by side](docs/images/review.png)
 
+`g` starts an agent of the kind you choose that reviews the changes, for example Codex on what Claude Code wrote. Its findings show as proposed notes under its name. `y` keeps one, `e` edits it and `d` dismisses it, and only what you keep goes to the working agent. [docs/keys.md](docs/keys.md#review-view) has the keys.
+
 `twyx review status` prints the review state, and `twyx review stage|commit|push|pr` ship from a shell.
 
 ## Landing

@@ -9,11 +9,11 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::widgets::Widget;
 use twyx_core::diff::{FileDiff, LineKind};
-use twyx_core::text::cut_path;
+use twyx_core::text::{cut, cut_path, width, wrap};
 use twyx_core::theme::{RULES, SPACE, Tone};
-use twyx_protocol::client::{IndexState, NoteInfo, NoteState, ReviewInfo, Reviewed};
+use twyx_protocol::client::{IndexState, NoteInfo, ReviewInfo, Reviewed};
 pub use twyx_protocol::review::{Action, Cursor, Reviews};
-use twyx_protocol::review::{KEYS, SideRow, sides};
+use twyx_protocol::review::{KEYS, SideRow, chosen, note_text, proposed, proposed_count, sides};
 
 use crate::chrome::Pen;
 use crate::chrome::bars::put;
@@ -67,15 +67,19 @@ impl Widget for ReviewView<'_> {
             .count();
         let base: String = info.base.chars().take(8).collect();
         let branch = info.base_ref.rsplit('/').next().unwrap_or_default();
-        let summary = format!(
+        let mut summary = format!(
             "base {base} · {branch} · {open} to review · {} reviewed",
             info.files.len() - open
         );
+        let waiting = proposed_count(info, self.notes);
+        if waiting > 0 {
+            summary.push_str(&format!(" · {waiting} proposed"));
+        }
         let y = area.y + u16::from(info.error.is_some());
         put(buf, left, y, right, &summary, pen.face(kind.caption));
         // The keys, on the last rows, while the view has the focus.
         let keys_rows = if self.focused && area.height > 8 {
-            2
+            KEYS.len() as u16
         } else {
             0
         };
@@ -154,26 +158,52 @@ impl Widget for ReviewView<'_> {
             .iter()
             .filter(|note| note.path == file.path)
             .collect();
-        let shown = notes.len().min(usize::from(diff_area.height / 3));
-        for (row, note) in notes.iter().take(shown).enumerate() {
-            let state = match note.state {
-                NoteState::Open => "",
-                NoteState::Sent => " (sent)",
-                NoteState::Outdated => " (outdated)",
-            };
-            let text = format!("✎ {}-{}{state}: {}", note.lines.0, note.lines.1, note.body);
+        // The proposed note that a key decides on shows whole, first.
+        let chosen = chosen(self.notes, self.cursor, &file.path);
+        let room = usize::from(diff_area.width.saturating_sub(3));
+        let most = usize::from(diff_area.height * 2 / 3);
+        let mut lines: Vec<(bool, String)> = Vec::new();
+        if let Some(note) = chosen {
+            let whole = wrap(&note_text(note), room);
+            let cut = whole.len() > most;
+            let fit = if cut { most.saturating_sub(1) } else { most };
+            let left = whole.len().saturating_sub(fit);
+            lines.extend(whole.into_iter().take(fit).map(|line| (true, line)));
+            if cut {
+                lines.push((true, format!("{left} more lines: e shows the note")));
+            }
+        }
+        let rest = usize::from(diff_area.height / 3).min(most.saturating_sub(lines.len()));
+        lines.extend(
+            notes
+                .iter()
+                .filter(|note| chosen.is_none_or(|chosen| chosen.note != note.note))
+                .take(rest)
+                .map(|note| (false, cut(&note_text(note).replace('\n', " "), room))),
+        );
+        for (row, (chosen, text)) in lines.iter().enumerate() {
+            let y = diff_area.y + row as u16;
+            if *chosen {
+                let bar = if self.focused {
+                    pen.accent()
+                } else {
+                    pen.rule()
+                };
+                put(buf, diff_area.x, y, diff_area.right(), "▌", bar);
+            }
             put(
                 buf,
-                diff_area.x + 1,
-                diff_area.y + row as u16,
+                diff_area.x + 2,
+                y,
                 diff_area.right(),
-                &text,
-                pen.face(kind.label),
+                text,
+                pen.face(if *chosen { kind.label } else { kind.caption }),
             );
         }
+        let taken = lines.len() as u16;
         let diff_area = Rect {
-            y: diff_area.y + shown as u16,
-            height: diff_area.height - shown as u16,
+            y: diff_area.y + taken,
+            height: diff_area.height - taken,
             ..diff_area
         };
         match (&file.diff, file.reviewed) {
@@ -248,8 +278,14 @@ impl ReviewView<'_> {
                 IndexState::Committed | IndexState::Unstaged => " ",
             };
             let x = put(buf, x, y, area.right(), staged, pen.face(kind.caption));
-            let path = cut_path(&file.path, usize::from(area.right().saturating_sub(x + 1)));
-            put(buf, x + 1, y, area.right(), &path, pen.face(face));
+            let count = match proposed(self.notes, &file.path).len() {
+                0 => String::new(),
+                count => format!(" ✎{count}"),
+            };
+            let end = area.right().saturating_sub(width(&count) as u16);
+            let path = cut_path(&file.path, usize::from(end.saturating_sub(x + 1)));
+            put(buf, x + 1, y, end, &path, pen.face(face));
+            put(buf, end, y, area.right(), &count, pen.face(kind.label));
         }
     }
 

@@ -105,6 +105,11 @@ impl PaneAgent {
 }
 
 impl Session {
+    /// The process the agent runs as.
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
     /// Whether the agent's process still runs.
     pub(crate) fn alive(&self) -> bool {
         self.pid.is_some_and(alive)

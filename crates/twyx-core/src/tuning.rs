@@ -155,6 +155,10 @@ pub const PORTS: u16 = 10;
 /// whether one is in use.
 pub const PORT_WAIT: Duration = Duration::from_millis(100);
 
+/// The most changed files a reviewer's prompt names; it goes to the agent
+/// as one argument.
+pub const REVIEW_PROMPT_FILES: usize = 200;
+
 /// How long one `gh` read may take.
 pub const PULL_READ_LIMIT: Duration = Duration::from_secs(30);
 

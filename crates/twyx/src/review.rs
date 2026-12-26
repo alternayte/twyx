@@ -3,9 +3,12 @@
 
 use anyhow::{Result, bail};
 use clap::Subcommand;
+use twyx_core::pane::PaneId;
 use twyx_core::paths::Paths;
 use twyx_protocol::api;
-use twyx_protocol::client::{IndexState, ReviewInfo, Reviewed, ShipReport};
+use twyx_protocol::client::{
+    IndexState, NoteAgent, NoteInfo, NoteState, ReviewInfo, Reviewed, ShipReport,
+};
 
 use crate::projects::{Connection, connect, print_json};
 
@@ -48,6 +51,11 @@ pub(crate) enum ReviewCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Leave and list notes on lines of the changed files.
+    Note {
+        #[command(subcommand)]
+        command: NoteCommand,
+    },
     /// Open a pull request for the branch with gh.
     Pr {
         #[arg(long)]
@@ -57,6 +65,106 @@ pub(crate) enum ReviewCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum NoteCommand {
+    /// Leave a note. From the pane of an agent it is that agent's finding,
+    /// which the user keeps or dismisses.
+    Add {
+        /// The file, from the worktree's root as `twyx review status`
+        /// prints it.
+        path: String,
+        /// The lines in the file as it is now, from 1: `12`, or `10-14`.
+        #[arg(long, value_parser = lines)]
+        lines: (u32, u32),
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the notes of the worktree.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn lines(text: &str) -> Result<(u32, u32), String> {
+    let number = |text: &str| {
+        text.trim()
+            .parse::<u32>()
+            .map_err(|_| format!("{text:?} is not a line number"))
+    };
+    match text.split_once('-') {
+        Some((first, last)) => Ok((number(first)?, number(last)?)),
+        None => number(text).map(|line| (line, line)),
+    }
+}
+
+fn note(connection: &mut Connection, worktree: u64, command: NoteCommand) -> Result<()> {
+    let (notes, json, added): (Vec<NoteInfo>, bool, bool) = match command {
+        NoteCommand::Add {
+            path,
+            lines,
+            text,
+            json,
+        } => {
+            let pane = std::env::var("TWYX_PANE_ID")
+                .ok()
+                .and_then(|pane| pane.parse::<PaneId>().ok());
+            let notes = connection.call(
+                "notes.add",
+                &api::AddNote {
+                    worktree,
+                    path,
+                    lines,
+                    body: text,
+                    pane: pane.map(PaneId::raw),
+                },
+            )?;
+            (notes, json, true)
+        }
+        NoteCommand::List { json } => (
+            connection.call("notes.list", &api::WorktreeRef { worktree })?,
+            json,
+            false,
+        ),
+    };
+    if json {
+        return print_json(&notes);
+    }
+    if added {
+        say!("note added; the worktree has {}", notes.len());
+        return Ok(());
+    }
+    for note in &notes {
+        let author = match &note.agent {
+            Some(NoteAgent {
+                kind,
+                session: Some(session),
+            }) => format!("{kind} {session}"),
+            Some(agent) => agent.kind.clone(),
+            None => "user".to_owned(),
+        };
+        let state = match note.state {
+            NoteState::Open if note.agent.is_some() => "kept",
+            NoteState::Open => "open",
+            NoteState::Sent => "sent",
+            NoteState::Outdated => "outdated",
+            NoteState::Proposed => "proposed",
+            NoteState::Dismissed => "dismissed",
+        };
+        say!(
+            "{}  {}:{}-{}  {author}  {state}  {}",
+            note.note,
+            note.path,
+            note.lines.0,
+            note.lines.1,
+            twyx_core::text::honest(&note.body).replace('\n', " ")
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn review(command: ReviewCommand) -> Result<()> {
@@ -109,6 +217,7 @@ pub(crate) fn review(command: ReviewCommand) -> Result<()> {
             )?;
             report(&shipped, json)
         }
+        ReviewCommand::Note { command } => note(&mut connection, worktree, command),
         ReviewCommand::Pr { title, body, json } => {
             let shipped = connection.call(
                 "review.pull_request",

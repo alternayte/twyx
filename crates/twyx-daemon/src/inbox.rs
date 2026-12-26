@@ -54,6 +54,10 @@ impl Daemon {
         if matches!(reason, Reason::TurnFinished | Reason::Failed) && self.steps_in(pane) {
             return;
         }
+        // A reviewer's end is the review's.
+        if matches!(reason, Reason::TurnFinished | Reason::Failed) && self.review_ends(pane) {
+            return;
+        }
         let notice = self.config.notifications.for_reason(reason);
         if notice == Notice::Off {
             return;
@@ -201,7 +205,7 @@ impl Daemon {
             Reason::NeedsApproval => waits(need).word(),
             Reason::TurnFinished => "is done",
             Reason::Failed => "failed",
-            Reason::CheckEnded | Reason::Loop | Reason::Landing => "",
+            Reason::CheckEnded | Reason::Loop | Reason::Landing | Reason::Review => "",
         };
         let place = self
             .workspaces
@@ -218,6 +222,13 @@ impl Daemon {
                     .map(|looped| format!("loop {}: {}", looped.state.name(), looped.detail))
                     .unwrap_or_default();
                 format!("{detail} · {place}")
+            }
+            Reason::Review => {
+                let detail = self
+                    .review_item(pane)
+                    .map(|item| twyx_core::review::summary(item.findings, item.changed))
+                    .unwrap_or_default();
+                format!("{who}: {detail} · {place}")
             }
             _ => match message {
                 Some(message) => format!("{who} {what} · {place}: {message}"),
@@ -404,6 +415,9 @@ impl Daemon {
                         .then(|| self.loop_item(pane))
                         .flatten(),
                     landing: None,
+                    review: (item.reason == Reason::Review)
+                        .then(|| self.review_item(pane))
+                        .flatten(),
                 })
             })
             .collect();
@@ -433,6 +447,7 @@ impl Daemon {
             message,
             looped: None,
             landing: Some(LandingItem { worktree, state }),
+            review: None,
         })
     }
 }

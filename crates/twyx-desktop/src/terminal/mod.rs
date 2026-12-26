@@ -1000,7 +1000,7 @@ impl Terminal {
                     shared.workspaces.message = Some("no agent runs in this workspace".to_owned());
                 }
             }
-            Some(action) => shared.dialog = action.dialog(worktree),
+            Some(action) => shared.dialog = action.dialog(worktree, self.default_agent.as_deref()),
         }
     }
 
@@ -2252,6 +2252,7 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::LandingMoved { .. }
         | FromDaemon::Landed { .. }
         | FromDaemon::ConfirmClose { .. }
+        | FromDaemon::ReviewerStarted { .. }
         | FromDaemon::Bells { .. }) => return Some(state.workspaces.answer(&answer)),
         // The form that asked heard them above.
         FromDaemon::TaskItems { .. } | FromDaemon::TaskItem { .. } => {}

@@ -169,7 +169,21 @@ pub(crate) enum Done {
     NoteAnchored {
         client: u64,
         worktree: u64,
+        /// The agent's pane, for a note of an agent.
+        pane: Option<PaneId>,
+        moved: crate::notes::Moved,
         note: Result<crate::store::SavedNote, String>,
+    },
+    ReviewBriefed {
+        client: u64,
+        worktree: u64,
+        agent: String,
+        brief: Result<crate::reviewers::Brief, String>,
+    },
+    ReviewEnded {
+        pane: PaneId,
+        /// The worktree's source key now.
+        key: Option<String>,
     },
     Checks {
         client: u64,
@@ -491,12 +505,21 @@ impl Daemon {
                 client,
                 worktree,
                 moved,
-            } => self.notes_moved(client, worktree, moved),
+            } => self.notes_moved(client, worktree, &moved),
             Done::NoteAnchored {
                 client,
                 worktree,
+                pane,
+                moved,
                 note,
-            } => self.note_anchored(client, worktree, note),
+            } => self.note_anchored(client, worktree, pane, &moved, note),
+            Done::ReviewBriefed {
+                client,
+                worktree,
+                agent,
+                brief,
+            } => self.review_briefed(client, worktree, agent, brief),
+            Done::ReviewEnded { pane, key } => self.review_ended(pane, key),
             Done::Checks { client, info } => {
                 self.reply(client, FromDaemon::Checks(info));
             }

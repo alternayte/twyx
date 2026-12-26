@@ -18,6 +18,8 @@ pub enum InboxKey {
     Jump(u64),
     /// Show the landing of the item's worktree.
     Landing(u64),
+    /// Show the review of this worktree, which an agent reviewed.
+    Review(u64),
     /// Ask to remove the item's worktree, whose branch landed.
     CleanUp(u64),
     Unread(u64),
@@ -57,9 +59,13 @@ pub fn inbox_key(selected: &mut usize, items: &[InboxItem], chord: Chord) -> Inb
     }
 }
 
-/// What choosing an inbox item does: its pane shows, or its landing, or
+/// What choosing an inbox item does: its pane shows, or its landing, or the
+/// review an agent made, or
 /// the cleanup of a branch that landed.
 pub fn open(item: &InboxItem) -> InboxKey {
+    if let Some(review) = &item.review {
+        return InboxKey::Review(review.worktree);
+    }
     match (&item.landing, item.pane) {
         (Some(landing), _) if landing.state == State::Merged => InboxKey::CleanUp(landing.worktree),
         (Some(landing), _) => InboxKey::Landing(landing.worktree),
@@ -176,6 +182,13 @@ pub fn place(item: &InboxItem) -> String {
 /// What an inbox item says: its loop's state and detail, else its pane's
 /// name with what the agent or program in it says.
 pub fn summary(item: &InboxItem) -> String {
+    if let Some(review) = &item.review {
+        return format!(
+            "{}: {}",
+            review.agent,
+            twyx_core::review::summary(review.findings, review.changed)
+        );
+    }
     match (&item.looped, &item.message) {
         (Some(looped), _) => format!("loop {}: {}", looped.state.name(), looped.detail),
         (None, Some(message)) => format!(
@@ -192,6 +205,9 @@ pub fn summary(item: &InboxItem) -> String {
 pub fn state(item: &InboxItem) -> &'static str {
     if let Some(landing) = &item.landing {
         return landing.state.word();
+    }
+    if item.review.is_some() {
+        return "review done";
     }
     match (item.mark, item.reason) {
         (Some(mark), _) => mark.word(),

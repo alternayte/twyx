@@ -17,7 +17,9 @@ use twyx_core::check::Outcome;
 use twyx_core::inbox::Reason;
 use twyx_core::layout::{Layout, LeafId};
 use twyx_core::pane::PaneId;
-use twyx_protocol::client::{CheckRun, Launch, NoteState, PaneState, StepInfo};
+use twyx_protocol::client::{
+    CheckRun, Launch, NoteAgent, NoteDecision, NoteState, PaneState, StepInfo,
+};
 
 use crate::inbox::About;
 
@@ -205,6 +207,15 @@ const MIGRATIONS: &[&str] = &[
     "
     ALTER TABLE worktrees ADD COLUMN port INTEGER;
 ",
+    "
+    ALTER TABLE review_notes ADD COLUMN agent TEXT;
+    ALTER TABLE review_notes ADD COLUMN agent_reference TEXT;
+    ALTER TABLE review_notes ADD COLUMN finding TEXT;
+    CREATE TABLE reviewers (
+        pane INTEGER PRIMARY KEY REFERENCES panes(id) ON DELETE CASCADE,
+        data TEXT NOT NULL
+    );
+",
 ];
 
 #[derive(Debug)]
@@ -263,6 +274,7 @@ pub(crate) struct SavedNote {
     pub lines: (u32, u32),
     pub body: String,
     pub state: NoteState,
+    pub agent: Option<NoteAgent>,
 }
 
 /// One `inbox_items` row that is not dismissed.
@@ -790,7 +802,8 @@ impl Store {
     pub(crate) fn notes(&self, worktree: u64) -> Result<Vec<SavedNote>> {
         self.rows(
             &format!(
-                "SELECT id, path, blob, line_start, line_end, body, state FROM review_notes
+                "SELECT id, path, blob, line_start, line_end, body, state, agent, agent_reference
+                 FROM review_notes
                  WHERE worktree = {worktree} ORDER BY id"
             ),
             |row| {
@@ -803,29 +816,116 @@ impl Store {
                     state: match row.get::<_, String>(6)?.as_str() {
                         "sent" => NoteState::Sent,
                         "outdated" => NoteState::Outdated,
+                        "proposed" => NoteState::Proposed,
+                        "dismissed" => NoteState::Dismissed,
                         _ => NoteState::Open,
                     },
+                    agent: row.get::<_, Option<String>>(7)?.map(|kind| NoteAgent {
+                        kind,
+                        session: row.get(8).ok().flatten(),
+                    }),
                 })
             },
         )
     }
 
-    pub(crate) fn add_note(&self, worktree: u64, note: &SavedNote) -> Result<()> {
+    /// Adds a note, and says which it is. A note one kind of agent left
+    /// before, on the same lines with the same text, is that note, also once
+    /// the user edited its text.
+    pub(crate) fn add_note(&self, worktree: u64, note: &SavedNote) -> Result<u64> {
+        if let Some(agent) = &note.agent {
+            let before = self
+                .db
+                .query_row(
+                    "SELECT id FROM review_notes
+                     WHERE worktree = ?1 AND path = ?2 AND line_start = ?3 AND line_end = ?4
+                         AND finding = ?5 AND agent = ?6 AND state <> 'outdated'",
+                    params![
+                        worktree,
+                        note.path,
+                        note.lines.0,
+                        note.lines.1,
+                        note.body,
+                        agent.kind
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("look for the same finding")?;
+            if let Some(before) = before {
+                return Ok(before);
+            }
+        }
         self.db
             .execute(
-                "INSERT INTO review_notes (worktree, path, blob, line_start, line_end, body, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open')",
+                "INSERT INTO review_notes (worktree, path, blob, line_start, line_end, body, state,
+                     agent, agent_reference, finding)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, iif(?8 IS NULL, NULL, ?6))",
                 params![
                     worktree,
                     note.path,
                     note.blob,
                     note.lines.0,
                     note.lines.1,
-                    note.body
+                    note.body,
+                    match note.agent {
+                        Some(_) => "proposed",
+                        None => "open",
+                    },
+                    note.agent.as_ref().map(|agent| &agent.kind),
+                    note.agent.as_ref().and_then(|agent| agent.session.as_ref()),
                 ],
             )
             .context("add a review note")?;
+        Ok(self.db.last_insert_rowid() as u64)
+    }
+
+    /// Decides on a proposed note, and says which worktree it is in; `None`
+    /// when the note waits for no decision.
+    pub(crate) fn decide_note(&self, id: u64, decision: &NoteDecision) -> Result<Option<u64>> {
+        let (state, body) = match decision {
+            NoteDecision::Keep => ("open", None),
+            NoteDecision::Edit(body) => ("open", Some(body)),
+            NoteDecision::Dismiss => ("dismissed", None),
+        };
+        self.db
+            .query_row(
+                "UPDATE review_notes SET state = ?2, body = coalesce(?3, body)
+                 WHERE id = ?1 AND state = 'proposed' RETURNING worktree",
+                params![id, state, body],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("decide on a review note")
+    }
+
+    pub(crate) fn keep_reviewer(
+        &self,
+        pane: PaneId,
+        reviewer: &crate::reviewers::Reviewer,
+    ) -> Result<()> {
+        self.db
+            .execute(
+                "INSERT INTO reviewers (pane, data) VALUES (?1, ?2)
+                 ON CONFLICT (pane) DO UPDATE SET data = excluded.data",
+                params![pane.raw(), serde_json::to_string(reviewer)?],
+            )
+            .context("keep a reviewer")?;
         Ok(())
+    }
+
+    pub(crate) fn reviewers(&self) -> Result<Vec<(PaneId, crate::reviewers::Reviewer)>> {
+        let rows: Vec<(u64, String)> = self.rows("SELECT pane, data FROM reviewers", |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        rows.into_iter()
+            .map(|(pane, data)| {
+                Ok((
+                    PaneId::from_raw(pane),
+                    serde_json::from_str(&data).context("read a reviewer")?,
+                ))
+            })
+            .collect()
     }
 
     /// Moves a note to new lines of a new blob, or marks it outdated.
@@ -836,7 +936,7 @@ impl Store {
                 params![id, blob, start, end],
             ),
             None => self.db.execute(
-                "UPDATE review_notes SET state = 'outdated' WHERE id = ?1",
+                "UPDATE review_notes SET state = 'outdated' WHERE id = ?1 AND state <> 'dismissed'",
                 params![id],
             ),
         }

@@ -243,6 +243,20 @@ fn landing(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> 
     keys(cx, window, &["escape"])
 }
 
+/// A review by the default agent: its form, its findings and its inbox item.
+fn reviewer(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
+    keys(cx, window, &["ctrl-g", "v"])?;
+    pump(cx, window, Duration::from_secs(1))?;
+    keys(cx, window, &["g", "c", "r", "i", "t", "i", "c"])?;
+    shot(cx, window, out, "a1-reviewer")?;
+    keys(cx, window, &["enter"])?;
+    pump(cx, window, Duration::from_secs(8))?;
+    shot(cx, window, out, "a2-findings")?;
+    keys(cx, window, &["]", "e"])?;
+    shot(cx, window, out, "a3-edit")?;
+    keys(cx, window, &["escape"])
+}
+
 /// The new task form: the open items, an issue taken, and its whole prompt.
 fn task(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
     keys(cx, window, &["ctrl-g", "w", "down"])?;
@@ -314,6 +328,7 @@ fn main() -> Result<()> {
         Some("names") => return names(cx, window, &out),
         Some("open") => return open(cx, window, &out),
         Some("landing") => return landing(cx, window, &out),
+        Some("reviewer") => return reviewer(cx, window, &out),
         Some("task") => return task(cx, window, &out),
         Some("smallest") => return smallest(cx, window, &out),
         _ => {}

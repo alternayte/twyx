@@ -21,7 +21,7 @@ use crate::input::InputEvent;
 pub const MAJOR: u16 = 4;
 /// New messages and new last variants need a new minor, which goes on
 /// counting when the major changes.
-pub const MINOR: u16 = 25;
+pub const MINOR: u16 = 26;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -380,6 +380,37 @@ pub enum NoteState {
     Sent,
     /// The lines it was on changed.
     Outdated,
+    /// An agent's finding that the user has not decided on. Since minor 26.
+    Proposed,
+    /// A finding the user dismissed, which no client gets.
+    Dismissed,
+}
+
+/// The agent that wrote a note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteAgent {
+    pub kind: String,
+    /// The agent's own name for its session, when twyx knew it.
+    pub session: Option<String>,
+}
+
+/// What an inbox item shows of a review an agent made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewItem {
+    pub worktree: u64,
+    pub agent: String,
+    pub findings: usize,
+    /// The worktree's source changed while the agent reviewed.
+    pub changed: bool,
+}
+
+/// What the user does with an agent's proposed note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteDecision {
+    Keep,
+    /// Keep it with this text.
+    Edit(String),
+    Dismiss,
 }
 
 /// A review note, anchored to lines of a file.
@@ -391,6 +422,8 @@ pub struct NoteInfo {
     pub lines: (u32, u32),
     pub body: String,
     pub state: NoteState,
+    /// The agent that wrote it; `None` for the user.
+    pub agent: Option<NoteAgent>,
 }
 
 /// One inbox item: an agent session, a pane or a landing that needs the
@@ -418,6 +451,8 @@ pub struct InboxItem {
     pub looped: Option<LoopItem>,
     /// The landing, when the item is a worktree's.
     pub landing: Option<LandingItem>,
+    /// The review, when the item is a reviewer's end.
+    pub review: Option<ReviewItem>,
 }
 
 /// What an inbox item says of a worktree's landing.
@@ -1251,6 +1286,24 @@ pub enum ToDaemon {
         workspace: u64,
         reference: String,
     },
+    /// Starts an agent that reviews the worktree's changes, in a tab of its
+    /// own; `line` ends its prompt. Answered with `ReviewerStarted`. Since
+    /// minor 26.
+    StartReviewer {
+        worktree: u64,
+        agent: String,
+        line: String,
+    },
+    /// Decides on an agent's proposed note, then sends the worktree's
+    /// `Notes`. Refused for an agent. Since minor 26.
+    DecideNote {
+        note: u64,
+        decision: NoteDecision,
+    },
+    /// This client runs in `pane`, by its own word. Since minor 26.
+    RunsIn {
+        pane: u64,
+    },
 }
 
 /// What a `Close` closes. Since minor 21.
@@ -1491,6 +1544,12 @@ pub enum FromDaemon {
     TaskItem {
         reference: String,
         item: Result<Box<Item>, String>,
+    },
+    /// The answer to `StartReviewer`. Since minor 26.
+    ReviewerStarted {
+        worktree: u64,
+        agent: String,
+        pane: u64,
     },
 }
 

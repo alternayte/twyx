@@ -21,6 +21,7 @@ pub mod pane;
 pub mod paths;
 pub mod quote;
 pub mod recipe;
+pub mod review;
 pub mod runs;
 pub mod select;
 pub mod setup;

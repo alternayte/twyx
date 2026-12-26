@@ -87,6 +87,7 @@ impl Terminal {
             key @ (InboxKey::Continue(_)
             | InboxKey::Answer(_)
             | InboxKey::Landing(_)
+            | InboxKey::Review(_)
             | InboxKey::CleanUp(_)) => {
                 let effect = self.shared().workspaces.inbox_loop(key);
                 if effect.dialog.is_some() || matches!(key, InboxKey::CleanUp(_)) {

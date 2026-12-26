@@ -55,7 +55,11 @@ impl Terminal {
                         .flex_row()
                         .gap(px(DESKTOP.unit * 2.0))
                         .child(div().text_color(tones.accent).child("›"))
-                        .child(field(text, tones, true)),
+                        .child(field(
+                            &text.line().window(PROMPT_CELLS, text::width),
+                            tones,
+                            true,
+                        )),
                 )
                 .child(keys(vec![
                     ("enter".to_owned(), "ok".to_owned()),
@@ -186,6 +190,12 @@ const fn cells(width: f32, size: f32) -> usize {
 /// The cells of a form's field, after its label.
 const FIELD_CELLS: usize = cells(
     DESKTOP.palette_width - DESKTOP.pad * 5.0 - DESKTOP.gap - DESKTOP.unit * 18.0,
+    DESKTOP.size.body,
+);
+
+/// The cells of a prompt's line, after its mark.
+const PROMPT_CELLS: usize = cells(
+    DESKTOP.palette_width - DESKTOP.pad * 4.0 - DESKTOP.unit * 6.0,
     DESKTOP.size.body,
 );
 

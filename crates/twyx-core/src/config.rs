@@ -98,6 +98,7 @@ pub struct Notifications {
     /// Never `Off`: a loop that stops needs its inbox item.
     pub looped: Notice,
     pub landing: Notice,
+    pub review: Notice,
     /// A sound file the desktop client plays in place of its own.
     pub sound: Option<String>,
 }
@@ -111,6 +112,7 @@ impl Default for Notifications {
             check_ended: Notice::Notify,
             looped: Notice::Notify,
             landing: Notice::Notify,
+            review: Notice::Notify,
             sound: None,
         }
     }
@@ -125,6 +127,7 @@ impl Notifications {
             Reason::CheckEnded => self.check_ended,
             Reason::Loop => self.looped,
             Reason::Landing => self.landing,
+            Reason::Review => self.review,
         }
     }
 }
@@ -277,6 +280,7 @@ struct RawNotifications {
     #[serde(rename = "loop")]
     looped: Option<Spanned<String>>,
     landing: Option<Spanned<String>>,
+    review: Option<Spanned<String>>,
     sound: Option<String>,
 }
 
@@ -456,6 +460,7 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
                 value => notice(value, notifications.looped)?,
             },
             landing: notice(raw_notifications.landing, notifications.landing)?,
+            review: notice(raw_notifications.review, notifications.review)?,
             sound: raw_notifications.sound,
         };
     }

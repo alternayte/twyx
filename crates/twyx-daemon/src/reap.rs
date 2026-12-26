@@ -89,6 +89,26 @@ fn command_processes(
     targets
 }
 
+/// A process and its parents, up to the first process.
+pub(crate) fn lineage(pid: u32) -> Vec<u32> {
+    ancestors(&processes(), pid)
+}
+
+fn ancestors(processes: &[Process], pid: u32) -> Vec<u32> {
+    let mut found = vec![pid];
+    let mut at = pid;
+    while let Some(parent) = processes
+        .iter()
+        .find(|process| u32::try_from(process.pid) == Ok(at))
+        .and_then(|process| u32::try_from(process.parent).ok())
+        .filter(|parent| *parent > 1 && !found.contains(parent))
+    {
+        found.push(parent);
+        at = parent;
+    }
+    found
+}
+
 /// The processes the system lists: from `/proc` on Linux, else from `ps`.
 fn processes() -> Vec<Process> {
     if cfg!(target_os = "linux") {

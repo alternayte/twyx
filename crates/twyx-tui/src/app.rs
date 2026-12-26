@@ -752,6 +752,7 @@ fn run(
                 | FromDaemon::LandingMoved { .. }
                 | FromDaemon::Landed { .. }
                 | FromDaemon::ConfirmClose { .. }
+                | FromDaemon::ReviewerStarted { .. }
                 | FromDaemon::Bells { .. }) => apply!(workspaces.answer(&answer)),
                 // The form that asked heard them above.
                 FromDaemon::TaskItems { .. } | FromDaemon::TaskItem { .. } => {}
@@ -1251,11 +1252,15 @@ fn run(
                                     }
                                     Some(
                                         action @ (ReviewAction::Note { .. }
+                                        | ReviewAction::Reviewer
+                                        | ReviewAction::EditNote { .. }
                                         | ReviewAction::Commit
                                         | ReviewAction::Push
                                         | ReviewAction::PullRequest),
                                     ) => {
-                                        overlay = action.dialog(worktree).map(Overlay::Dialog);
+                                        overlay = action
+                                            .dialog(worktree, default_agent.as_deref())
+                                            .map(Overlay::Dialog);
                                     }
                                     Some(ReviewAction::SendNotes) => {
                                         let agents = follow

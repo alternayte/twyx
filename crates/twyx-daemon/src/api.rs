@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use twyx_protocol::api::{self, Event as ApiEvent, Line, Reply, Request};
 use twyx_protocol::client::{
-    ClientHello, FromDaemon, Launch, MAJOR, MINOR, PaneInfo, ServerHello, TaskItem, ToDaemon,
+    ClientHello, FromDaemon, Launch, MAJOR, MINOR, NoteDecision, PaneInfo, ServerHello, TaskItem,
+    ToDaemon,
 };
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 
@@ -118,6 +119,7 @@ fn session(
         }
     };
 
+    let mut origin = crate::origin::Origin::new(crate::peer::pid(&stream));
     let (out, from_daemon) = mpsc::channel::<FromDaemon>();
     let (input, inputs) = mpsc::channel::<Input>();
     if events
@@ -244,6 +246,7 @@ fn session(
                 }
                 Ok(Start::Send(messages, matcher)) => {
                     for message in messages {
+                        origin.before(client, &message, &session.events);
                         let _ = session
                             .events
                             .send(Event::ClientMessage { client, message });
@@ -969,11 +972,30 @@ impl Session {
             }
             "notes.add" => {
                 let asked: api::AddNote = params(value)?;
-                notes(ToDaemon::AddNote {
+                let add = ToDaemon::AddNote {
                     worktree: asked.worktree,
                     path: asked.path,
                     lines: asked.lines,
                     body: asked.body,
+                };
+                let runs_in = asked.pane.map(|pane| ToDaemon::RunsIn { pane });
+                notes_after(runs_in.into_iter().chain([add]).collect())
+            }
+            "notes.keep" | "notes.dismiss" => {
+                let asked: api::NoteRef = params(value)?;
+                notes(ToDaemon::DecideNote {
+                    note: asked.note,
+                    decision: match method {
+                        "notes.keep" => NoteDecision::Keep,
+                        _ => NoteDecision::Dismiss,
+                    },
+                })
+            }
+            "notes.edit" => {
+                let asked: api::EditNote = params(value)?;
+                notes(ToDaemon::DecideNote {
+                    note: asked.note,
+                    decision: NoteDecision::Edit(asked.body),
                 })
             }
             "notes.send" => {
@@ -1080,8 +1102,12 @@ fn review(request: ToDaemon) -> Start {
 }
 
 fn notes(request: ToDaemon) -> Start {
+    notes_after(vec![request])
+}
+
+fn notes_after(requests: Vec<ToDaemon>) -> Start {
     Start::Send(
-        vec![request],
+        requests,
         reply(|message| match message {
             FromDaemon::Notes { notes, .. } => Some(notes.clone()),
             _ => None,

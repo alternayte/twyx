@@ -7,8 +7,11 @@ use std::time::Instant;
 use twyx_core::diff::LineKind;
 use twyx_core::keys::{Chord, Key};
 use twyx_core::layout::LeafId;
+use twyx_core::text;
 
-use crate::client::{GitState, NoteInfo, Overview, PaneInfo, ReviewInfo, ToDaemon};
+use crate::client::{
+    GitState, NoteDecision, NoteInfo, NoteState, Overview, PaneInfo, ReviewInfo, ToDaemon,
+};
 use crate::dialog::{Dialog, Purpose};
 use crate::field::Field;
 
@@ -20,6 +23,8 @@ pub struct Cursor {
     /// Whether to show the other layout than the width chooses: two sides
     /// when the diff is wide enough, else one.
     pub flip: bool,
+    /// The proposed note chosen last.
+    pub note: Option<u64>,
 }
 
 /// What a key in a review leaf asks for.
@@ -33,6 +38,13 @@ pub enum Action {
     },
     /// Choose the agent pane that gets the open notes.
     SendNotes,
+    /// Ask for the agent that reviews the changes.
+    Reviewer,
+    /// Edit an agent's note, which keeps it.
+    EditNote {
+        note: u64,
+        body: String,
+    },
     /// Ask for a commit message.
     Commit,
     /// Ask before pushing the branch.
@@ -44,7 +56,7 @@ pub enum Action {
 impl Action {
     /// The question an action asks before it does anything; `None` for a
     /// request, and for sending notes, which needs the agent panes.
-    pub fn dialog(&self, worktree: u64) -> Option<Dialog> {
+    pub fn dialog(&self, worktree: u64, default_agent: Option<&str>) -> Option<Dialog> {
         Some(match self {
             Action::Send(_) | Action::SendNotes => return None,
             Action::Note { path, lines } => Dialog::Prompt {
@@ -55,6 +67,23 @@ impl Action {
                     path: path.clone(),
                     lines: *lines,
                 },
+            },
+            Action::Reviewer => Dialog::Form {
+                title: "review by an agent".to_owned(),
+                fields: vec![
+                    (
+                        "agent".to_owned(),
+                        default_agent.map_or_else(Field::new, Field::filled),
+                    ),
+                    ("line".to_owned(), Field::new()),
+                ],
+                at: 0,
+                purpose: Purpose::Reviewer { worktree },
+            },
+            Action::EditNote { note, body } => Dialog::Prompt {
+                title: "edit and keep the note".to_owned(),
+                text: Field::with(body.clone()),
+                purpose: Purpose::EditNote { note: *note },
             },
             Action::Commit => Dialog::Prompt {
                 title: "commit message".to_owned(),
@@ -121,9 +150,9 @@ pub fn notes_target<'a>(
     })
 }
 
-/// The keys of a focused review leaf, for its key line: two rows of key
+/// The keys of a focused review leaf, for its key line: rows of key
 /// and word.
-pub const KEYS: [&[(&str, &str)]; 2] = [
+pub const KEYS: [&[(&str, &str)]; 3] = [
     &[
         ("j k", "file"),
         ("n p", "hunk"),
@@ -143,7 +172,65 @@ pub const KEYS: [&[(&str, &str)]; 2] = [
         ("P", "push"),
         ("O", "pull request"),
     ],
+    &[
+        ("g", "review by an agent"),
+        ("] [", "proposed note"),
+        ("y", "keep"),
+        ("e", "edit"),
+        ("d", "dismiss"),
+    ],
 ];
+
+/// The proposed notes on a file, from its first line on.
+pub fn proposed<'a>(notes: &'a [NoteInfo], path: &str) -> Vec<&'a NoteInfo> {
+    let mut found: Vec<&NoteInfo> = notes
+        .iter()
+        .filter(|note| note.state == NoteState::Proposed && note.path == path)
+        .collect();
+    found.sort_by_key(|note| (note.lines, note.note));
+    found
+}
+
+/// The proposed notes on the files of a review.
+pub fn proposed_count(info: &ReviewInfo, notes: &[NoteInfo]) -> usize {
+    info.files
+        .iter()
+        .map(|file| proposed(notes, &file.path).len())
+        .sum()
+}
+
+/// The proposed note of a file that keep, edit and dismiss are about, which
+/// both clients show whole: the one chosen last, else the file's first.
+pub fn chosen<'a>(notes: &'a [NoteInfo], cursor: Cursor, path: &str) -> Option<&'a NoteInfo> {
+    let found = proposed(notes, path);
+    found
+        .iter()
+        .find(|note| Some(note.note) == cursor.note)
+        .or(found.first())
+        .copied()
+}
+
+/// A note as the user reads it: its lines, its author and state, and its
+/// text with nothing hidden.
+pub fn note_text(note: &NoteInfo) -> String {
+    let agent = note.agent.as_ref().map(|agent| agent.kind.as_str());
+    let state = match note.state {
+        NoteState::Open | NoteState::Dismissed => None,
+        NoteState::Sent => Some("sent"),
+        NoteState::Outdated => Some("outdated"),
+        NoteState::Proposed => Some("proposed"),
+    };
+    let words: Vec<&str> = agent.into_iter().chain(state).collect();
+    let words = match words.is_empty() {
+        true => String::new(),
+        false => format!(" ({})", words.join(", ")),
+    };
+    let lines = match note.lines {
+        (first, last) if first == last => first.to_string(),
+        (first, last) => format!("{first}-{last}"),
+    };
+    format!("✎ {lines}{words}: {}", text::honest(&note.body))
+}
 
 #[derive(Debug, Default)]
 pub struct Reviews {
@@ -254,6 +341,60 @@ impl Reviews {
                 });
             }
             (_, Some('S')) => return Some(Action::SendNotes),
+            (_, Some('g')) => return Some(Action::Reviewer),
+            (_, Some(key @ (']' | '['))) => {
+                let notes = self.notes.get(&worktree).map_or(&[][..], Vec::as_slice);
+                let mut found: Vec<(usize, &NoteInfo)> = files
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(index, file)| {
+                        proposed(notes, &file.path)
+                            .into_iter()
+                            .map(move |note| (index, note))
+                    })
+                    .collect();
+                let place = |(file, note): &(usize, &NoteInfo)| (*file, note.lines, note.note);
+                let at = files
+                    .get(cursor.file)
+                    .and_then(|file| chosen(notes, *cursor, &file.path))
+                    .map_or((cursor.file, (0, 0), 0), |note| place(&(cursor.file, note)));
+                // The first proposed note of a file is chosen before a key
+                // goes to it; then the key goes on from there.
+                if key == '[' {
+                    found.reverse();
+                }
+                let next = found.iter().find(|each| match key {
+                    '[' => place(each) < at,
+                    _ => place(each) > at,
+                });
+                let (file, note) = next.or(found.first()).copied()?;
+                cursor.file = file;
+                cursor.note = Some(note.note);
+                cursor.hunk = files[file].diff.as_ref().map_or(0, |diff| {
+                    diff.hunks
+                        .iter()
+                        .rposition(|hunk| hunk.new_start <= note.lines.0)
+                        .unwrap_or(0)
+                });
+            }
+            (_, Some(key @ ('y' | 'e' | 'd'))) => {
+                let notes = self.notes.get(&worktree)?;
+                let note = chosen(notes, *cursor, &files.get(cursor.file)?.path)?;
+                let decision = match key {
+                    'y' => NoteDecision::Keep,
+                    'd' => NoteDecision::Dismiss,
+                    _ => {
+                        return Some(Action::EditNote {
+                            note: note.note,
+                            body: note.body.clone(),
+                        });
+                    }
+                };
+                return Some(Action::Send(ToDaemon::DecideNote {
+                    note: note.note,
+                    decision,
+                }));
+            }
             (_, Some(key @ ('a' | 'u' | 'A' | 'U'))) => {
                 let file = files.get(cursor.file)?;
                 let hunk = file
@@ -438,6 +579,47 @@ mod tests {
             reviews.key(leaf, 3, key('r')),
             Some(Action::Send(ToDaemon::Review { worktree: 3 }))
         );
+    }
+
+    #[test]
+    fn the_keys_go_through_the_proposed_notes_and_decide_on_the_shown_one() {
+        let mut reviews = Reviews::default();
+        reviews.answer(info());
+        let note = |note, path: &str, line, state| NoteInfo {
+            note,
+            path: path.to_owned(),
+            lines: (line, line),
+            body: "why".to_owned(),
+            state,
+            agent: None,
+        };
+        reviews.notes.insert(
+            3,
+            vec![
+                note(1, "b.txt", 1, NoteState::Proposed),
+                note(2, "a.txt", 10, NoteState::Proposed),
+                note(3, "a.txt", 1, NoteState::Open),
+                note(4, "a.txt", 2, NoteState::Proposed),
+            ],
+        );
+        let leaf = LeafId(1);
+        let mut press = |ch| {
+            let action = reviews.key(leaf, 3, Chord::plain(Key::Char(ch)));
+            (action, reviews.cursor(leaf, 3))
+        };
+        let keep = |note| {
+            Some(Action::Send(ToDaemon::DecideNote {
+                note,
+                decision: NoteDecision::Keep,
+            }))
+        };
+        assert_eq!(press('y').0, keep(4), "the first one of the file shows");
+        let (_, at) = press(']');
+        assert_eq!((at.file, at.hunk, at.note), (0, 1, Some(2)));
+        assert_eq!(press('y').0, keep(2));
+        assert_eq!(press(']').1.note, Some(1), "on to the next file");
+        assert_eq!(press(']').1.note, Some(4), "and round again");
+        assert_eq!(press('[').1.note, Some(1));
     }
 
     #[test]

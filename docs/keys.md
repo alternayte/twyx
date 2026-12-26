@@ -429,7 +429,7 @@ Files dropped on a pane paste their paths into it, with a space after each, and 
 
 ## Review view
 
-These keys work while a review leaf has the focus. They are fixed. The view shows them on its last two rows.
+These keys work while a review leaf has the focus. They are fixed. The view shows them on its last three rows.
 
 | Key | Action |
 |---|---|
@@ -439,7 +439,7 @@ These keys work while a review leaf has the focus. They are fixed. The view show
 | `f` | mark the file reviewed |
 | `s` | one side or two sides |
 | `c` | add a note on the hunk |
-| `S` | send the open notes to an agent pane |
+| `S` | send your notes and the kept ones to an agent pane |
 | `r` | read the review again |
 | `a` `A` | stage the hunk, the file |
 | `u` `U` | unstage the hunk, the file |
@@ -448,6 +448,15 @@ These keys work while a review leaf has the focus. They are fixed. The view show
 | `C` | commit the staged changes; the hooks run in a new tab |
 | `P` | push the branch, after you confirm; the first push sets the upstream |
 | `O` | open a pull request with `gh` |
+| `g` | start an agent that reviews the changes |
+| `]` `[` | next and previous proposed note |
+| `y` | keep the proposed note |
+| `e` | edit the proposed note and keep it |
+| `d` | dismiss the proposed note |
+
+`g` asks for the agent kind and for a line to add to the prompt. The agent starts in a new tab of the worktree. Its findings show as proposed notes on the lines they are about, with the agent's name. The file list counts the proposed notes of each file. twyx sends a proposed note to no agent until you keep it. A finding that repeats one you decided on does not come back.
+
+When the agent ends its turn, the inbox gets one item with the number of findings. The prompt tells the agent to change no file. twyx does not enforce that, but the item says when the source changed during the review. `enter` on the item opens the review.
 
 ## Checks
 

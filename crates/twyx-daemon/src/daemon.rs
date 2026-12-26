@@ -60,6 +60,11 @@ pub(crate) enum Event {
     ClientGone {
         client: u64,
     },
+    /// The process behind a client, and its parents.
+    ClientOrigin {
+        client: u64,
+        lineage: Vec<u32>,
+    },
     Holder {
         pane: PaneId,
         message: FromHolder,
@@ -149,6 +154,10 @@ pub(crate) struct Client {
     pub minor: u16,
     /// When the client last rang the outer terminal's bell for a pane.
     pub rang: Option<std::time::Instant>,
+    /// The client's process and its parents, once a message needed them.
+    pub lineage: Vec<u32>,
+    /// The pane the client says it runs in.
+    pub runs_in: Option<PaneId>,
 }
 
 #[derive(Debug)]
@@ -207,6 +216,8 @@ pub struct Daemon {
     pub(crate) add_locks: BTreeMap<u64, std::sync::Arc<std::sync::Mutex<()>>>,
     /// Each worktree's review jobs, run one at a time in the order sent.
     pub(crate) review_queues: BTreeMap<u64, Sender<crate::review::Job>>,
+    /// The agents that review a worktree, by pane.
+    pub(crate) reviewers: BTreeMap<PaneId, crate::reviewers::Reviewer>,
     /// Pastes a holder has yet to answer, by id.
     pub(crate) injections: BTreeMap<u64, crate::inject::Pending>,
     pub(crate) next_injection: u64,
@@ -302,6 +313,7 @@ pub fn run(paths: Paths) -> Result<()> {
         last_notice: None,
         tasks: BTreeMap::new(),
         review_queues: BTreeMap::new(),
+        reviewers: BTreeMap::new(),
         injections: BTreeMap::new(),
         next_injection: 0,
         check_runs: BTreeMap::new(),
@@ -336,6 +348,7 @@ pub fn run(paths: Paths) -> Result<()> {
         Ok(panes) => daemon.resumes.shell_after = panes,
         Err(error) => eprintln!("twyx daemon: {error:#}"),
     }
+    daemon.restore_reviewers();
     daemon.adopt();
     daemon.restore_agents(agents);
     daemon.restore_checks();
@@ -352,6 +365,7 @@ pub fn run(paths: Paths) -> Result<()> {
     daemon.assign_ports();
     daemon.restore_landings();
     daemon.restore_loops();
+    daemon.resume_reviews();
     daemon.reconcile();
     daemon.revive_shells();
     daemon.name_panes();
@@ -703,6 +717,11 @@ impl Daemon {
                     self.client_message(client, message);
                 }
                 Event::ClientGone { client } => self.client_gone(client),
+                Event::ClientOrigin { client, lineage } => {
+                    if let Some(entry) = self.clients.get_mut(&client) {
+                        entry.lineage = lineage;
+                    }
+                }
                 Event::Holder { pane, message } => self.holder_message(pane, message),
                 Event::HolderGone { pane } => self.holder_gone(pane),
                 Event::Adopted {
@@ -803,6 +822,8 @@ impl Daemon {
                 copying: None,
                 minor: hello.minor,
                 rang: None,
+                lineage: Vec::new(),
+                runs_in: None,
             },
         );
         self.hello_bells(id);
@@ -889,6 +910,17 @@ impl Daemon {
                 lines,
                 body,
             } => self.add_note(id, worktree, path, lines, body),
+            ToDaemon::StartReviewer {
+                worktree,
+                agent,
+                line,
+            } => self.start_reviewer(id, worktree, agent, line),
+            ToDaemon::DecideNote { note, decision } => self.decide_note(id, note, &decision),
+            ToDaemon::RunsIn { pane } => {
+                if let Some(client) = self.clients.get_mut(&id) {
+                    client.runs_in = Some(PaneId::from_raw(pane));
+                }
+            }
             ToDaemon::SendNotes { worktree, pane } => {
                 self.send_notes(id, worktree, PaneId::from_raw(pane));
             }
@@ -993,7 +1025,11 @@ impl Daemon {
                 worktree,
                 path,
                 hunks,
-            } => self.review(id, worktree, Some(crate::review::Change::Mark(path, hunks))),
+            } => {
+                if !self.refuse_agent(id, "marking changes reviewed") {
+                    self.review(id, worktree, Some(crate::review::Change::Mark(path, hunks)));
+                }
+            }
             ToDaemon::NewTask {
                 workspace,
                 name,
@@ -1740,6 +1776,7 @@ impl Daemon {
         }
         self.broadcast_pane(pane);
         self.loop_exited(pane);
+        self.review_ends(pane);
     }
 
     /// Deletes the history of panes that no longer exist, such as one
@@ -2188,6 +2225,7 @@ fn serve_client(stream: UnixStream, events: Sender<Event>) {
     }
 
     let client = CLIENTS.fetch_add(1, Ordering::Relaxed);
+    let mut origin = crate::origin::Origin::new(peer::pid(&stream));
     // A client that stops reading is never waited on: its screens are
     // coalesced, and one that falls too far behind is shut down.
     let Ok((out, watch)) = crate::outgoing::spawn(stream, client, events.clone()) else {
@@ -2206,6 +2244,7 @@ fn serve_client(stream: UnixStream, events: Sender<Event>) {
     }
 
     while let Ok(Some(message)) = wire::read::<ToDaemon>(&mut reader) {
+        origin.before(client, &message, &events);
         if events
             .send(Event::ClientMessage { client, message })
             .is_err()

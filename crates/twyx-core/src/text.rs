@@ -93,6 +93,38 @@ pub fn honest(text: &str) -> String {
         .collect()
 }
 
+/// `text` in rows of at most `room` cells, broken at blanks where there are
+/// any. Only blanks at a row's end are left out.
+pub fn wrap(text: &str, room: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let mut row = String::new();
+        let mut used = 0;
+        for word in line.split_inclusive(' ') {
+            if used > 0 && used + width(word.trim_end()) > room {
+                rows.push(std::mem::take(&mut row));
+                used = 0;
+            }
+            for ch in word.chars() {
+                let ch = if ch == '\t' { ' ' } else { ch };
+                let cells = width(ch.encode_utf8(&mut [0; 4]));
+                // A blank past the last cell shows nothing.
+                if used + cells > room && ch == ' ' {
+                    continue;
+                }
+                if used + cells > room {
+                    rows.push(std::mem::take(&mut row));
+                    used = 0;
+                }
+                row.push(ch);
+                used += cells;
+            }
+        }
+        rows.push(row);
+    }
+    rows
+}
+
 /// Whether `text` holds a control character other than a line break or a
 /// tab. A repository command with one could show the user one thing and
 /// run another, so twyx refuses it.

@@ -26,6 +26,7 @@ impl Daemon {
             self.refuse(client, "not in a Git worktree".to_owned());
             return;
         };
+        self.review_seen(worktree);
         let workspace = match self.worktree_workspace(worktree) {
             Ok(workspace) => workspace,
             Err(error) => {
@@ -60,18 +61,28 @@ impl Daemon {
         self.show_leaf(client, workspace, leaf);
     }
 
+    /// What a job on a worktree's review needs: its path, its name and the
+    /// project's base branch.
+    pub(crate) fn review_place(
+        &self,
+        worktree: u64,
+    ) -> Option<(std::path::PathBuf, String, Option<String>)> {
+        let entry = self.worktrees.get(&worktree)?;
+        Some((
+            std::path::PathBuf::from(&entry.path),
+            entry.admin.clone(),
+            self.projects
+                .get(&entry.project)
+                .and_then(|project| project.base_branch.clone()),
+        ))
+    }
+
     /// Sends a worktree's review, after `change`.
     pub(crate) fn review(&mut self, client: u64, worktree: u64, change: Option<Change>) {
-        let Some(entry) = self.worktrees.get(&worktree) else {
+        let Some((path, name, base_branch)) = self.review_place(worktree) else {
             self.refuse(client, format!("no worktree {worktree}"));
             return;
         };
-        let path = std::path::PathBuf::from(&entry.path);
-        let name = entry.admin.clone();
-        let base_branch = self
-            .projects
-            .get(&entry.project)
-            .and_then(|project| project.base_branch.clone());
         let job: Job = Box::new(move || {
             let (failed, shipped) = match change {
                 Some(change) => apply(&path, &name, base_branch.as_deref(), worktree, change),

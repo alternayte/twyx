@@ -84,20 +84,22 @@ IDs come from earlier results: `open` and `overview` give workspace, project and
 | `loop.show` | `id` | `loop` and its `steps`: each prompt, report, source key and gate result |
 | `loop.stop` | `id`, `now` (bool: end the agent's process too) | `null` |
 | `loop.continue` | `id`, `answer` | `null`: the approved step, or a fresh step after a block or the cap |
-| `inbox.list` | | the inbox, newest first. An item about a landing has `pane` `null`, and `landing` with its `worktree` and `state` |
+| `inbox.list` | | the inbox, newest first. An item about a landing has `pane` `null`, and `landing` with its `worktree` and `state`. An item about the end of an agent's review has `review`, with its `worktree`, `agent`, `findings` (a count) and `changed` (the source changed during the review) |
 | `inbox.mark_unread` | `item` | `null` |
 | `inbox.dismiss` | `item` | `null` |
 | `review.status` | `worktree` | the base and each changed file, with its diff and index state |
 | `review.open` | `worktree` | `null`; the client that last had input shows the review |
-| `review.mark` | `worktree`, `path`, `hunks` (IDs; the whole file without them) | the review |
+| `review.mark` | `worktree`, `path`, `hunks` (IDs; the whole file without them) | the review; refused from an agent's pane |
 | `review.stage` | `worktree`, `path` (every change without it), `hunks`, `unstage` (bool) | the Git command and its output |
 | `review.stage_reviewed` | `worktree` | the Git command and its output |
 | `review.commit` | `worktree`, `message`, `wait` (bool) | the command, its pane and, with `wait`, its output and result |
 | `review.push` | `worktree`, `wait` (bool) | as `review.commit` |
 | `review.pull_request` | `worktree`, `title`, `body`, `wait` (bool) | as `review.commit`; the output has the URL |
-| `notes.list` | `worktree` | the review notes |
-| `notes.add` | `worktree`, `path`, `lines` (`[first, last]`), `body` | the review notes |
-| `notes.send` | `worktree`, `pane` | `pane`, `result`: pasted, or why it went to the clipboard |
+| `notes.list` | `worktree` | the review notes; `agent` is `null` for the user's own, and else the agent's `kind` and `session` |
+| `notes.add` | `worktree`, `path`, `lines` (`[first, last]`), `body`, `pane` (the pane the caller runs in; since minor 3) | the review notes. From an agent's pane, the note is that agent's and starts as `Proposed` |
+| `notes.keep`, `notes.dismiss` | `note`; since minor 3 | the review notes; refused from an agent's pane |
+| `notes.edit` | `note`, `body`; since minor 3 | the review notes: the note has the new text and is kept; refused from an agent's pane |
+| `notes.send` | `worktree`, `pane` | sends the user's notes and the kept ones; `pane`, `result`: pasted, or why it went to the clipboard |
 | `check.list` | `worktree` | the checks, each with its last run and `stale` |
 | `check.run` | `worktree`, `name`, `wait` (bool) | `pane`; with `wait`, the finished run |
 | `check.cancel` | `worktree`, `name` | `null` |

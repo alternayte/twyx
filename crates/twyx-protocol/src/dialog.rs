@@ -47,6 +47,14 @@ pub enum Purpose {
         path: String,
         lines: (u32, u32),
     },
+    /// The agent that reviews the worktree, and a line for its prompt.
+    Reviewer {
+        worktree: u64,
+    },
+    /// The new text of an agent's note, which keeps it.
+    EditNote {
+        note: u64,
+    },
     /// A commit message for the worktree's staged changes.
     Commit {
         worktree: u64,
@@ -144,6 +152,9 @@ impl Purpose {
             Purpose::PullRequest { .. } => Some(
                 "twyx watches the pull request. An agent kind in fix with starts a loop that fixes a failed CI run or a conflict and pushes, until it is ready or the cap.",
             ),
+            Purpose::Reviewer { .. } => Some(
+                "An agent of this kind reads the changes in a tab of its own and leaves its findings as proposed notes. The line goes at the end of its prompt.",
+            ),
             Purpose::FixUntilReady { .. } => Some(
                 "Each step is a fresh session with the failure, until the branch is ready to land or the cap. With a pull request, twyx pushes the branch after each step that passes the landing checks.",
             ),
@@ -154,7 +165,9 @@ impl Purpose {
     /// What enter does in a form.
     pub fn submit(&self) -> &'static str {
         match self {
-            Purpose::NewLoop { .. } | Purpose::FixUntilReady { .. } => "start",
+            Purpose::NewLoop { .. } | Purpose::FixUntilReady { .. } | Purpose::Reviewer { .. } => {
+                "start"
+            }
             _ => "create",
         }
     }

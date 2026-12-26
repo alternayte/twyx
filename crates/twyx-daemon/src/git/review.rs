@@ -33,6 +33,22 @@ pub(crate) struct State {
     pub reviewed: Vec<String>,
 }
 
+impl State {
+    /// Every path with changes since the base, reviewed or not.
+    pub fn changed(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self
+            .unreviewed
+            .iter()
+            .map(|diff| diff.path.clone())
+            .chain(self.too_large.iter().cloned())
+            .chain(self.reviewed.iter().cloned())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+}
+
 struct Files {
     dir: PathBuf,
     index: PathBuf,

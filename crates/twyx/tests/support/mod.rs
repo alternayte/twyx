@@ -360,6 +360,7 @@ impl Client {
             | FromDaemon::ConfirmClose { .. }
             | FromDaemon::PaneText { .. }
             | FromDaemon::TaskItems { .. }
+            | FromDaemon::ReviewerStarted { .. }
             | FromDaemon::TaskItem { .. }
             | FromDaemon::Synced { .. } => {}
         }

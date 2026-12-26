@@ -19,6 +19,8 @@ pub enum Reason {
     Loop,
     /// A worktree's landing needs the user.
     Landing,
+    /// An agent the user started as a reviewer is done.
+    Review,
 }
 
 impl Reason {
@@ -30,6 +32,7 @@ impl Reason {
             Reason::CheckEnded => "check-ended",
             Reason::Loop => "loop",
             Reason::Landing => "landing",
+            Reason::Review => "review",
         }
     }
 
@@ -41,6 +44,7 @@ impl Reason {
             Reason::CheckEnded,
             Reason::Loop,
             Reason::Landing,
+            Reason::Review,
         ]
         .into_iter()
         .find(|reason| reason.name() == name)

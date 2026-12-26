@@ -326,6 +326,12 @@ impl Workspaces {
                 body: text.clone(),
             });
         }
+        if let Purpose::EditNote { note } = purpose {
+            effect.requests.push(ToDaemon::DecideNote {
+                note,
+                decision: crate::client::NoteDecision::Edit(text.clone()),
+            });
+        }
         if let Purpose::RenameTab { tab } = purpose {
             effect.requests.push(ToDaemon::RenameTab {
                 tab,
@@ -454,7 +460,9 @@ impl Workspaces {
             | Purpose::NewTask { .. }
             | Purpose::NewLoop { .. }
             | Purpose::LoopAnswer { .. }
-            | Purpose::Note { .. } => {}
+            | Purpose::Note { .. }
+            | Purpose::EditNote { .. }
+            | Purpose::Reviewer { .. } => {}
         }
         effect
     }
@@ -465,6 +473,11 @@ impl Workspaces {
         match message {
             FromDaemon::Overview(overview) => self.overview = Some(overview.clone()),
             FromDaemon::Inbox(items) => self.inbox = items.clone(),
+            FromDaemon::ReviewerStarted { agent, .. } => {
+                self.message = Some(format!(
+                    "{agent} reviews in a tab of its own; its findings show here"
+                ));
+            }
             FromDaemon::Bells { panes } => self.bells = panes.iter().copied().collect(),
             FromDaemon::Delivered { result, .. } => {
                 self.message = Some(match result {
@@ -688,6 +701,9 @@ impl Workspaces {
                     .requests
                     .push(ToDaemon::ContinueLoop { id, answer: None });
             }
+            InboxKey::Review(worktree) => effect.requests.push(ToDaemon::OpenReview {
+                worktree: Some(worktree),
+            }),
             InboxKey::Landing(worktree) => effect.landing = Some(worktree),
             InboxKey::CleanUp(worktree) => {
                 effect.requests.push(ToDaemon::PlanRemoval { worktree });
@@ -745,6 +761,13 @@ impl Workspaces {
                 }
                 None => self.message = Some(CAP.to_owned()),
             }
+        }
+        if let Purpose::Reviewer { worktree } = purpose {
+            effect.requests.push(ToDaemon::StartReviewer {
+                worktree,
+                agent: field(0),
+                line: field(1),
+            });
         }
         if let Purpose::NewTask { workspace, item } = &purpose {
             let named: Vec<String> = field(2).split(',').map(str::to_owned).collect();
@@ -971,11 +994,11 @@ impl Workspaces {
                 }
                 (Some(_), _, _) => self.message = Some("the base has nothing to push".to_owned()),
                 (None, _, _) => {
-                    effect.dialog = crate::review::Action::Push.dialog(worktree);
+                    effect.dialog = crate::review::Action::Push.dialog(worktree, None);
                 }
             },
             LandingKey::OpenPull => {
-                effect.dialog = crate::review::Action::PullRequest.dialog(worktree);
+                effect.dialog = crate::review::Action::PullRequest.dialog(worktree, None);
             }
             LandingKey::CleanUp => effect.requests.push(ToDaemon::PlanRemoval { worktree }),
         }

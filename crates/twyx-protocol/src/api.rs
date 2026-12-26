@@ -452,6 +452,25 @@ pub struct AddNote {
     /// First and last line in the working file, from 1.
     pub lines: (u32, u32),
     pub body: String,
+    /// The pane the caller runs in. A note from an agent's pane is that
+    /// agent's.
+    #[serde(default)]
+    pub pane: Option<u64>,
+}
+
+/// `notes.keep` and `notes.dismiss`: decides on an agent's proposed note.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoteRef {
+    pub note: u64,
+}
+
+/// `notes.edit`: keeps an agent's proposed note with another text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditNote {
+    pub note: u64,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

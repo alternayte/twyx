@@ -181,6 +181,7 @@ impl Overlay {
                 key @ (InboxKey::Continue(_)
                 | InboxKey::Answer(_)
                 | InboxKey::Landing(_)
+                | InboxKey::Review(_)
                 | InboxKey::CleanUp(_)) => Outcome::Loop(key),
             },
             Overlay::Find(finder) => match finder.key(chord) {
@@ -446,7 +447,7 @@ impl Overlay {
             Overlay::Dialog(Dialog::Prompt { title, text, .. }) => Palette {
                 pen: scene.pen,
                 title,
-                query: Query::Field(text),
+                query: Query::Field(&text.line()),
                 entries: &[],
                 selected: 0,
             }

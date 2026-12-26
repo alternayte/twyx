@@ -11,8 +11,10 @@ use twyx_core::diff::{FileDiff, LineKind};
 use twyx_core::keys::{Chord, Key};
 use twyx_core::layout::LeafId;
 use twyx_core::theme::DESKTOP;
-use twyx_protocol::client::{IndexState, NoteInfo, NoteState, ReviewInfo, Reviewed, ToDaemon};
-use twyx_protocol::review::{Cursor, KEYS, SideLine, SideRow, sides};
+use twyx_protocol::client::{IndexState, NoteInfo, ReviewInfo, Reviewed, ToDaemon};
+use twyx_protocol::review::{
+    Cursor, KEYS, SideLine, SideRow, chosen, note_text, proposed, proposed_count, sides,
+};
 
 use super::Terminal;
 use crate::highlight::Tokens;
@@ -132,8 +134,12 @@ impl Terminal {
         if let Some(error) = &info.error {
             head = head.child(div().child(error.clone()));
         }
+        let waiting = match proposed_count(&info, &notes) {
+            0 => String::new(),
+            count => format!(" · {count} proposed"),
+        };
         let root = root.child(head.child(caption(format!(
-            "base {base} · {branch} · {open} to review · {} reviewed",
+            "base {base} · {branch} · {open} to review · {} reviewed{waiting}",
             info.files.len() - open
         ))));
         if info.files.is_empty() {
@@ -149,7 +155,7 @@ impl Terminal {
         let mut body = div().flex_1().min_h(px(0.0)).flex().flex_row();
         if shown.cols >= LIST_WIDTH {
             let width = self.metrics.cell_width * f32::from((shown.cols / 3).clamp(20, 40));
-            body = body.child(self.review_files(&info, selected, shown, width, tones, cx));
+            body = body.child(self.review_files(&info, &notes, selected, shown, width, tones, cx));
         }
         let diff_cols = if shown.cols >= LIST_WIDTH {
             shown.cols - (shown.cols / 3).clamp(20, 40)
@@ -167,9 +173,11 @@ impl Terminal {
 
     /// The changed files: review state, staged state and path, the chosen
     /// one on a tinted bar.
+    #[allow(clippy::too_many_arguments)]
     fn review_files(
         &self,
         info: &ReviewInfo,
+        notes: &[NoteInfo],
         selected: usize,
         shown: ReviewLeaf,
         width: Pixels,
@@ -260,6 +268,16 @@ impl Terminal {
                             .text_color(colour)
                             .when(chosen, |path| path.font_weight(FontWeight::SEMIBOLD))
                             .child(file.path.clone()),
+                    )
+                    .children(
+                        Some(proposed(notes, &file.path).len())
+                            .filter(|count| *count > 0)
+                            .map(|count| {
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(DESKTOP.size.caption))
+                                    .child(format!("✎{count}"))
+                            }),
                     ),
             );
         }
@@ -348,12 +366,14 @@ impl Terminal {
                         .child(format!("{reviewed} of {} files reviewed", info.files.len())),
                 ),
         );
-        for note in notes.iter().filter(|note| note.path == file.path) {
-            let state = match note.state {
-                NoteState::Open => "",
-                NoteState::Sent => " (sent)",
-                NoteState::Outdated => " (outdated)",
-            };
+        // The proposed note that a key decides on shows whole, first.
+        let first = chosen(notes, cursor, &file.path);
+        let rest = notes.iter().filter(|note| {
+            note.path == file.path && Some(note.note) != first.map(|first| first.note)
+        });
+        for note in first.into_iter().chain(rest) {
+            let whole = first.is_some_and(|first| first.note == note.note);
+            let text = note_text(note);
             column = column.child(
                 div()
                     .flex_shrink_0()
@@ -362,10 +382,12 @@ impl Terminal {
                     .border_b(px(DESKTOP.rule))
                     .border_color(tones.rule)
                     .text_size(px(DESKTOP.size.caption))
-                    .child(format!(
-                        "✎ lines {}-{}{state}: {}",
-                        note.lines.0, note.lines.1, note.body
-                    )),
+                    .when(whole, |row| row.bg(tones.selection))
+                    .when(!whole, |row| row.truncate().text_color(tones.graphite))
+                    .child(match whole {
+                        true => text,
+                        false => text.replace('\n', " "),
+                    }),
             );
         }
         let message = |text: &str| {

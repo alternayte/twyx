@@ -388,6 +388,7 @@ impl Daemon {
         self.resumes.forget(pane);
         self.reads_pane_gone(pane, true);
         self.loop_pane_gone(pane);
+        self.reviewers.remove(&pane);
         let _ = std::fs::remove_dir_all(self.paths.pane_history(pane));
         let entry = self.panes.remove(&pane);
         // A holder that has not answered yet is told to end when it does.

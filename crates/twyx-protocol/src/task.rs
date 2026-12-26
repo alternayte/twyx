@@ -133,7 +133,7 @@ impl TaskForm {
 
     /// The prompt in rows of the room, all of it.
     fn prompt_rows(&self) -> Vec<String> {
-        wrap(self.text(PROMPT), self.room.0)
+        text::wrap(self.text(PROMPT), self.room.0)
     }
 
     /// Whether the prompt shows under the fields: one line shows in its own.
@@ -465,38 +465,6 @@ impl TaskForm {
             _ => false,
         }
     }
-}
-
-/// `text` in rows of at most `room` cells, broken at blanks where there are
-/// any. Only blanks at a row's end are left out.
-fn wrap(text: &str, room: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let mut row = String::new();
-        let mut used = 0;
-        for word in line.split_inclusive(' ') {
-            if used > 0 && used + text::width(word.trim_end()) > room {
-                rows.push(std::mem::take(&mut row));
-                used = 0;
-            }
-            for ch in word.chars() {
-                let ch = if ch == '\t' { ' ' } else { ch };
-                let cells = text::width(ch.encode_utf8(&mut [0; 4]));
-                // A blank past the last cell shows nothing.
-                if used + cells > room && ch == ' ' {
-                    continue;
-                }
-                if used + cells > room {
-                    rows.push(std::mem::take(&mut row));
-                    used = 0;
-                }
-                row.push(ch);
-                used += cells;
-            }
-        }
-        rows.push(row);
-    }
-    rows
 }
 
 #[cfg(test)]

@@ -124,6 +124,8 @@ A check from the repository's `.twyx/checks.toml` runs only after the user trust
 
 - `twyx review status` lists the changed files since the base, with review and index state.
 - `twyx review stage <path>`, `twyx review unstage <path>` and `twyx review commit -m "message"` stage and commit. Commit hooks run in a pane.
+- `twyx review note add <path> --lines 10-14 --text "..."` leaves a finding on lines of a changed file. From your pane it is your finding. The user keeps, edits or dismisses it.
+- `twyx review note list` lists the notes with their author and state. You cannot keep a note or mark a change reviewed: only the user does.
 - `twyx review push` and `twyx review pr --title "..."` push and open a pull request. Do these only when the user asks.
 
 ## Set a repository up
