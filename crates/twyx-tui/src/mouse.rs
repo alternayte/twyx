@@ -280,8 +280,9 @@ impl Mouse {
             if !actions.is_empty() {
                 return actions;
             }
-        } else if let Some((leaf, side)) =
-            tab_area(scene).and_then(|area| rule_at(&placed, area, col, row))
+        } else if let Some((leaf, side)) = tab_area(scene)
+            .filter(|_| !scene.one_pane)
+            .and_then(|area| rule_at(&placed, area, col, row))
         {
             self.drag = Some(Drag::Rule {
                 leaf,
@@ -953,6 +954,7 @@ mod tests {
                 overview: None,
                 machine: None,
                 away: false,
+                one_pane: false,
                 elsewhere: Vec::new(),
                 inbox: &[],
                 bells: &std::collections::BTreeSet::new(),
@@ -1531,6 +1533,7 @@ mod tests {
                 overview: None,
                 machine: None,
                 away: false,
+                one_pane: false,
                 elsewhere: Vec::new(),
                 inbox: &[],
                 reviews: &Reviews::default(),

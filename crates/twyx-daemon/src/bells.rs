@@ -98,26 +98,10 @@ impl Daemon {
     /// never for a pane in view in a focused client, and not sooner than
     /// the notification gaps allow.
     fn pane_notice(&mut self, pane: PaneId, title: &str, body: &str) {
-        if self.in_view().contains(&pane) {
+        if self.in_view().contains(&pane) || self.too_soon(Some(pane)) {
             return;
         }
-        let now = Instant::now();
-        if self
-            .notified
-            .get(&pane)
-            .is_some_and(|last| now.duration_since(*last) < tuning::NOTIFY_PANE_GAP)
-            || self
-                .last_notice
-                .is_some_and(|last| now.duration_since(last) < tuning::NOTIFY_GAP)
-        {
-            return;
-        }
-        let Some(client) = self
-            .clients
-            .values()
-            .filter(|client| client.attended())
-            .max_by_key(|client| (client.focused, client.used))
-        else {
+        let Some(client) = self.notice_client() else {
             return;
         };
         let Some(entry) = self.panes.get(&pane) else {
@@ -142,8 +126,7 @@ impl Daemon {
                 pane: Some(pane.raw()),
             },
         );
-        self.notified.insert(pane, now);
-        self.last_notice = Some(now);
+        self.noticed(Some(pane));
     }
 
     /// Drops the marks of panes that came into view or are gone, and sends

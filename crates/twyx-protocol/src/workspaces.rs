@@ -66,6 +66,10 @@ pub struct Workspaces {
     pub wanted: Option<(String, String)>,
     pub(crate) sidebar_shown: bool,
     pub(crate) focused: bool,
+    /// When the user last gave the client input, and when the daemons were
+    /// last told so.
+    pub(crate) touched: Option<std::time::Instant>,
+    pub(crate) touch_told: Option<std::time::Instant>,
     /// The inbox of every machine, newest first.
     pub inbox: Vec<InboxItem>,
     /// The panes that rang their bell unseen, as the daemon last sent them.
@@ -105,6 +109,8 @@ impl Workspaces {
             docked,
             fits,
             focused: true,
+            touched: None,
+            touch_told: None,
             home: Known::here(),
             ..Self::default()
         }

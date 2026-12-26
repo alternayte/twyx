@@ -21,7 +21,7 @@ use crate::input::InputEvent;
 pub const MAJOR: u16 = 4;
 /// New messages and new last variants need a new minor, which goes on
 /// counting when the major changes.
-pub const MINOR: u16 = 27;
+pub const MINOR: u16 = 28;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -1325,6 +1325,18 @@ pub enum ToDaemon {
         rows: u16,
         workspace: Option<u64>,
     },
+    /// As `Resize`, from a client too narrow for two panes: the pane with
+    /// its focus gets the whole area, and the others keep their sizes, until
+    /// the next `Resize`. Since minor 28.
+    OnePane {
+        cols: u16,
+        rows: u16,
+    },
+    /// The user gave the client input this long ago, there or on another
+    /// machine. Since minor 28.
+    Present {
+        ago_ms: u64,
+    },
 }
 
 /// What a `Close` closes. Since minor 21.
@@ -1710,6 +1722,10 @@ pub const BELL_MINOR: u16 = 21;
 /// The first minor whose daemon can rest a client that looks at another
 /// machine.
 pub const MACHINES_MINOR: u16 = 27;
+
+/// The first minor whose daemon sizes one pane for a narrow client, and
+/// hears that a user is there.
+pub const AWAY_MINOR: u16 = 28;
 
 /// The request a keymap command makes of the daemon, for a client whose
 /// focused pane is `focused`, of a daemon that speaks client protocol

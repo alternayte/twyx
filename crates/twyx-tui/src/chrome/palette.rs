@@ -9,9 +9,9 @@ use twyx_core::text::{cut_path, width};
 use twyx_core::theme::{Face, RULES, SPACE};
 use twyx_protocol::field::Field;
 
-use super::Pen;
 use super::bars::put;
 use super::frames::{Frame, Frames};
+use super::{Drawn, Pen, Tap, hint_taps, sheet_width};
 
 #[derive(Debug, Clone)]
 pub struct Entry<'a> {
@@ -46,24 +46,22 @@ pub struct Palette<'a> {
 /// The widest the palette grows, in cells.
 const WIDTH: u16 = 72;
 
-fn sheet_width(area: Rect) -> u16 {
-    area.width.saturating_sub(4).min(WIDTH)
-}
-
 impl Palette<'_> {
     /// The cells the query line has on a sheet in `area`, after its marker.
     pub fn line(area: Rect) -> usize {
-        usize::from(sheet_width(area).saturating_sub(2 + 2 * SPACE.pad + 2))
+        usize::from(sheet_width(area, WIDTH).saturating_sub(2 + 2 * SPACE.pad + 2))
     }
 
     /// Where the palette sits in `area`: centred, a third of the way down.
     pub fn place(&self, area: Rect) -> Rect {
-        let width = sheet_width(area);
+        let width = sheet_width(area, WIDTH);
         // The query line alone needs no rule under it.
         let height = if self.entries.is_empty() {
             3
         } else {
-            self.entries.len() as u16 + 4
+            u16::try_from(self.entries.len())
+                .unwrap_or(u16::MAX)
+                .saturating_add(4)
         }
         .min(area.height.saturating_sub(2));
         Rect {
@@ -82,11 +80,13 @@ impl Widget for Palette<'_> {
 }
 
 impl Palette<'_> {
-    /// Draws the palette, and says where the cursor of its text field is.
-    pub fn draw(self, area: Rect, buf: &mut Buffer) -> Option<Position> {
+    /// Draws the palette, its entries scrolled so that the selected one is
+    /// in view.
+    pub fn draw(self, area: Rect, buf: &mut Buffer) -> Drawn {
         let outer = self.place(area);
+        let mut drawn = Drawn::default();
         if outer.width < 8 || outer.height < 3 {
-            return None;
+            return drawn;
         }
         let pen = self.pen;
         let kind = pen.theme.type_;
@@ -102,6 +102,7 @@ impl Palette<'_> {
                 outer,
                 title: self.title,
                 badge: "",
+                open: false,
             }],
             focused: Some(0),
         }
@@ -111,8 +112,9 @@ impl Palette<'_> {
         let right = outer.right() - 1 - SPACE.pad;
         let y = outer.y + 1;
         let x = put(buf, left, y, right, "› ", pen.accent());
-        let cursor = match self.query {
+        drawn.cursor = match self.query {
             Query::Hint(text) => {
+                drawn.taps = hint_taps(text, Position::new(x, y));
                 put(buf, x, y, right, text, pen.face(kind.label));
                 None
             }
@@ -127,7 +129,7 @@ impl Palette<'_> {
         };
 
         if self.entries.is_empty() || outer.height < 4 {
-            return cursor;
+            return drawn;
         }
         let rule = outer.y + 2;
         buf[(outer.x, rule)]
@@ -143,8 +145,19 @@ impl Palette<'_> {
         }
 
         let rows = usize::from(outer.height.saturating_sub(4));
-        for (number, entry) in self.entries.iter().take(rows).enumerate() {
-            let y = outer.y + 3 + number as u16;
+        let skip = (self.selected + 1).saturating_sub(rows.max(1));
+        for (line, (number, entry)) in self
+            .entries
+            .iter()
+            .enumerate()
+            .skip(skip)
+            .take(rows)
+            .enumerate()
+        {
+            let y = outer.y + 3 + line as u16;
+            drawn
+                .taps
+                .push((Rect::new(outer.x, y, outer.width, 1), Tap::Row(number)));
             let selected = number == self.selected;
             let marker = if selected { "› " } else { "  " };
             let mut x = put(buf, left, y, right, marker, pen.accent());
@@ -177,7 +190,7 @@ impl Palette<'_> {
                 );
             }
         }
-        cursor
+        drawn
     }
 }
 

@@ -28,6 +28,10 @@ With a [`[[machine]]`](config.md#machine) in the config, the sidebar has a group
 
 `ctrl-g b` opens and closes the sidebar beside the panes. Until you press it, the TUI's sidebar opens by itself when an agent session runs and the terminal has at least 140 columns. It closes when the terminal gets narrower, and stays when the agents end. After you press it, twyx keeps your choice for every later TUI.
 
+A terminal with fewer than 60 columns, such as an SSH app on a phone, shows one pane at a time over the full width. The tab bar shows which one, as `2/3`. `ctrl-g h`, `j`, `k`, `l` and `ctrl-g ;` go to another pane, as they do on a wide terminal. The layout of the tab does not change, and the panes that are not in view keep their sizes. Lists, dialogs, the landing view and the sidebar take the full width too. `ctrl-g b` shows the sidebar over the pane until you choose a row.
+
+A click, or a tap on a phone, on a row of a list does what `enter` does on it. A click on a key that a list or a dialog names presses that key.
+
 These are all the keys twyx can take from a pane: the prefix, the keys below once the prefix has opened a mode, the keys you bind in `[keys.normal]`, and the desktop shortcuts.
 
 A key twyx takes is twyx's until you let it go. Its release never reaches the pane, and a key held in a sticky mode, such as `h` in resize mode or `j` in copy mode, repeats. Holding the prefix, or a key that ran a command and left the mode, does nothing more once the key repeats, with one exception: most terminals send the first repeat after a pause, as a second press, so that one still counts. Holding the prefix therefore sends it to the pane once, as pressing it twice does, and leaves command mode open.

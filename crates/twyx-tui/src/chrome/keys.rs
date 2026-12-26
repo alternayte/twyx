@@ -7,9 +7,9 @@ use ratatui::widgets::Widget;
 use twyx_core::keys::SheetSection;
 use twyx_core::theme::{SPACE, Tone};
 
-use super::Pen;
 use super::bars::put;
 use super::frames::{Frame, Frames};
+use super::{Pen, sheet_width};
 
 #[derive(Debug)]
 pub struct KeySheet<'a> {
@@ -36,7 +36,7 @@ impl<'a> KeySheet<'a> {
     /// The sheet's rectangle in `area`, its columns, and how many rows of
     /// them show at once.
     fn layout(&self, area: Rect) -> (Rect, Vec<Vec<Line<'a>>>, usize) {
-        let width = area.width.saturating_sub(4).min(WIDTH);
+        let width = sheet_width(area, WIDTH);
         let inner = width.saturating_sub(2 + 2 * SPACE.pad);
         let count = ((inner + SPACE.gap * 2) / (COLUMN + SPACE.gap * 2)).clamp(1, 3);
         let sections = self.sections;
@@ -108,6 +108,7 @@ impl Widget for KeySheet<'_> {
                 outer,
                 title: "keys",
                 badge: "",
+                open: false,
             }],
             focused: Some(0),
         }

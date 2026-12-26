@@ -60,6 +60,7 @@ twyx has two clients: the TUI and the desktop app. Both attach to the same daemo
 | Notifications | full: OSC 9 or OSC 777 and the bell | full: OS notification and sound |
 | A pane's own bell | full: rings the terminal's bell and marks the tab and the sidebar | full: rings the system's bell, and marks the same; on Wayland it rings only where the compositor has a system bell |
 | Following light and dark | full: mode 2031, else on focus | full: the system appearance |
+| Command for an inbox item while you are away | full: the daemon runs it | full: the daemon runs it |
 | Unread count on the Dock icon | none: a terminal has no Dock icon | full on macOS |
 | Resume agent sessions | full | full |
 | Agent integrations offer | full | full |
@@ -100,5 +101,6 @@ twyx has two clients: the TUI and the desktop app. Both attach to the same daemo
 | Config reload | full | full |
 | Motion: travelling focus, tab and selection marks, mark cross-fade | none: the TUI stays still | full |
 | Reduced motion | not needed | full |
+| One pane at a time on a narrow screen | full: below 60 columns | none: the window has a smallest size |
 | Other machines over SSH in one client: sidebar groups, one inbox, reconnect | full | full |
 | Runs in an SSH session | full | none: add the machine to the desktop app |

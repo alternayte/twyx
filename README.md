@@ -82,6 +82,7 @@ twyx knows Claude Code, Codex, Cursor CLI, OpenCode and Pi. Claude Code, Codex a
 - Each worktree has ten ports of its own. `TWYX_PORT` holds the first, so [the servers of parallel tasks do not clash](docs/config.md#ports).
 - `ctrl-g i` opens the inbox: the agents that need you, finished turns, failed panes and check results. `twyx inbox` lists it.
 - twyx notifies you through your terminal when an agent needs you, except for a pane you can see.
+- While you are away, twyx can run a command of yours for each inbox item, such as one that sends a push message to your phone. See [docs/config.md](docs/config.md#while-you-are-away).
 - An agent that a pane's agent starts as a tool, such as `claude -p` or `codex exec`, reports nothing for the pane: the pane keeps its own agent's state and session.
 
 ![The inbox over a workspace: a failed check, a passed check, an agent that needs approval and an idle agent](docs/images/inbox.png)

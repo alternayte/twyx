@@ -92,6 +92,8 @@ Each kind of inbox item can be `off` (no inbox item), `inbox` (an inbox item onl
 | `landing` | `off`, `inbox`, `notify`, `sound` | `notify` |
 | `review` | `off`, `inbox`, `notify`, `sound` | `notify` |
 | `sound` | a path to a sound file for the desktop client | its own sound |
+| `command` | a shell command that runs while you are away, see below | none |
+| `away-after` | minutes without input after which you are away | `5` |
 
 No notification fires for a pane you can see in a focused client. When several clients are attached, the focused one notifies; when none is focused, the one you used last does. The TUI sends OSC 9 to Ghostty, iTerm2, WezTerm and kitty, and OSC 777 to foot and urxvt. Inside tmux it wraps OSC 9 in tmux's passthrough, which reaches your terminal only with `set -g allow-passthrough on`. With `sound`, the TUI also rings the bell.
 
@@ -99,6 +101,33 @@ No notification fires for a pane you can see in a focused client. When several c
 [notifications]
 turn-finished = "inbox"
 ```
+
+### While you are away
+
+`command` tells you about an inbox item when nobody is at a client, for example through a push service on your phone. It is off until you set it.
+
+```toml
+[notifications]
+command = 'curl -fsS -d "$TWYX_ITEM_PROJECT: $TWYX_ITEM_KIND" ntfy.sh/your-topic'
+away-after = 5
+```
+
+The daemon runs the command with `sh` when no client is attached, or when no client had a key, a click or a paste for `away-after` minutes. A client that is open and shows the pane does not stop it. With `away-after = 0` it runs each time. It runs for the kinds that are `notify` or `sound`, at most once a second, and at most once in 5 seconds for one pane.
+
+The command gets the item in its environment. A variable with nothing to say is empty.
+
+| Variable | Value |
+|---|---|
+| `TWYX_ITEM_KIND` | the kind, as in the table above: `needs-approval`, `turn-finished`, `failed`, `check-ended`, `loop`, `landing` or `review` |
+| `TWYX_ITEM_PROJECT` | the project, or the workspace when there is no project |
+| `TWYX_ITEM_WORKTREE` | the worktree |
+| `TWYX_ITEM_AGENT` | the kind of the agent, such as `claude` |
+| `TWYX_ITEM_MESSAGE` | what the agent, the check, the loop or the landing says |
+
+- `TWYX_ITEM_MESSAGE` is text from the pane. It can hold private text. Anyone who knows the name of a topic on a public push service can read the topic, so the example does not send the message.
+- Keep the variables in double quotes. twyx never puts their text into the command.
+- A command that fails, or runs for more than 30 seconds, stops. The status bar and the daemon's log say so.
+- Each [machine](#machine) runs the command of its own config, so it works while your own computer is off.
 
 ## `[bell]`
 

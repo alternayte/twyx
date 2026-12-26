@@ -485,6 +485,8 @@ impl Terminal {
 
     /// Connects to every machine, and takes what they bring from here on.
     fn start(&mut self, cx: &mut Context<Self>) {
+        // Who starts the app is there; each daemon hears it as it answers.
+        self.shared().workspaces.touched(0);
         self.connect(cx);
         if let Ok(paths) = Paths::discover() {
             let (tell, news) = channel();
@@ -1018,6 +1020,17 @@ impl Terminal {
     /// Sends an event to the focused pane.
     fn send(&self, event: InputEvent) {
         self.request(ToDaemon::Input(event));
+    }
+
+    /// The user is at the window: no daemon takes them for gone.
+    fn touched(&self) {
+        let Some(minor) = self.daemon.as_ref().map(|daemon| daemon.hello.minor) else {
+            return;
+        };
+        let present = self.shared().workspaces.touched(minor);
+        if let Some(present) = present {
+            self.request(present);
+        }
     }
 
     /// Whether a sheet, a list or a dialog is open over the panes.
@@ -2823,6 +2836,7 @@ impl Render for Terminal {
                         }),
                     )
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                        this.touched();
                         if !this.covered() {
                             this.on_scroll(event, cx);
                         }
@@ -2892,6 +2906,8 @@ impl Render for Terminal {
             .font_family(self.family)
             .text_size(px(DESKTOP.size.body))
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, _, _, _| this.touched()))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.touched()))
             .on_key_down(cx.listener(Self::on_key));
         match sidebar {
             Some(sidebar) if docked => root = root.child(sidebar).child(main),

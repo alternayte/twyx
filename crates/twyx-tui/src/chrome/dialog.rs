@@ -4,13 +4,14 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::Widget;
+use twyx_core::text::width;
 use twyx_core::theme::{SPACE, Tone};
 use twyx_protocol::field::Field;
 
-use super::Pen;
 use super::bars::put;
 use super::frames::{Frame, Frames};
 use super::palette::draw_field;
+use super::{Drawn, Pen, Tap, sheet_width};
 
 #[derive(Debug)]
 pub struct Dialog<'a> {
@@ -82,6 +83,28 @@ fn wrap(line: &str, room: usize) -> Vec<String> {
     rows
 }
 
+/// The keys in rows of at most `room` cells, each key with its word.
+fn key_rows(mut keys: &[(String, String)], room: usize) -> Vec<&[(String, String)]> {
+    let mut rows = Vec::new();
+    while !keys.is_empty() {
+        let mut taken = 0;
+        let fit = keys
+            .iter()
+            .take_while(|(key, word)| {
+                taken += width(key) + 1 + width(word);
+                let fits = taken <= room;
+                taken += 3;
+                fits
+            })
+            .count()
+            .max(1);
+        let (row, rest) = keys.split_at(fit);
+        rows.push(row);
+        keys = rest;
+    }
+    rows
+}
+
 impl Widget for Dialog<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         self.draw(area, buf);
@@ -91,13 +114,14 @@ impl Widget for Dialog<'_> {
 impl Dialog<'_> {
     /// The cells a line of a dialog has on this screen.
     pub fn room(area: Rect) -> usize {
-        let width = area.width.saturating_sub(4).min(WIDTH);
+        let width = sheet_width(area, WIDTH);
         usize::from(width.saturating_sub(2 + 2 * SPACE.pad)).max(1)
     }
 
-    /// Draws the dialog, and says where the cursor of its text field is.
-    pub fn draw(self, area: Rect, buf: &mut Buffer) -> Option<Position> {
-        let width = area.width.saturating_sub(4).min(WIDTH);
+    /// Draws the dialog.
+    pub fn draw(self, area: Rect, buf: &mut Buffer) -> Drawn {
+        let mut drawn = Drawn::default();
+        let width = sheet_width(area, WIDTH);
         let room = Self::room(area);
         let field_line = self.field.map(|field| field.line);
         // Each row with its line's number; the field's line keeps to one.
@@ -114,10 +138,12 @@ impl Dialog<'_> {
                 rows.into_iter().map(move |row| (number, row))
             })
             .collect();
-        // Rows, one blank, the keys, and the two rules.
-        let height = (rows.len() as u16 + 4).min(area.height.saturating_sub(2));
-        if width < 12 || height < 4 {
-            return None;
+        let keys = key_rows(self.keys, room);
+        // One blank, the keys, and the two rules.
+        let taken = 3 + keys.len().max(1) as u16;
+        let height = (rows.len() as u16 + taken).min(area.height.saturating_sub(2));
+        if width < 12 || height < taken {
+            return drawn;
         }
         let outer = Rect {
             x: area.x + (area.width - width) / 2,
@@ -139,13 +165,14 @@ impl Dialog<'_> {
                 outer,
                 title: self.title,
                 badge: "",
+                open: false,
             }],
             focused: Some(0),
         }
         .render(outer, buf);
         let left = outer.x + 1 + SPACE.pad;
         let right = outer.right() - 1 - SPACE.pad;
-        let fits = usize::from(height - 4);
+        let fits = usize::from(height - taken);
         let shown = rows.len().min(fits);
         // A small screen shows the rows around the field being typed in.
         let skip = rows
@@ -186,22 +213,31 @@ impl Dialog<'_> {
                 pen.face(kind.caption),
             );
         }
-        let y = outer.bottom() - 2;
-        let mut x = left;
-        for (key, word) in self.keys {
-            x = put(buf, x, y, right, key, pen.face(kind.key));
-            x = put(buf, x, y, right, " ", pen.paper());
-            x = put(
-                buf,
-                x,
-                y,
-                right,
-                word,
-                pen.fg(Tone::Rgb(pen.theme.graphite)),
-            );
-            x = put(buf, x, y, right, "   ", pen.paper());
+        for (number, row) in keys.iter().enumerate() {
+            let y = outer.bottom() - 1 - (keys.len() - number) as u16;
+            let mut x = left;
+            for (key, word) in *row {
+                let start = x;
+                x = put(buf, x, y, right, key, pen.face(kind.key));
+                x = put(buf, x, y, right, " ", pen.paper());
+                x = put(
+                    buf,
+                    x,
+                    y,
+                    right,
+                    word,
+                    pen.fg(Tone::Rgb(pen.theme.graphite)),
+                );
+                if let Ok(chord) = key.parse() {
+                    drawn
+                        .taps
+                        .push((Rect::new(start, y, x - start, 1), Tap::Key(chord)));
+                }
+                x = put(buf, x, y, right, "   ", pen.paper());
+            }
         }
-        cursor
+        drawn.cursor = cursor;
+        drawn
     }
 }
 

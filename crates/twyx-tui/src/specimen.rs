@@ -193,6 +193,7 @@ fn workspace(pen: &Pen, sheet: Rect, buf: &mut Buffer) {
                 },
                 title: "zsh",
                 badge: "",
+                open: false,
             },
             Frame {
                 outer: Rect {
@@ -203,6 +204,7 @@ fn workspace(pen: &Pen, sheet: Rect, buf: &mut Buffer) {
                 },
                 title: "nvim theme.rs",
                 badge: "",
+                open: false,
             },
             Frame {
                 outer: Rect {
@@ -213,6 +215,7 @@ fn workspace(pen: &Pen, sheet: Rect, buf: &mut Buffer) {
                 },
                 title: "claude",
                 badge: "",
+                open: false,
             },
         ];
         Frames {
@@ -229,6 +232,7 @@ fn workspace(pen: &Pen, sheet: Rect, buf: &mut Buffer) {
             outer: sheet,
             title: "claude",
             badge: "",
+            open: false,
         }];
         Frames {
             pen,
@@ -283,6 +287,7 @@ fn inbox(pen: &Pen, sheet: Rect, buf: &mut Buffer) {
         outer: sheet,
         title: "inbox",
         badge: "",
+        open: false,
     }];
     Frames {
         pen,
@@ -337,6 +342,7 @@ fn tokens(pen: &Pen, sheet: Rect, buf: &mut Buffer) {
         outer: sheet,
         title: "sheet",
         badge: "",
+        open: false,
     }];
     Frames {
         pen,

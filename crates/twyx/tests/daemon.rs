@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use twyx_core::keys::CopyMotion;
-use twyx_core::layout::Axis;
+use twyx_core::layout::{Axis, Side};
 use twyx_protocol::client::{
     Closing, FromDaemon, Launch, MAJOR, MINOR, PaneState, Place, ServerHello, ToDaemon,
 };
@@ -155,6 +155,42 @@ fn invariant_3_only_the_leaseholder_sets_the_pane_size() {
     first.wait_for_cols(pane, 68);
 }
 
+#[test]
+fn a_look_from_a_narrow_client_resizes_only_the_pane_it_shows() {
+    let mut sandbox = Sandbox::new("one-pane");
+    sandbox.start();
+    let mut desk = sandbox.connect(160, 40);
+    let left = new_pane_at(&mut desk, &sandbox.cwd(), sh("exec cat"), Place::NewTab);
+    let right = new_pane_at(
+        &mut desk,
+        &sandbox.cwd(),
+        sh("exec cat"),
+        Place::Split(Axis::Row),
+    );
+    desk.wait_for_cols(left, 78);
+    let (left_size, right_size) = (desk.size(left), desk.size(right));
+
+    let mut phone = sandbox.connect(0, 0);
+    phone
+        .send(&ToDaemon::OnePane { cols: 46, rows: 20 })
+        .expect("send the size");
+    desk.wait_until("the phone's pane", |desk| {
+        desk.size(right) == Some((46, 18))
+    });
+    assert_eq!(desk.size(left), left_size);
+
+    phone
+        .send(&ToDaemon::Focus { side: Side::Left })
+        .expect("go to the other pane");
+    desk.wait_until("the other pane", |desk| desk.size(left) == Some((46, 18)));
+    desk.wait_until("the first pane's own size", |desk| {
+        desk.size(right) == right_size
+    });
+
+    drop(phone);
+    desk.wait_until("the desk as it was", |desk| desk.size(left) == left_size);
+}
+
 impl Client {
     fn tab_count(&self) -> usize {
         self.workspace
@@ -204,9 +240,7 @@ fn each_client_has_its_own_focus_and_input_follows_it() {
     // The first client focused the pane it made last.
     let mut second = sandbox.connect(80, 10);
     second
-        .send(&ToDaemon::Focus {
-            side: twyx_core::layout::Side::Left,
-        })
+        .send(&ToDaemon::Focus { side: Side::Left })
         .expect("focus left");
     second.type_text("from-second");
     first.type_text("from-first");

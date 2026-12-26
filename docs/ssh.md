@@ -31,6 +31,10 @@ Reconnect opens a pane on this machine that runs `ssh`. Sign in there. The backg
 
 A file dropped on a pane of another machine is refused, because its path does not exist there. twyx forwards no ports and copies no files.
 
+## From a phone
+
+Any SSH app that shows a terminal can run `twyx` on the machine. Below 60 columns the TUI shows [one pane at a time](keys.md), and taps work as clicks. To hear from an agent while you are away, set a [notification command](config.md#while-you-are-away).
+
 ## Panes that outlive the session
 
 On Linux with a systemd user manager, twyx starts the daemon as the transient user unit `twyx-daemon`, and each pane's holder in a transient scope of its own. Stopping the daemon's unit leaves the panes running.

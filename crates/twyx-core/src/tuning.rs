@@ -193,6 +193,20 @@ pub const NOTIFY_PANE_GAP: Duration = Duration::from_secs(5);
 /// The shortest time between any two notifications.
 pub const NOTIFY_GAP: Duration = Duration::from_secs(1);
 
+/// How long after the last input a client counts as left, unless the config
+/// says otherwise.
+pub const AWAY_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// The longest the user's notification command may run.
+pub const AWAY_COMMAND: Duration = Duration::from_secs(30);
+
+/// How often a client in use says so to its daemons, at most.
+pub const PRESENT_GAP: Duration = Duration::from_secs(20);
+
+/// A terminal with fewer columns shows one pane at a time, and its lists
+/// and dialogs over its whole width.
+pub const ONE_PANE_COLS: u16 = 60;
+
 /// The most characters of a notification's text.
 pub const NOTIFY_TEXT_MAX: usize = 120;
 

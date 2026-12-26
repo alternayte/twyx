@@ -17,6 +17,7 @@ use twyx_protocol::palette::{self, Pick, Picker};
 use crate::chrome::dialog::{Dialog as DialogBox, FieldLine};
 use crate::chrome::keys::KeySheet;
 use crate::chrome::palette::{Entry, Palette, Query};
+use crate::chrome::{Drawn, Tap};
 use crate::compositor::Scene;
 
 /// What one key in an overlay comes to.
@@ -119,6 +120,32 @@ impl Overlay {
         }
     }
 
+    /// The key that does what a click at this place does: a click on a row
+    /// of a list chooses it, one on a key's name presses the key, and one on
+    /// the key sheet closes it.
+    pub fn click(&mut self, scene: &Scene<'_>, at: Position) -> Option<Chord> {
+        if let Overlay::Keys { .. } = self {
+            return Some(Chord::plain(Key::Escape));
+        }
+        let mut unseen = Buffer::empty(Rect::new(0, 0, scene.cols, scene.rows));
+        let row = match self
+            .render(scene, scene.panes_area(), &mut unseen)
+            .tap(at)?
+        {
+            Tap::Key(chord) => return Some(chord),
+            Tap::Row(row) => row,
+        };
+        match self {
+            Overlay::Picker(picker) => picker.selected = row,
+            Overlay::Find(finder) => finder.selected = row,
+            Overlay::Inbox { selected }
+            | Overlay::Checks { selected, .. }
+            | Overlay::Landing { selected, .. } => *selected = row,
+            Overlay::Keys { .. } | Overlay::Dialog(_) => return None,
+        }
+        Some(Chord::plain(Key::Enter))
+    }
+
     /// Takes one key. Typing edits the line, up and down move the choice,
     /// enter takes it, and esc closes.
     pub fn key(&mut self, scene: &Scene<'_>, chord: Chord) -> Outcome {
@@ -219,7 +246,7 @@ impl Overlay {
 
     /// Draws the overlay, and says where the cursor of the text field
     /// being typed in is, if there is one.
-    pub fn render(&self, scene: &Scene<'_>, area: Rect, buf: &mut Buffer) -> Option<Position> {
+    pub fn render(&self, scene: &Scene<'_>, area: Rect, buf: &mut Buffer) -> Drawn {
         match self {
             Overlay::Picker(picker) => {
                 let entries = entries(scene, picker.scope);
@@ -248,16 +275,13 @@ impl Overlay {
                         path: false,
                     });
                 }
-                // The list scrolls so the choice stays in view.
-                let room = usize::from(area.height.saturating_sub(6)).max(1);
                 let selected = picker.selected;
-                let skip = selected.saturating_sub(room - 1);
                 Palette {
                     pen: scene.pen,
                     title: picker.scope.title(),
                     query: Query::Field(&picker.query),
-                    entries: &shown[skip.min(shown.len())..],
-                    selected: selected - skip.min(selected),
+                    entries: &shown,
+                    selected,
                 }
                 .draw(area, buf)
             }
@@ -295,15 +319,13 @@ impl Overlay {
                         path: false,
                     });
                 }
-                let room = usize::from(area.height.saturating_sub(6)).max(1);
                 let selected = finder.selected.min(entries.len().saturating_sub(1));
-                let skip = selected.saturating_sub(room - 1);
                 Palette {
                     pen: scene.pen,
                     title: self.name(),
                     query: Query::Field(&finder.query),
-                    entries: &entries[skip.min(entries.len())..],
-                    selected: selected - skip.min(selected),
+                    entries: &entries,
+                    selected,
                 }
                 .draw(area, buf)
             }
@@ -335,15 +357,13 @@ impl Overlay {
                         path: false,
                     })
                     .collect();
-                let room = usize::from(area.height.saturating_sub(6)).max(1);
                 let selected = (*selected).min(entries.len().saturating_sub(1));
-                let skip = selected.saturating_sub(room - 1);
                 Palette {
                     pen: scene.pen,
                     title: self.name(),
                     query: Query::Hint(lists::fitting(lists::INBOX_KEYS, Palette::line(area))),
-                    entries: &entries[skip.min(entries.len())..],
-                    selected: selected - skip.min(selected),
+                    entries: &entries,
+                    selected,
                 }
                 .draw(area, buf)
             }
@@ -375,9 +395,7 @@ impl Overlay {
                         path: false,
                     })
                     .collect();
-                let room = usize::from(area.height.saturating_sub(6)).max(1);
                 let selected = (*selected).min(entries.len().saturating_sub(1));
-                let skip = selected.saturating_sub(room - 1);
                 let untrusted = scene
                     .checks
                     .and_then(|info| info.file.as_ref())
@@ -387,8 +405,8 @@ impl Overlay {
                     pen: scene.pen,
                     title: self.name(),
                     query: Query::Hint(query),
-                    entries: &entries[skip.min(entries.len())..],
-                    selected: selected - skip.min(selected),
+                    entries: &entries,
+                    selected,
                 }
                 .draw(area, buf)
             }
@@ -413,16 +431,14 @@ impl Overlay {
                         path: false,
                     })
                     .collect();
-                let room = usize::from(area.height.saturating_sub(6)).max(1);
                 let selected = (*selected).min(entries.len().saturating_sub(1));
-                let skip = selected.saturating_sub(room - 1);
                 let keys = landing::keys(info);
                 Palette {
                     pen: scene.pen,
                     title: self.name(),
                     query: Query::Hint(lists::fitting(&keys, Palette::line(area))),
-                    entries: &entries[skip.min(entries.len())..],
-                    selected: selected - skip.min(selected),
+                    entries: &entries,
+                    selected,
                 }
                 .draw(area, buf)
             }
@@ -433,7 +449,7 @@ impl Overlay {
                     scroll: *scroll,
                 }
                 .render(area, buf);
-                None
+                Drawn::default()
             }
             Overlay::Dialog(Dialog::Prompt { title, text, .. }) => Palette {
                 pen: scene.pen,
@@ -444,7 +460,9 @@ impl Overlay {
             }
             .draw(area, buf),
             Overlay::Dialog(dialog @ (Dialog::Form { .. } | Dialog::Task(_))) => {
-                let form = dialog.form()?;
+                let Some(form) = dialog.form() else {
+                    return Drawn::default();
+                };
                 let width = form
                     .fields
                     .iter()
@@ -506,8 +524,7 @@ impl Overlay {
                     keys: &keys,
                     field: None,
                 }
-                .render(area, buf);
-                None
+                .draw(area, buf)
             }
         }
     }

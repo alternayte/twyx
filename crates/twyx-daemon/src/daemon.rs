@@ -79,6 +79,8 @@ pub(crate) enum Event {
         adoption: crate::holders::Adoption,
     },
     Git(Box<worktrees::Done>),
+    /// The user's notification command failed, and why.
+    AwayFailed(String),
     Tick,
 }
 
@@ -140,6 +142,13 @@ pub(crate) struct Client {
     pub focus: BTreeMap<u64, LeafId>,
     /// When the client last sent input, on the daemon's use counter.
     pub used: u64,
+    /// When the user last gave the client input, in a pane or not.
+    pub active: Option<std::time::Instant>,
+    /// Whether the client shows one pane of a tab at a time, over the whole
+    /// of its area.
+    pub one_pane: bool,
+    /// The leaf that has that area now, and its tab.
+    pub sized: Option<(u64, LeafId)>,
     /// Whether the client gets every change to the overview.
     pub watching: bool,
     /// Whether the client shows its sidebar, and so every worktree.
@@ -265,6 +274,9 @@ pub struct Daemon {
     pub(crate) bells: std::collections::BTreeSet<PaneId>,
     /// The marked panes clients last got.
     pub(crate) bells_told: Vec<u64>,
+    /// Why the user's notification command last failed, until the user is
+    /// back.
+    pub(crate) away_error: Option<String>,
 }
 
 /// Starts the daemon and serves it until the socket closes. A daemon that
@@ -343,6 +355,7 @@ pub fn run(paths: Paths) -> Result<()> {
         input_changed: false,
         bells: std::collections::BTreeSet::new(),
         bells_told: Vec::new(),
+        away_error: None,
         legacy: Vec::new(),
         config: twyx_core::config::load(&config_file).unwrap_or_else(|error| {
             eprintln!("twyx daemon: {error}");
@@ -740,6 +753,7 @@ impl Daemon {
                     adoption,
                 } => self.adopted_later(pane, socket, adoption),
                 Event::Git(done) => self.git_done(*done),
+                Event::AwayFailed(why) => self.away_failed(why),
                 Event::Tick => {
                     self.tick();
                     self.check_deadlines();
@@ -760,6 +774,7 @@ impl Daemon {
             let changed = std::mem::take(&mut self.input_changed);
             if !screens && (!input || changed) {
                 self.name_panes();
+                self.settle_one_pane();
                 self.save();
                 self.settle_inbox();
                 self.settle_state_waits();
@@ -817,6 +832,9 @@ impl Daemon {
                 tab: self.landing_tab(workspace),
                 focus: BTreeMap::new(),
                 used: self.uses,
+                active: hello.interactive.then(std::time::Instant::now),
+                one_pane: false,
+                sized: None,
                 watching: false,
                 sidebar: false,
                 focused: true,
@@ -853,6 +871,7 @@ impl Daemon {
         client.tab = tab;
         let out = client.out.clone();
         self.hello_bells(id);
+        self.tell_away_error(id);
         // A tab whose leaseholder stopped reading follows the new client.
         if let Some(tab) = tab
             && self.tab(tab).is_some_and(|tab| match tab.lease {
@@ -891,6 +910,7 @@ impl Daemon {
         };
         client.cols = cols;
         client.rows = rows;
+        client.one_pane = false;
         client.interactive = true;
         client.resting = false;
         client.used = used;
@@ -917,6 +937,12 @@ impl Daemon {
         match message {
             ToDaemon::Hello(_) | ToDaemon::Shutdown => {}
             ToDaemon::Rest => self.rest(id),
+            ToDaemon::Present { ago_ms } => {
+                if let Some(client) = self.clients.get_mut(&id) {
+                    client.touched(std::time::Duration::from_millis(ago_ms));
+                }
+                self.away_error = None;
+            }
             ToDaemon::Attend {
                 cols,
                 rows,
@@ -1118,22 +1144,8 @@ impl Daemon {
                     None => self.refuse(id, "this workspace is not in a Git repository".to_owned()),
                 }
             }
-            ToDaemon::Resize { cols, rows } => {
-                if let Some(client) = self.clients.get_mut(&id) {
-                    client.cols = cols;
-                    client.rows = rows;
-                }
-                let leased: Vec<u64> = self
-                    .tabs
-                    .iter()
-                    .filter(|(_, tab)| tab.lease == Some(id))
-                    .map(|(tab, _)| *tab)
-                    .collect();
-                for tab in leased {
-                    self.apply_size(tab);
-                }
-                self.broadcast_workspace();
-            }
+            ToDaemon::Resize { cols, rows } => self.resize(id, cols, rows, false),
+            ToDaemon::OnePane { cols, rows } => self.resize(id, cols, rows, true),
             // The panes hear of it once the event is handled.
             ToDaemon::Input(InputEvent::Focus(focused)) => {
                 if let Some(client) = self.clients.get_mut(&id) {
@@ -1469,7 +1481,9 @@ impl Daemon {
         self.uses += 1;
         if let Some(client) = self.clients.get_mut(&id) {
             client.used = self.uses;
+            client.touched(std::time::Duration::ZERO);
         }
+        self.away_error = None;
         let Some(tab) = self.client(id).and_then(|client| client.tab) else {
             return;
         };
@@ -1600,8 +1614,10 @@ impl Daemon {
                 .iter()
                 .find(|(_, client)| client.interactive && client.tab == Some(tab))
                 .map(|(next, _)| *next);
-            if let Some(next) = next {
-                self.take_lease(tab, next);
+            match next {
+                Some(next) => self.take_lease(tab, next),
+                // Its one pane goes back to its place.
+                None => self.apply_size(tab),
             }
         }
         self.broadcast_workspace();
@@ -1624,24 +1640,87 @@ impl Daemon {
         self.broadcast_workspace();
     }
 
-    /// Sizes every pane in a tab to its place in the leaseholder's area.
+    fn resize(&mut self, id: u64, cols: u16, rows: u16, one_pane: bool) {
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.cols = cols;
+            client.rows = rows;
+            client.one_pane = one_pane;
+            client.sized = None;
+        }
+        let leased: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|(_, tab)| tab.lease == Some(id))
+            .map(|(tab, _)| *tab)
+            .collect();
+        for tab in leased {
+            self.apply_size(tab);
+        }
+        self.broadcast_workspace();
+    }
+
+    /// Gives the pane in view in each client that shows one pane the
+    /// client's area, once it comes into view: the pane fits nowhere else
+    /// on that screen, so such a client takes the lease as it looks.
+    fn settle_one_pane(&mut self) {
+        let narrow: Vec<u64> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| client.interactive && client.one_pane)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in narrow {
+            let now = self.client_focus(id);
+            let Some(client) = self.clients.get_mut(&id) else {
+                continue;
+            };
+            let before = std::mem::replace(&mut client.sized, now);
+            if before == now {
+                continue;
+            }
+            if let Some((tab, _)) = now {
+                self.take_lease(tab, id);
+            }
+            if let Some((tab, _)) = before
+                && now.is_none_or(|(now, _)| now != tab)
+            {
+                self.apply_size(tab);
+            }
+        }
+    }
+
+    /// Sizes every pane in a tab to its place in the leaseholder's area. A
+    /// leaseholder that shows one pane sizes that one alone: the others
+    /// keep their places in the area the tab had before.
     pub(crate) fn apply_size(&mut self, tab: u64) {
-        let lease_area = self
+        let lease = self
             .tab(tab)
             .and_then(|entry| entry.lease)
-            .and_then(|lease| self.clients.get(&lease))
-            .map(|client| (client.cols, client.rows))
-            .filter(|(cols, rows)| *cols > 0 && *rows > 0);
+            .and_then(|lease| Some((lease, self.clients.get(&lease)?)))
+            .filter(|(_, client)| client.cols > 0 && client.rows > 0);
+        let area = lease.map(|(_, client)| (client.cols, client.rows));
+        let one_pane = lease.is_some_and(|(_, client)| client.one_pane);
+        let alone = lease
+            .filter(|_| one_pane)
+            .and_then(|(id, _)| self.client_focus(id))
+            .filter(|(shown, _)| *shown == tab)
+            .map(|(_, leaf)| leaf);
         let Some(entry) = self.tabs.iter_mut().find(|(id, _)| *id == tab) else {
             return;
         };
         let entry = &mut entry.1;
-        if let Some(area) = lease_area {
+        if let Some(area) = area
+            && !one_pane
+        {
             entry.area = area;
         }
         let placed = entry.layout.place(area_cells(entry.area));
         let mut resized = Vec::new();
         for placed in placed {
+            let placed = match area {
+                Some(area) if alone == Some(placed.leaf.id) => placed.alone(area_cells(area)),
+                _ => placed,
+            };
             let cols = placed.inner.width.max(2);
             let rows = placed.inner.height.max(1);
             let Some(id) = placed.leaf.terminal() else {
@@ -2059,7 +2138,7 @@ impl Daemon {
         self.focused = now;
     }
 
-    fn focused_pane(&self, id: u64) -> Option<PaneId> {
+    pub(crate) fn focused_pane(&self, id: u64) -> Option<PaneId> {
         let (tab, leaf) = self.client_focus(id)?;
         self.tab(tab)?.layout.leaf(leaf)?.terminal()
     }

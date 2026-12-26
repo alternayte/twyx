@@ -103,6 +103,11 @@ pub struct Notifications {
     pub review: Notice,
     /// A sound file the desktop client plays in place of its own.
     pub sound: Option<String>,
+    /// A shell command the daemon runs for a notification while nobody is
+    /// at a client.
+    pub command: Option<String>,
+    /// How long after the last input a client counts as left.
+    pub away_after: std::time::Duration,
 }
 
 impl Default for Notifications {
@@ -116,6 +121,8 @@ impl Default for Notifications {
             landing: Notice::Notify,
             review: Notice::Notify,
             sound: None,
+            command: None,
+            away_after: crate::tuning::AWAY_AFTER,
         }
     }
 }
@@ -287,6 +294,9 @@ struct RawNotifications {
     landing: Option<Spanned<String>>,
     review: Option<Spanned<String>>,
     sound: Option<String>,
+    command: Option<String>,
+    /// In minutes.
+    away_after: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -467,6 +477,14 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
             landing: notice(raw_notifications.landing, notifications.landing)?,
             review: notice(raw_notifications.review, notifications.review)?,
             sound: raw_notifications.sound,
+            command: raw_notifications
+                .command
+                .filter(|command| !command.trim().is_empty()),
+            away_after: raw_notifications
+                .away_after
+                .map_or(notifications.away_after, |minutes| {
+                    std::time::Duration::from_secs(u64::from(minutes) * 60)
+                }),
         };
     }
     let checks = crate::check::read(raw.check, fail)?;

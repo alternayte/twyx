@@ -58,6 +58,7 @@ impl Daemon {
         if matches!(reason, Reason::TurnFinished | Reason::Failed) && self.review_ends(pane) {
             return;
         }
+        self.reload_config();
         let notice = self.config.notifications.for_reason(reason);
         if notice == Notice::Off {
             return;
@@ -96,10 +97,17 @@ impl Daemon {
         );
         // Invariant 23: a pane in view in a focused client is seen, and
         // never notifies.
-        if self.in_view().contains(&pane) {
+        let seen = self.in_view().contains(&pane);
+        if seen {
             self.set_read(id, true);
-        } else if matches!(notice, Notice::Notify | Notice::Sound) {
-            self.send_notice(pane, reason, notice == Notice::Sound);
+        }
+        if matches!(notice, Notice::Notify | Notice::Sound) && !self.too_soon(Some(pane)) {
+            // A client left open with the pane in view is no user.
+            let told = self.tell_away(id);
+            let sent = !seen && self.send_notice(pane, reason, notice == Notice::Sound);
+            if told || sent {
+                self.noticed(Some(pane));
+            }
         }
         self.inbox_changed = true;
     }
@@ -107,6 +115,7 @@ impl Daemon {
     /// A landing reached a state that needs the user: its one item comes
     /// back unread, or a new one appears.
     pub(crate) fn raise_landing(&mut self, worktree: u64, body: &str) {
+        self.reload_config();
         let notice = self.config.notifications.landing;
         if notice == Notice::Off {
             return;
@@ -114,35 +123,32 @@ impl Daemon {
         let about = About::Landing(worktree);
         let existing = self.item_about(about);
         let created_ms = now_ms();
-        match self
+        let id = match self
             .store
             .raise_item(existing, about, None, Reason::Landing, created_ms)
         {
-            Ok(id) => {
-                self.inbox.insert(
-                    id,
-                    Item {
-                        about,
-                        reason: Reason::Landing,
-                        created_ms,
-                        read: false,
-                    },
-                );
-            }
+            Ok(id) => id,
             Err(error) => {
                 eprintln!("twyx daemon: {error:#}");
                 return;
             }
-        }
+        };
+        self.inbox.insert(
+            id,
+            Item {
+                about,
+                reason: Reason::Landing,
+                created_ms,
+                read: false,
+            },
+        );
         self.inbox_changed = true;
-        let now = Instant::now();
-        let soon = self
-            .last_notice
-            .is_some_and(|last| now.duration_since(last) < tuning::NOTIFY_GAP);
-        if !matches!(notice, Notice::Notify | Notice::Sound) || soon {
+        if !matches!(notice, Notice::Notify | Notice::Sound) || self.too_soon(None) {
             return;
         }
-        if let Some(client) = self.notice_client() {
+        let told = self.tell_away(id);
+        let client = self.notice_client();
+        if let Some(client) = client {
             self.post(
                 &client.out,
                 FromDaemon::Notify {
@@ -152,8 +158,29 @@ impl Daemon {
                     pane: None,
                 },
             );
-            self.last_notice = Some(now);
         }
+        if told || client.is_some() {
+            self.noticed(None);
+        }
+    }
+
+    /// Whether a notification went out too short a time ago for another:
+    /// one for this pane, or any.
+    pub(crate) fn too_soon(&self, pane: Option<PaneId>) -> bool {
+        let within = |last: Option<&Instant>, gap| last.is_some_and(|last| last.elapsed() < gap);
+        within(
+            pane.and_then(|pane| self.notified.get(&pane)),
+            tuning::NOTIFY_PANE_GAP,
+        ) || within(self.last_notice.as_ref(), tuning::NOTIFY_GAP)
+    }
+
+    /// A notification went out now, for this pane or for a landing.
+    pub(crate) fn noticed(&mut self, pane: Option<PaneId>) {
+        let now = Instant::now();
+        if let Some(pane) = pane {
+            self.notified.insert(pane, now);
+        }
+        self.last_notice = Some(now);
     }
 
     /// The item about a pane or a landing, if there is one.
@@ -166,7 +193,7 @@ impl Daemon {
 
     /// The client that gets a notification: the focused one with the latest
     /// input, else any with the latest input.
-    fn notice_client(&self) -> Option<&crate::daemon::Client> {
+    pub(crate) fn notice_client(&self) -> Option<&crate::daemon::Client> {
         self.clients
             .values()
             .filter(|client| client.attended())
@@ -174,25 +201,13 @@ impl Daemon {
     }
 
     /// Sends a notification to one client: the focused one with the latest
-    /// input, else any with the latest input. Too soon after the last one,
-    /// for the pane or at all, the item stays in the inbox only.
-    fn send_notice(&mut self, pane: PaneId, reason: Reason, sound: bool) {
-        let now = Instant::now();
-        if self
-            .notified
-            .get(&pane)
-            .is_some_and(|last| now.duration_since(*last) < tuning::NOTIFY_PANE_GAP)
-            || self
-                .last_notice
-                .is_some_and(|last| now.duration_since(last) < tuning::NOTIFY_GAP)
-        {
-            return;
-        }
+    /// input, else any with the latest input. Whether one is there.
+    fn send_notice(&self, pane: PaneId, reason: Reason, sound: bool) -> bool {
         let Some(client) = self.notice_client() else {
-            return;
+            return false;
         };
         let Some(entry) = self.panes.get(&pane) else {
-            return;
+            return false;
         };
         let agent = entry
             .agent
@@ -245,8 +260,7 @@ impl Daemon {
                 pane: Some(pane.raw()),
             },
         );
-        self.notified.insert(pane, now);
-        self.last_notice = Some(now);
+        true
     }
 
     pub(crate) fn set_read(&mut self, id: u64, read: bool) {
@@ -279,6 +293,9 @@ impl Daemon {
             .iter()
             .filter(|(_, client)| client.interactive && client.focused)
             .map(|(id, client)| {
+                if client.one_pane {
+                    return (*id, self.focused_pane(*id).into_iter().collect());
+                }
                 let shown = client
                     .tab
                     .and_then(|tab| self.tab(tab))

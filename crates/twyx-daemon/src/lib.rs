@@ -6,6 +6,7 @@
 mod adoption;
 mod agents;
 mod api;
+mod away;
 mod bells;
 mod checks;
 mod colours;

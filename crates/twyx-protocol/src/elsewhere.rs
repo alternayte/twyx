@@ -7,10 +7,14 @@
 //! client runs on.
 
 use std::collections::BTreeSet;
+use std::time::Instant;
 
 use twyx_core::machine::{Machine, THIS};
+use twyx_core::tuning::PRESENT_GAP;
 
-use crate::client::{FromDaemon, InboxItem, Launch, MACHINES_MINOR, Overview, Place, ToDaemon};
+use crate::client::{
+    AWAY_MINOR, FromDaemon, InboxItem, Launch, MACHINES_MINOR, Overview, Place, ToDaemon,
+};
 use crate::connection::Parts;
 use crate::dialog::{Dialog, Purpose};
 use crate::input::InputEvent;
@@ -165,6 +169,9 @@ impl Workspaces {
     pub fn connected(&mut self, machine: &Option<String>, parts: Parts) -> Option<Parts> {
         let in_view = *machine == self.view;
         let (sidebar, focused) = (self.sidebar_shown, self.focused);
+        if let Some(present) = self.present(parts.hello.minor) {
+            let _ = parts.outgoing.send(present);
+        }
         let known = self.known_mut(machine)?;
         known.standing = Standing::Up;
         if in_view {
@@ -515,6 +522,36 @@ impl Workspaces {
     pub fn focus_is(&mut self, focused: bool) {
         self.focused = focused;
         self.tell_others(&ToDaemon::Input(InputEvent::Focus(focused)));
+    }
+
+    /// The user gave the client input: every daemon hears of it, at most
+    /// once in a while, so that none takes the user for gone. Gives what to
+    /// send the machine in view, whose daemon speaks `minor`.
+    pub fn touched(&mut self, minor: u16) -> Option<ToDaemon> {
+        let now = Instant::now();
+        self.touched = Some(now);
+        if self
+            .touch_told
+            .is_some_and(|told| now.duration_since(told) < PRESENT_GAP)
+        {
+            return None;
+        }
+        self.touch_told = Some(now);
+        for parts in self.every().filter_map(|known| known.parts.as_ref()) {
+            if let Some(present) = self.present(parts.hello.minor) {
+                let _ = parts.outgoing.send(present);
+            }
+        }
+        self.present(minor)
+    }
+
+    /// Tells a daemon that speaks `minor` when the user last gave the
+    /// client input.
+    pub fn present(&self, minor: u16) -> Option<ToDaemon> {
+        let ago = self.touched?.elapsed();
+        (minor >= AWAY_MINOR).then(|| ToDaemon::Present {
+            ago_ms: u64::try_from(ago.as_millis()).unwrap_or(u64::MAX),
+        })
     }
 
     fn tell_others(&self, request: &ToDaemon) {

@@ -13,7 +13,7 @@ use twyx_core::keys::{Command, Mode, Outcome};
 use twyx_core::layout::{Content, LeafId};
 use twyx_core::theme::Rgb;
 use twyx_protocol::client::{
-    FromDaemon, Launch, PaneInfo, Place, ToDaemon, WorkspaceInfo, request,
+    AWAY_MINOR, FromDaemon, Launch, PaneInfo, Place, ToDaemon, WorkspaceInfo, request,
 };
 use twyx_protocol::dialog::Dialog;
 use twyx_protocol::grid::{Frame, Snapshot};
@@ -23,7 +23,7 @@ use twyx_protocol::wire;
 
 use crate::chrome::sidebar::Sidebar;
 use crate::chrome::{Depth, Pen};
-use crate::compositor::{CHROME_ROWS, Scene, SidebarScene, tab_area};
+use crate::compositor::{CHROME_ROWS, Scene, SidebarScene, narrow, tab_area};
 use crate::document::{self, DocKey, Documents, Tops};
 use crate::emitter::{Capabilities, Emitter};
 use crate::input::{self, Held, Next, Route};
@@ -60,7 +60,7 @@ pub fn attach(
     };
     let (cols, rows) = clamp_size(crossterm::terminal::size().context("read the terminal size")?);
     let (cols, rows) = (cols.max(2), rows.max(1 + CHROME_ROWS));
-    let area = tab_area(cols, rows, false);
+    let area = greeting_area((cols, rows), false);
     let connection = client::attach(paths, area.0, area.1, true, workspace, ask_to_replace)?;
 
     // A panic puts the terminal back before its message is printed.
@@ -222,6 +222,32 @@ fn reconnect(
         };
         let _ = wake.send(Wake::Reconnected(answer));
     });
+}
+
+/// Whether the client shows one pane of a tab at a time.
+fn one_pane(size: (u16, u16), minor: u16) -> bool {
+    narrow(size.0) && minor >= AWAY_MINOR
+}
+
+/// The tab area a client greets a daemon with. One too narrow for two panes
+/// gives none, so that it does not size a whole tab before `resized` says
+/// what it shows.
+fn greeting_area(size: (u16, u16), docked: bool) -> (u16, u16) {
+    if narrow(size.0) {
+        (0, 0)
+    } else {
+        tab_area(size.0, size.1, docked)
+    }
+}
+
+/// Tells a daemon that speaks `minor` the client's size.
+fn resized(size: (u16, u16), docked: bool, minor: u16) -> ToDaemon {
+    let (cols, rows) = tab_area(size.0, size.1, docked);
+    if one_pane(size, minor) {
+        ToDaemon::OnePane { cols, rows }
+    } else {
+        ToDaemon::Resize { cols, rows }
+    }
 }
 
 /// Whether a read error means the terminal is gone, as when its window
@@ -521,7 +547,16 @@ fn run(
     let mut reviews = crate::review::Reviews::default();
     let mut documents = Documents::default();
     let mut tops = Tops::default();
+    if narrow(size.0) {
+        let _ = daemon
+            .outgoing
+            .send(resized(size, false, daemon.hello.minor));
+    }
     let _ = daemon.outgoing.send(ToDaemon::WatchOverview);
+    // Who starts a client is there.
+    if let Some(present) = workspaces.touched(daemon.hello.minor) {
+        let _ = daemon.outgoing.send(present);
+    }
     if let Some(colours) = screen.pane_colours() {
         let _ = daemon.outgoing.send(ToDaemon::Colours(colours));
     }
@@ -556,6 +591,7 @@ fn run(
                 overview: workspaces.overview.as_ref(),
                 machine: workspaces.view.as_deref(),
                 away: away.is_some(),
+                one_pane: one_pane(size, daemon.hello.minor),
                 elsewhere: workspaces.listed(),
                 inbox: &workspaces.inbox,
                 bells: &workspaces.bells,
@@ -589,12 +625,17 @@ fn run(
     // the same numbers.
     macro_rules! enter {
         ($workspace:expr) => {{
-            let (cols, rows) = tab_area(size.0, size.1, workspaces.docked);
+            let (cols, rows) = greeting_area(size, workspaces.docked);
             let _ = daemon.outgoing.send(ToDaemon::Attend {
                 cols,
                 rows,
                 workspace: $workspace,
             });
+            if narrow(size.0) {
+                let _ = daemon
+                    .outgoing
+                    .send(resized(size, false, daemon.hello.minor));
+            }
             if let Some(colours) = screen.pane_colours() {
                 let _ = daemon.outgoing.send(ToDaemon::Colours(colours));
             }
@@ -676,8 +717,9 @@ fn run(
                     let _ = daemon.outgoing.send(request);
                 }
                 screen.emitter.invalidate();
-                let (cols, rows) = tab_area(size.0, size.1, workspaces.docked);
-                let _ = daemon.outgoing.send(ToDaemon::Resize { cols, rows });
+                let _ = daemon
+                    .outgoing
+                    .send(resized(size, workspaces.docked, daemon.hello.minor));
             }
         }};
     }
@@ -903,7 +945,7 @@ fn run(
             reconnect(paths, size, None, &wake_tx);
             dirty = true;
         } else if lost {
-            let area = tab_area(size.0, size.1, workspaces.docked);
+            let area = greeting_area(size, workspaces.docked);
             let shown = follow.workspace.as_ref().map(|shown| shown.workspace);
             reconnect(paths, area, Some(shown), &wake_tx);
             keymap.reset();
@@ -995,9 +1037,13 @@ fn run(
             );
             forward(&mut daemon, &wake_tx);
             // The size may have changed while no daemon answered.
-            let (cols, rows) = tab_area(size.0, size.1, workspaces.docked);
-            let _ = daemon.outgoing.send(ToDaemon::Resize { cols, rows });
+            let _ = daemon
+                .outgoing
+                .send(resized(size, workspaces.docked, daemon.hello.minor));
             let _ = daemon.outgoing.send(ToDaemon::WatchOverview);
+            if let Some(present) = workspaces.present(daemon.hello.minor) {
+                let _ = daemon.outgoing.send(present);
+            }
             if let Some(colours) = screen.pane_colours() {
                 let _ = daemon.outgoing.send(ToDaemon::Colours(colours));
             }
@@ -1074,14 +1120,16 @@ fn run(
             .flat_map(|overview| &overview.workspaces)
             .flat_map(|workspace| &workspace.panes)
             .any(|pane| pane.agent.is_some());
-        let docked =
-            sidebar_choice.unwrap_or(agent_seen && size.0 >= twyx_core::tuning::SIDEBAR_COLS);
+        // A narrow screen has no room beside the panes.
+        let docked = !narrow(size.0)
+            && sidebar_choice.unwrap_or(agent_seen && size.0 >= twyx_core::tuning::SIDEBAR_COLS);
         if docked != workspaces.docked {
             workspaces.docked = docked;
             dirty = true;
             screen.emitter.invalidate();
-            let (cols, rows) = tab_area(size.0, size.1, docked);
-            let _ = daemon.outgoing.send(ToDaemon::Resize { cols, rows });
+            let _ = daemon
+                .outgoing
+                .send(resized(size, docked, daemon.hello.minor));
         }
         let sidebar_shown = workspaces.docked || keymap.mode() == Mode::Workspace;
         if sidebar_shown != sidebar_told {
@@ -1219,12 +1267,45 @@ fn run(
         if !matches!(event, Event::Key(_) | Event::Mouse(_)) {
             dirty = true;
         }
+        if matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_))
+            && let Some(present) = workspaces.touched(daemon.hello.minor)
+        {
+            let _ = daemon.outgoing.send(present);
+        }
+        // A click in an overlay is the key it stands for, pressed and let
+        // go.
+        let event = match event {
+            Event::Mouse(mouse) if overlay.is_some() => {
+                if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+                    continue;
+                }
+                let mut open = overlay.take();
+                let read_at = at;
+                let at = ratatui::layout::Position::new(mouse.column, mouse.row);
+                let chord = open.as_mut().and_then(|open| open.click(&scene!(), at));
+                overlay = open;
+                let Some(key) = chord.and_then(input::pressed) else {
+                    continue;
+                };
+                let release = reader::Incoming {
+                    event: Event::Key(crossterm::event::KeyEvent {
+                        kind: crossterm::event::KeyEventKind::Release,
+                        ..key
+                    }),
+                    base: None,
+                };
+                from_terminal.push_front(Wake::Terminal(release, read_at));
+                Event::Key(key)
+            }
+            event => event,
+        };
         match event {
             Event::Resize(new_cols, new_rows) => {
                 size = (new_cols.max(2), new_rows.max(1 + CHROME_ROWS));
                 screen.emitter.invalidate();
-                let (cols, rows) = tab_area(size.0, size.1, workspaces.docked);
-                let _ = daemon.outgoing.send(ToDaemon::Resize { cols, rows });
+                let _ = daemon
+                    .outgoing
+                    .send(resized(size, workspaces.docked, daemon.hello.minor));
             }
             Event::Key(key) => {
                 let Some(event) = input::key_event(key, base).map(InputEvent::Key) else {
@@ -1594,6 +1675,15 @@ fn run(
                         overlay = Workspaces::rename_tab(follow.workspace.as_ref(), follow.tab)
                             .map(Overlay::Dialog);
                     }
+                    // On a narrow screen the sidebar is workspace mode's, over the pane.
+                    Some(Command::ToggleSidebar) if narrow(size.0) => {
+                        if mode_before == Mode::Workspace {
+                            keymap.reset();
+                        } else {
+                            keymap.open(Mode::Workspace);
+                            workspaces.focus_current();
+                        }
+                    }
                     Some(
                         command @ (Command::ToggleSidebar
                         | Command::Switcher
@@ -1663,13 +1753,11 @@ fn run(
                 held.pressed(code, mods, route, at);
             }
             Event::Mouse(event) => {
-                if overlay.is_some() {
-                    continue;
-                }
                 let motion = is_motion(event.kind);
                 // A click on a sidebar row shows what it stands for.
                 if let Some(area) = scene!().sidebar_area()
                     && event.column < area.right()
+                    && event.row >= area.y
                 {
                     let cursor = (keymap.mode() == Mode::Workspace).then_some(workspaces.cursor);
                     dirty |= !motion;

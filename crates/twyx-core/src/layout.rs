@@ -222,6 +222,23 @@ pub struct Placed {
 }
 
 impl Placed {
+    /// The leaf by itself in `area`, on a screen too narrow for two: its
+    /// frame has no sides, so the content has every column.
+    pub fn alone(self, area: Cells) -> Self {
+        Self {
+            outer: area,
+            inner: Cells {
+                y: area.y.saturating_add(1),
+                height: area.height.saturating_sub(2),
+                ..area
+            },
+            content: true,
+            frame: true,
+            floating: false,
+            ..self
+        }
+    }
+
     /// Whether the frame holds a cell. A collapsed stack child holds only its
     /// title row.
     pub fn holds(&self, col: u16, row: u16) -> bool {

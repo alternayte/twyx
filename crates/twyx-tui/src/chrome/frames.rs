@@ -24,6 +24,8 @@ pub struct Frame<'a> {
     pub outer: Rect,
     pub title: &'a str,
     pub badge: &'a str,
+    /// Only the top and bottom rules, from edge to edge.
+    pub open: bool,
 }
 
 /// The frames of one tab. The focused frame is drawn in the accent.
@@ -58,6 +60,13 @@ impl Widget for Frames<'_> {
                     accent[at] |= focused;
                 }
             };
+            if frame.open {
+                for x in left..=right {
+                    mark(x, top, LEFT | RIGHT);
+                    mark(x, bottom, LEFT | RIGHT);
+                }
+                continue;
+            }
             for x in left..=right {
                 let along = if x > left { LEFT } else { 0 } | if x < right { RIGHT } else { 0 };
                 mark(
@@ -208,16 +217,19 @@ mod tests {
                 outer: Rect::new(0, 0, 5, 5),
                 title: "",
                 badge: "",
+                open: false,
             },
             Frame {
                 outer: Rect::new(4, 0, 5, 3),
                 title: "",
                 badge: "",
+                open: false,
             },
             Frame {
                 outer: Rect::new(4, 2, 5, 3),
                 title: "",
                 badge: "",
+                open: false,
             },
         ];
         assert_eq!(
@@ -238,6 +250,7 @@ mod tests {
             outer: Rect::new(0, 0, 10, 2),
             title: "a-long-title",
             badge: "",
+            open: false,
         }];
         assert_eq!(draw(&frames, Rect::new(0, 0, 10, 2))[0], "╭─ a-l… ─╮");
     }
@@ -248,6 +261,7 @@ mod tests {
             outer: Rect::new(0, 0, width, 2),
             title,
             badge,
+            open: false,
         };
         assert_eq!(
             draw(&[frame(24, "shell", "<zoomed>")], Rect::new(0, 0, 24, 2))[0],

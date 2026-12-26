@@ -15,6 +15,7 @@ use twyx_core::keys::{Command, Keymap, Mode};
 use twyx_core::layout::{Cells, Content, Fractions, Leaf, LeafId, Placed, frame_title};
 use twyx_core::pane::PaneId;
 use twyx_core::theme::{AgentState, RULES, SPACE, Tone};
+use twyx_core::tuning::ONE_PANE_COLS;
 use twyx_protocol::client::{
     InboxItem, Launch, Overview, PaneInfo, PaneState, TabInfo, WorkspaceInfo, leaf_name,
 };
@@ -25,7 +26,7 @@ use twyx_protocol::sidebar::Row;
 use twyx_protocol::view::View;
 
 use crate::chrome::Pen;
-use crate::chrome::bars::{HintBar, Slot, StatusBar, Tab, TabBar, slots};
+use crate::chrome::bars::{HintBar, Slot, StatusBar, Tab, TabBar, put as put_text, slots};
 use crate::chrome::frames::{Frame, Frames};
 use crate::chrome::sidebar::Sidebar;
 use crate::document::{DocumentView, Documents, Tops};
@@ -66,6 +67,9 @@ pub struct Scene<'a> {
     pub machine: Option<&'a str>,
     /// Whether that machine is out of reach, so its marks are old.
     pub away: bool,
+    /// Whether the screen is too narrow for two panes: the focused one shows
+    /// by itself.
+    pub one_pane: bool,
     /// What the client knows of the machines not in view.
     pub elsewhere: Vec<Listed<'a>>,
     /// The inbox, newest first.
@@ -119,9 +123,18 @@ fn bar_tabs<'a>(names: &'a [String], marks: &[TabMarks]) -> Vec<Tab<'a>> {
         .collect()
 }
 
+/// Whether a screen `cols` wide has room for one pane only.
+pub fn narrow(cols: u16) -> bool {
+    cols < ONE_PANE_COLS
+}
+
 /// The sidebar's width on a screen `cols` wide.
 pub fn sidebar_width(cols: u16) -> u16 {
-    SPACE.sidebar.min(cols / 2)
+    if narrow(cols) {
+        cols
+    } else {
+        SPACE.sidebar.min(cols / 2)
+    }
 }
 
 /// The tab area: the screen between the tab bar and the status bar, beside
@@ -191,6 +204,23 @@ impl<'a> Scene<'a> {
         let Some(tab) = self.tab_info() else {
             return Vec::new();
         };
+        if self.one_pane {
+            let (cols, rows) = tab_area(self.cols, self.rows, false);
+            let area = Cells {
+                x: 0,
+                y: 1,
+                width: cols,
+                height: rows,
+            };
+            return tab
+                .layout
+                .place(area)
+                .into_iter()
+                .find(|placed| Some(placed.leaf.id) == self.focus)
+                .map(|placed| placed.alone(area))
+                .into_iter()
+                .collect();
+        }
         let area = Cells {
             x: self.origin(),
             y: 1,
@@ -198,6 +228,20 @@ impl<'a> Scene<'a> {
             height: tab.rows,
         };
         tab.layout.place(area)
+    }
+
+    /// Which of the tab's panes the one in view is, as `2/3`; empty when
+    /// every pane shows, or there is one.
+    fn place(&self) -> String {
+        let leaves = self
+            .tab_info()
+            .filter(|_| self.one_pane)
+            .map(|tab| tab.layout.leaves())
+            .unwrap_or_default();
+        match leaves.iter().position(|leaf| Some(leaf.id) == self.focus) {
+            Some(at) if leaves.len() > 1 => format!("{}/{}", at + 1, leaves.len()),
+            _ => String::new(),
+        }
     }
 
     /// Whether a leaf takes the next key.
@@ -319,6 +363,7 @@ impl<'a> Scene<'a> {
                 outer: rect(placed.outer),
                 title,
                 badge,
+                open: self.one_pane,
             })
             .collect();
         Frames {
@@ -343,6 +388,7 @@ impl<'a> Scene<'a> {
                     outer: rect(placed.outer),
                     title: &title,
                     badge,
+                    open: false,
                 }],
                 focused: self.has_focus(placed.leaf.id).then_some(0),
             }
@@ -392,7 +438,7 @@ impl<'a> Scene<'a> {
             // The cursor shows in the text field being typed in, where an
             // input method puts its window; an overlay with none leaves it
             // hidden at the pane's.
-            if let Some(at) = overlay.render(self, panes_area, &mut layer) {
+            if let Some(at) = overlay.render(self, panes_area, &mut layer).cursor {
                 cursor = Some(Cursor {
                     col: at.x,
                     row: at.y,
@@ -413,7 +459,7 @@ impl<'a> Scene<'a> {
             pen: self.pen,
             rows: sidebar.rows,
             cursor: sidebar.cursor,
-            rule: !sidebar.docked,
+            rule: !sidebar.docked && !narrow(self.cols),
         }
         .render(area, buf);
     }
@@ -421,6 +467,20 @@ impl<'a> Scene<'a> {
     /// The tab bar's row, right of a docked sidebar.
     pub fn tab_bar_area(&self) -> Rect {
         Rect::new(self.origin(), 0, self.cols - self.origin(), 1)
+    }
+
+    /// The part of the tab bar's row the tabs have: all of it but for the
+    /// place of a pane shown alone, at its right end.
+    fn tabs_area(&self) -> Rect {
+        let bar = self.tab_bar_area();
+        let place = match width(&self.place()) as u16 {
+            0 => 0,
+            place => place + 2 * SPACE.pad,
+        };
+        Rect {
+            width: bar.width.saturating_sub(place),
+            ..bar
+        }
     }
 
     /// The tab bar's tab names, and each tab's marks.
@@ -470,7 +530,7 @@ impl<'a> Scene<'a> {
     pub fn tab_slot(&self, column: u16) -> Option<Slot> {
         let (names, marks) = self.bar_tabs();
         let tabs = bar_tabs(&names, &marks);
-        slots(&tabs, self.active_tab(), self.tab_bar_area())
+        slots(&tabs, self.active_tab(), self.tabs_area())
             .into_iter()
             .find(|placed| placed.holds(column))
             .map(|placed| placed.slot)
@@ -492,7 +552,21 @@ impl<'a> Scene<'a> {
             active: self.active_tab(),
             workspace: &name,
         }
-        .render(self.tab_bar_area(), buf);
+        .render(self.tabs_area(), buf);
+        let bar = self.tab_bar_area();
+        let tabs = self.tabs_area();
+        buf.set_style(
+            Rect::new(tabs.right(), bar.y, bar.right() - tabs.right(), 1),
+            self.pen.paper(),
+        );
+        put_text(
+            buf,
+            tabs.right() + SPACE.pad,
+            bar.y,
+            bar.right(),
+            &self.place(),
+            self.pen.face(self.pen.theme.type_.label),
+        );
     }
 
     fn status_bar(&self, buf: &mut Buffer) {
@@ -636,7 +710,9 @@ impl<'a> Scene<'a> {
         let outer = rect(placed.outer);
         let rule = outer.right() - 1;
         let (start, length) = position.thumb(u32::from(outer.height.saturating_sub(2)), 1);
-        for y in start..start + length {
+        // A pane shown alone has no right rule.
+        let thumb = if self.one_pane { 0 } else { length };
+        for y in start..start + thumb {
             let y = outer.y + 1 + y as u16;
             if y < outer.bottom() - 1 && area.contains(ratatui::layout::Position::new(rule, y)) {
                 layer[(rule, y)].set_char(RULES.thumb).set_style(pen.fg(
@@ -1080,6 +1156,7 @@ mod tests {
                 overview: None,
                 machine: None,
                 away: false,
+                one_pane: false,
                 elsewhere: Vec::new(),
                 inbox: &[],
                 bells: &self.bells,

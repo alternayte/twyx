@@ -8,6 +8,7 @@ use crossterm::event::{
     KeyModifiers as CrosstermModifiers, MouseButton as CrosstermButton,
     MouseEvent as CrosstermMouse, MouseEventKind as CrosstermMouseKind,
 };
+use twyx_core::keys::{Chord, Key as ChordKey};
 use twyx_protocol::input::{
     InputEvent, KeyCode, KeyEvent, KeyKind, Modifiers, MouseAction, MouseButton, MouseEvent,
 };
@@ -45,6 +46,22 @@ pub fn key_event(key: CrosstermKey, base: Option<char>) -> Option<KeyEvent> {
         shifted: None,
         base,
     })
+}
+
+/// The press of a key that a list or a dialog names, as the terminal would
+/// report it.
+pub fn pressed(chord: Chord) -> Option<CrosstermKey> {
+    let code = match chord.key {
+        ChordKey::Escape => CrosstermCode::Esc,
+        ChordKey::Enter => CrosstermCode::Enter,
+        ChordKey::Tab => CrosstermCode::Tab,
+        ChordKey::Char(ch) => CrosstermCode::Char(ch),
+        _ => return None,
+    };
+    Some(CrosstermKey::new(
+        code,
+        crossterm::event::KeyModifiers::NONE,
+    ))
 }
 
 fn key_code(code: CrosstermCode) -> Option<KeyCode> {
@@ -330,7 +347,7 @@ impl Unasked {
 
     /// Whether `chord`, which a read made `at` brought, answers the dialog
     /// whose keys are `keys`; if not, it is the pane's.
-    pub fn answers(&mut self, chord: &twyx_core::keys::Chord, keys: &[char], at: Instant) -> bool {
+    pub fn answers(&mut self, chord: &Chord, keys: &[char], at: Instant) -> bool {
         use twyx_core::keys::Key;
         let typing = at < self.shown + Self::SETTLE
             || self
