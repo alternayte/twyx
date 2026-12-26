@@ -7,7 +7,6 @@ use gpui::{AnyElement, Context, FontWeight, Hsla, MouseButton, MouseDownEvent, W
 use twyx_core::check::Outcome;
 use twyx_core::keys::Chord;
 use twyx_core::theme::{AgentState, DESKTOP};
-use twyx_protocol::client::ToDaemon;
 use twyx_protocol::landing::{self, LandingKey};
 use twyx_protocol::lists::{self, CheckKey, InboxKey};
 
@@ -40,12 +39,15 @@ impl Terminal {
     pub(super) fn list_key(&mut self, mut list: List, chord: Chord) {
         match &mut list {
             List::Inbox { selected } => {
-                let key = {
+                let (key, machine) = {
                     let shared = self.shared();
-                    lists::inbox_key(selected, &shared.workspaces.inbox, chord)
+                    let items = &shared.workspaces.inbox;
+                    let key = lists::inbox_key(selected, items, chord);
+                    let item = items.get(*selected);
+                    (key, item.and_then(|item| item.machine.clone()))
                 };
                 self.list = Some(list);
-                self.inbox(key);
+                self.inbox(&machine, key);
             }
             List::Checks { worktree, selected } => {
                 let worktree = *worktree;
@@ -74,28 +76,13 @@ impl Terminal {
         }
     }
 
-    pub(super) fn inbox(&mut self, key: InboxKey) {
-        match key {
-            InboxKey::Stay => {}
-            InboxKey::Close => self.list = None,
-            InboxKey::Jump(pane) => {
-                self.list = None;
-                self.jump(pane);
-            }
-            InboxKey::Unread(item) => self.request(ToDaemon::MarkUnread { item }),
-            InboxKey::Dismiss(item) => self.request(ToDaemon::Dismiss { item }),
-            key @ (InboxKey::Continue(_)
-            | InboxKey::Answer(_)
-            | InboxKey::Landing(_)
-            | InboxKey::Review(_)
-            | InboxKey::CleanUp(_)) => {
-                let effect = self.shared().workspaces.inbox_loop(key);
-                if effect.dialog.is_some() || matches!(key, InboxKey::CleanUp(_)) {
-                    self.list = None;
-                }
-                self.apply(effect);
-            }
+    /// Does what a key asks of an inbox item on `machine`.
+    pub(super) fn inbox(&mut self, machine: &Option<String>, key: InboxKey) {
+        let effect = self.shared().workspaces.inbox(machine, key);
+        if effect.close {
+            self.list = None;
         }
+        self.apply(effect);
     }
 
     fn check(&mut self, worktree: u64, key: CheckKey) {

@@ -30,6 +30,7 @@ mod checks;
 mod cli;
 mod integrations;
 mod loops;
+mod machines;
 mod projects;
 mod recipes;
 mod review;

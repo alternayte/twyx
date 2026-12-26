@@ -114,7 +114,12 @@ twyx reads `~/.config/twyx/config.toml`. A missing file means the defaults. [doc
 
 ## Over SSH
 
-Install twyx on the remote host and run `twyx` there. [docs/ssh.md](docs/ssh.md) tells you how to keep panes after you log out and how to copy to your local clipboard.
+Install twyx on the other machine. Then use one of these:
+
+- Run `twyx machine add <host>` here. The workspaces, agents and inbox of that machine then show in your own TUI and desktop app, beside those of this one.
+- Run `twyx` there, in an SSH session.
+
+[docs/ssh.md](docs/ssh.md) describes both. It also tells you how to keep panes after you log out and how to copy to your local clipboard.
 
 ## When something is wrong
 

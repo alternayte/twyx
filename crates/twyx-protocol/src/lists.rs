@@ -6,8 +6,7 @@ use twyx_core::keys::{Chord, Key};
 use twyx_core::landing::State;
 use twyx_core::text::width;
 
-use crate::client::{CheckInfo, InboxItem, Overview};
-use crate::palette::Choice;
+use crate::client::{CheckInfo, InboxItem, Overview, ToDaemon};
 
 /// What a key in the inbox list asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,13 +75,15 @@ pub fn open(item: &InboxItem) -> InboxKey {
 
 /// What shows an inbox item's pane: its leaf, wherever it is, or a new tab
 /// for a pane without one.
-pub fn jump(pane: u64, overview: Option<&Overview>) -> Choice {
+pub fn jump(pane: u64, overview: Option<&Overview>) -> ToDaemon {
     overview
         .into_iter()
         .flat_map(|overview| &overview.workspaces)
         .flat_map(|workspace| &workspace.panes)
         .find(|each| each.pane == pane)
-        .map_or(Choice::Pane(pane), |each| Choice::Leaf(each.leaf))
+        .map_or(ToDaemon::ShowPane { pane }, |each| ToDaemon::FocusLeaf {
+            leaf: each.leaf,
+        })
 }
 
 /// The keys of the inbox list, for its hint line: the way out first, and two
@@ -170,12 +171,17 @@ pub fn age(ms: u64) -> String {
     }
 }
 
-/// Where an inbox item is: ` · project / worktree`, or nothing.
+/// Where an inbox item is: ` · project / worktree`, after the machine when
+/// it is not this one; or nothing.
 pub fn place(item: &InboxItem) -> String {
-    match (&item.project, &item.worktree) {
+    let place = match (&item.project, &item.worktree) {
         (Some(project), Some(worktree)) => format!(" · {project} / {worktree}"),
         (Some(project), None) => format!(" · {project}"),
         (None, _) => String::new(),
+    };
+    match &item.machine {
+        Some(machine) => format!(" · {machine}{place}"),
+        None => place,
     }
 }
 
@@ -201,8 +207,12 @@ pub fn summary(item: &InboxItem) -> String {
 }
 
 /// An inbox item's state word: its mark's, else its reason's. A pane that
-/// asked for the user and has no state now waits no longer.
+/// asked for the user and has no state now waits no longer; what an item on
+/// a machine out of reach does now is not known.
 pub fn state(item: &InboxItem) -> &'static str {
+    if item.offline {
+        return "offline";
+    }
     if let Some(landing) = &item.landing {
         return landing.state.word();
     }

@@ -59,11 +59,13 @@ impl Daemon {
             return;
         };
         let ringing =
-            |client: &crate::daemon::Client| client.interactive && client.minor >= BELL_MINOR;
+            |client: &crate::daemon::Client| client.attended() && client.minor >= BELL_MINOR;
         let mut chosen: Vec<u64> = self
             .clients
             .iter()
-            .filter(|(_, client)| ringing(client) && client.workspace == workspace)
+            .filter(|(_, client)| {
+                ringing(client) && client.interactive && client.workspace == workspace
+            })
             .map(|(id, _)| *id)
             .collect();
         if chosen.is_empty() {
@@ -113,7 +115,7 @@ impl Daemon {
         let Some(client) = self
             .clients
             .values()
-            .filter(|client| client.interactive)
+            .filter(|client| client.attended())
             .max_by_key(|client| (client.focused, client.used))
         else {
             return;
@@ -161,7 +163,7 @@ impl Daemon {
         for client in self
             .clients
             .values()
-            .filter(|client| client.interactive && client.minor >= BELL_MINOR)
+            .filter(|client| client.attended() && client.minor >= BELL_MINOR)
         {
             self.post(
                 &client.out,
@@ -178,7 +180,7 @@ impl Daemon {
         let Some(client) = self.clients.get(&client) else {
             return;
         };
-        if client.interactive && client.minor >= BELL_MINOR {
+        if client.attended() && client.minor >= BELL_MINOR {
             self.post(
                 &client.out,
                 FromDaemon::Bells {

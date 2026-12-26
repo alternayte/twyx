@@ -336,3 +336,27 @@ pub const REMOTE_IMAGE_BYTES: u64 = 16 << 20;
 
 /// How long the desktop waits for one remote image.
 pub const REMOTE_IMAGE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long the first answer of another machine's daemon may take: SSH
+/// signs in, and the daemon may have to start.
+pub const MACHINE_WELCOME: Duration = Duration::from_secs(30);
+
+/// How long `ssh` tries to reach a machine.
+pub const MACHINE_CONNECT_SECONDS: u32 = 10;
+
+/// How long a machine may say nothing before the client asks whether it is
+/// still there, and how many questions in a row may go without an answer.
+pub const MACHINE_PING: Duration = Duration::from_secs(5);
+pub const MACHINE_MISSED: u32 = 2;
+
+/// How long a client waits before it tries a lost machine again: at first,
+/// and at most.
+pub const MACHINE_RETRY: Duration = Duration::from_secs(2);
+pub const MACHINE_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// How long an SSH connection that the user signed in on stays open with
+/// nothing on it, in seconds.
+pub const MACHINE_KEEP_SECONDS: u32 = 600;
+
+/// How long a login shell may take to say its `PATH`.
+pub const LOGIN_SHELL: Duration = Duration::from_secs(5);

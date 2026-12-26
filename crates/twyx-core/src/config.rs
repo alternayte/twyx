@@ -31,6 +31,8 @@ pub struct Config {
     pub notifications: Notifications,
     /// `[[check]]`: the user's checks, for every worktree.
     pub checks: Vec<crate::check::Check>,
+    /// `[[machine]]`: the other computers the clients show.
+    pub machines: Vec<crate::machine::Machine>,
     /// `[landing] method`: the commits a landing makes.
     pub landing: Method,
     /// `[clipboard] osc52`: which panes may set the clipboard.
@@ -143,6 +145,7 @@ impl Default for Config {
             default_agent: None,
             notifications: Notifications::default(),
             checks: Vec::new(),
+            machines: Vec::new(),
             landing: Method::default(),
             osc52: Osc52::default(),
             native_clipboard: true,
@@ -231,6 +234,8 @@ struct Raw {
     notifications: Option<RawNotifications>,
     #[serde(default)]
     check: Vec<crate::check::RawCheck>,
+    #[serde(default)]
+    machine: Vec<crate::machine::RawMachine>,
     landing: Option<RawLanding>,
     clipboard: Option<RawClipboard>,
     mouse: Option<RawMouse>,
@@ -465,6 +470,7 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         };
     }
     let checks = crate::check::read(raw.check, fail)?;
+    let machines = crate::machine::read(raw.machine, fail)?;
     let landing = match raw.landing.and_then(|landing| landing.method) {
         None => Method::default(),
         Some(method) => Method::from_name(method.get_ref()).ok_or_else(|| {
@@ -523,6 +529,7 @@ pub fn parse(file: &Path, text: &str) -> Result<Config, ConfigError> {
         default_agent,
         notifications,
         checks,
+        machines,
         landing,
         osc52,
         native_clipboard,

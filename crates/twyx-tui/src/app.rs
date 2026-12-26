@@ -34,12 +34,18 @@ use crate::reader::{self, PASTE_LIMIT, Timings};
 use crate::review::Action as ReviewAction;
 use crate::terminal::{self, Out, Signal};
 use twyx_protocol::connection as client;
+use twyx_protocol::machines::{Links, News, Trouble};
 use twyx_protocol::view::View;
 use twyx_protocol::workspaces::{Effect, Workspaces};
 
 /// Attaches the terminal client to the daemon, showing `workspace` when
-/// given and else the one a new client shows.
-pub fn attach(paths: &twyx_core::paths::Paths, workspace: Option<u64>) -> Result<()> {
+/// given and else the one a new client shows. `wanted` names a machine and
+/// what to show there once it answers.
+pub fn attach(
+    paths: &twyx_core::paths::Paths,
+    workspace: Option<u64>,
+    wanted: Option<(String, String)>,
+) -> Result<()> {
     let config_file = paths.config.join("config.toml");
     // A bad config must not keep the user from their panes: the defaults
     // apply, and the status bar shows the error until a reload fixes it.
@@ -77,6 +83,7 @@ pub fn attach(paths: &twyx_core::paths::Paths, workspace: Option<u64>) -> Result
         &config_file,
         config_error,
         workspace.is_none(),
+        wanted,
     );
     screen.stop();
     result
@@ -128,6 +135,8 @@ enum Wake {
     /// A connection to a daemon after the last one went away, or why none
     /// came.
     Reconnected(Result<client::Parts>),
+    /// News of another machine.
+    Machine(twyx_protocol::machines::Event),
 }
 
 /// The most terminal events handled before the screen is drawn again: a
@@ -181,7 +190,8 @@ fn watch_terminal(screen: &mut Screen, wake: &std::sync::mpsc::Sender<Wake>) -> 
 fn reconnect(
     paths: &twyx_core::paths::Paths,
     size: (u16, u16),
-    workspace: Option<u64>,
+    // `None` when another machine is in view.
+    view: Option<Option<u64>>,
     wake: &std::sync::mpsc::Sender<Wake>,
 ) {
     let paths = paths.clone();
@@ -191,7 +201,14 @@ fn reconnect(
         let answer = loop {
             // A daemon from another build that others use is kept; this
             // client cannot ask in the middle of a screen.
-            let attempt = client::attach(&paths, size.0, size.1, true, workspace, |_| false);
+            let attempt = client::attach(
+                &paths,
+                size.0,
+                size.1,
+                view.is_some(),
+                view.flatten(),
+                |_| false,
+            );
             match attempt {
                 Ok(connection) => break Ok(connection.split()),
                 Err(error) if Instant::now() >= deadline => {
@@ -435,10 +452,12 @@ fn run(
     config_error: Option<String>,
     // Whether the first workspace shown starts its first pane here; a
     // workspace opened by path starts in its own directory.
-    here: bool,
+    mut here: bool,
+    wanted: Option<(String, String)>,
 ) -> Result<()> {
     let mut keymap = config.keymap;
     let default_agent = config.default_agent;
+    let machines = config.machines;
     let mut watch = twyx_core::config::Watch::new(config_file);
     // The last reload's error, until a good one replaces it.
     let mut notice: Option<String> = config_error;
@@ -446,7 +465,9 @@ fn run(
     let mut daemon = connection.split();
     forward(&mut daemon, &wake_tx);
     watch_terminal(screen, &wake_tx)?;
-    let mut from_daemon: std::collections::VecDeque<FromDaemon> = std::collections::VecDeque::new();
+    // What each machine's connection brought, in the order it came.
+    let mut heard: std::collections::VecDeque<(Option<String>, News)> =
+        std::collections::VecDeque::new();
     // Terminal events and signals, in the order they came.
     let mut from_terminal: std::collections::VecDeque<Wake> = std::collections::VecDeque::new();
     // Where each held key's press went.
@@ -487,6 +508,16 @@ fn run(
         .is_some()
         .then(|| input::Unasked::new(Instant::now()));
     let mut workspaces = Workspaces::new(false, Some(crate::chrome::dialog::fits));
+    workspaces.wanted = wanted;
+    workspaces.machines(&machines);
+    // Each other machine has a connection and a thread of its own.
+    let mut links = Links::new(paths, {
+        let wake = wake_tx.clone();
+        move |event| wake.send(Wake::Machine(event)).is_ok()
+    });
+    links.keep(&machines);
+    // What the status bar says while the machine in view is not there.
+    let mut away: Option<String> = None;
     let mut reviews = crate::review::Reviews::default();
     let mut documents = Documents::default();
     let mut tops = Tops::default();
@@ -517,8 +548,15 @@ fn run(
                 keymap: &keymap,
                 selection: mouse.selection(),
                 overlay: overlay.as_ref(),
-                notice: workspaces.message.as_deref().or(notice.as_deref()),
+                notice: workspaces
+                    .message
+                    .as_deref()
+                    .or(away.as_deref())
+                    .or(notice.as_deref()),
                 overview: workspaces.overview.as_ref(),
+                machine: workspaces.view.as_deref(),
+                away: away.is_some(),
+                elsewhere: workspaces.listed(),
                 inbox: &workspaces.inbox,
                 bells: &workspaces.bells,
                 reviews: &reviews,
@@ -546,10 +584,65 @@ fn run(
             }
         };
     }
+    // Shows the machine that `daemon` is now, on the workspace the client
+    // showed there last. Nothing of the one before stays: two daemons use
+    // the same numbers.
+    macro_rules! enter {
+        ($workspace:expr) => {{
+            let (cols, rows) = tab_area(size.0, size.1, workspaces.docked);
+            let _ = daemon.outgoing.send(ToDaemon::Attend {
+                cols,
+                rows,
+                workspace: $workspace,
+            });
+            if let Some(colours) = screen.pane_colours() {
+                let _ = daemon.outgoing.send(ToDaemon::Colours(colours));
+            }
+            client_id = daemon.hello.client;
+            known(&mut panes, &daemon.hello.panes);
+            views.clear();
+            unreadable = Unreadable::default();
+            mouse = Mouse::new(mouse.notch, daemon.hello.minor >= 18);
+            mouse.selects = daemon.hello.minor >= 20;
+            mouse.moves_tabs = daemon.hello.minor >= twyx_protocol::client::TABS_MINOR;
+            reviews = crate::review::Reviews::default();
+            documents = Documents::default();
+            tops = Tops::default();
+            held.clear();
+            early = Early::default();
+            follow = Follow::default();
+            // The client's own directory is for its first workspace only.
+            here = false;
+            first_pane_pending = false;
+            copy_open = false;
+            overlay = None;
+            keymap.reset();
+            dirty = true;
+        }};
+    }
+    // Puts another machine in view; whether it is there.
+    macro_rules! turn {
+        ($machine:expr) => {{
+            let shown = follow.workspace.as_ref().map(|shown| shown.workspace);
+            let (next, turned) = workspaces.turn($machine, shown, daemon);
+            daemon = next;
+            if let Some(workspace) = turned {
+                enter!(workspace);
+            }
+            turned.is_some()
+        }};
+    }
     // Sends an effect's requests and takes its overlay.
     macro_rules! apply {
         ($effect:expr) => {{
-            let effect: Effect = $effect;
+            let mut effect: Effect = $effect;
+            if let Some(machine) = effect.view.take() {
+                if turn!(machine) {
+                    workspaces.sets_up(effect.setup.take());
+                } else {
+                    effect = Effect::default();
+                }
+            }
             for request in effect.requests {
                 let _ = daemon.outgoing.send(request);
             }
@@ -575,9 +668,13 @@ fn run(
             }
             if effect.resized {
                 sidebar_choice = Some(workspaces.docked);
-                let _ = daemon.outgoing.send(ToDaemon::KeepSidebar {
+                // This machine's daemon keeps it for the next client here.
+                let keep = ToDaemon::KeepSidebar {
                     open: workspaces.docked,
-                });
+                };
+                for request in workspaces.aside(&None, keep).requests {
+                    let _ = daemon.outgoing.send(request);
+                }
                 screen.emitter.invalidate();
                 let (cols, rows) = tab_area(size.0, size.1, workspaces.docked);
                 let _ = daemon.outgoing.send(ToDaemon::Resize { cols, rows });
@@ -589,12 +686,53 @@ fn run(
         let mut lost = std::mem::take(&mut gone);
         while let Ok(woken) = wake.try_recv() {
             match woken {
-                Wake::Daemon(Some(message)) => from_daemon.push_back(*message),
+                Wake::Daemon(Some(message)) => {
+                    heard.push_back((None, News::Message(message)));
+                }
                 Wake::Daemon(None) => lost = true,
+                Wake::Machine(event) if links.current(&event) => {
+                    heard.push_back((Some(event.machine), event.news));
+                }
+                Wake::Machine(_) => {}
                 woken => from_terminal.push_back(woken),
             }
         }
-        while let Some(message) = from_daemon.pop_front() {
+        while let Some((machine, news)) = heard.pop_front() {
+            let message = match news {
+                News::Message(message) => *message,
+                News::Up(parts) => {
+                    dirty = true;
+                    // The machine in view is back: its panes went on.
+                    if let Some(parts) = workspaces.connected(&machine, *parts) {
+                        let (shown, leaf) = (
+                            follow.workspace.as_ref().map(|shown| shown.workspace),
+                            follow.leaf,
+                        );
+                        daemon = parts;
+                        enter!(shown);
+                        if let Some(leaf) = leaf {
+                            let _ = daemon.outgoing.send(ToDaemon::FocusLeaf { leaf });
+                        }
+                    }
+                    continue;
+                }
+                News::Down(trouble) => {
+                    dirty = true;
+                    apply!(workspaces.lost(&machine, trouble));
+                    continue;
+                }
+            };
+            if machine != workspaces.view {
+                dirty = true;
+                match message {
+                    FromDaemon::Notify {
+                        title, body, sound, ..
+                    } => screen.notify(&title, &workspaces.titled(&machine, &body), sound)?,
+                    FromDaemon::Bell { .. } => screen.write("\x07")?,
+                    message => apply!(workspaces.hear(&machine, message)),
+                }
+                continue;
+            }
             if let Some(Overlay::Dialog(dialog)) = &mut overlay {
                 dialog.hear(&message);
             }
@@ -690,14 +828,7 @@ fn run(
                 }
                 FromDaemon::Notify {
                     title, body, sound, ..
-                } => {
-                    if let Some(form) = screen.notice {
-                        screen.write(&form.encode(&title, &body))?;
-                    }
-                    if sound {
-                        screen.write("\x07")?;
-                    }
-                }
+                } => screen.notify(&title, &workspaces.titled(&machine, &body), sound)?,
                 // The daemon rings each client at most once a second.
                 FromDaemon::Bell { .. } => screen.write("\x07")?,
                 FromDaemon::Unsupported { major, minor, .. } => {
@@ -705,7 +836,9 @@ fn run(
                 }
                 // Only this client's own first pane, refused, leaves
                 // nothing to show.
-                FromDaemon::Refused { reason } if first_pane_pending && follow.is_empty() => {
+                FromDaemon::Refused { reason }
+                    if first_pane_pending && follow.is_empty() && machine.is_none() =>
+                {
                     anyhow::bail!("{reason}")
                 }
                 FromDaemon::Pane(info) => {
@@ -715,8 +848,13 @@ fn run(
                     panes.remove(&pane);
                     views.remove(&pane);
                 }
-                FromDaemon::Welcome(_)
-                | FromDaemon::Opened { .. }
+                // The answer to a client that comes back into this view.
+                FromDaemon::Welcome(hello) => {
+                    client_id = hello.client;
+                    known(&mut panes, &hello.panes);
+                    daemon.hello = hello;
+                }
+                FromDaemon::Opened { .. }
                 | FromDaemon::Switched { .. }
                 | FromDaemon::Recipes(_)
                 | FromDaemon::RecipeOpened { .. }
@@ -759,10 +897,15 @@ fn run(
             }
         }
 
-        if lost {
+        if lost && workspaces.view.is_some() {
+            // Another machine is in view, and goes on.
+            workspaces.lost(&None, Trouble::Offline("the daemon ended".to_owned()));
+            reconnect(paths, size, None, &wake_tx);
+            dirty = true;
+        } else if lost {
             let area = tab_area(size.0, size.1, workspaces.docked);
             let shown = follow.workspace.as_ref().map(|shown| shown.workspace);
-            reconnect(paths, area, shown, &wake_tx);
+            reconnect(paths, area, Some(shown), &wake_tx);
             keymap.reset();
             held.clear();
             let detach = keymap
@@ -775,6 +918,8 @@ fn run(
             // one does, as typing does in a slow terminal; the detach key
             // still leaves, and a signal still ends the client.
             let mut typed: Vec<Wake> = Vec::new();
+            // News of other machines waits too.
+            let mut news: Vec<Wake> = Vec::new();
             // Input sent to the lost daemon that never reached it.
             let unsent = std::sync::Arc::clone(&daemon.unsent);
             let lost_at = Instant::now();
@@ -800,6 +945,10 @@ fn run(
                         None => continue,
                     },
                     Ok(Wake::Daemon(_)) => continue,
+                    Ok(machine @ Wake::Machine(_)) => {
+                        news.push(machine);
+                        continue;
+                    }
                     // The colours go to the next daemon once it answers.
                     Ok(Wake::Report(report)) => {
                         if screen.report(report)?.is_some() {
@@ -826,6 +975,9 @@ fn run(
                     _ => {}
                 }
             };
+            for event in news {
+                let _ = wake_tx.send(event);
+            }
             workspaces.message = None;
             keymap.reset();
             // Typing from long ago is not replayed: what the user meant by
@@ -881,12 +1033,19 @@ fn run(
         if follow.is_empty() {
             // The last pane closed: the client has nothing left to show.
             if follow.had_panes {
-                return Ok(());
+                if workspaces.view.is_none() {
+                    return Ok(());
+                }
+                follow.had_panes = false;
+                follow.asked = true;
+                apply!(workspaces.go_home());
+                continue;
             }
-            if !follow.asked {
+            if !follow.asked && !workspaces.waits() {
                 follow.asked = true;
                 first_pane_pending = true;
-                let first = follow.workspace.as_ref().map(|shown| shown.workspace) == follow.first;
+                let first = follow.first.is_some()
+                    && follow.workspace.as_ref().map(|shown| shown.workspace) == follow.first;
                 let _ = daemon.outgoing.send(ToDaemon::NewPane {
                     launch: Launch::Shell,
                     // Elsewhere the daemon starts it in the workspace's directory.
@@ -907,7 +1066,8 @@ fn run(
             }
         }
         follow.shown = follow.focused_pane();
-        workspaces.refresh(follow.workspace.as_ref(), follow.leaf, &panes);
+        dirty |= workspaces.refresh(follow.workspace.as_ref(), follow.leaf, &panes);
+        away = workspaces.away();
         agent_seen |= workspaces
             .overview
             .iter()
@@ -929,9 +1089,11 @@ fn run(
             let _ = daemon.outgoing.send(ToDaemon::ShowSidebar {
                 shown: sidebar_shown,
             });
+            workspaces.sidebar_shows(sidebar_shown);
         }
 
         if let Some(reloaded) = watch.poll() {
+            dirty = true;
             match reloaded {
                 Ok(config) => {
                     notice = config.notice();
@@ -940,11 +1102,13 @@ fn run(
                     native_clipboard = config.native_clipboard;
                     screen.retheme(config.theme);
                     screen.emitter.invalidate();
+                    let effect = workspaces.machines(&config.machines);
+                    links.keep(&config.machines);
+                    apply!(effect);
                 }
                 // A bad file keeps the last good config.
                 Err(error) => notice = Some(error.brief()),
             }
-            dirty = true;
         }
 
         // Copy mode the keymap left without saying so closes in the pane, so
@@ -998,7 +1162,13 @@ fn run(
             Some(woken) => woken,
             None => match wake.recv_timeout(tick) {
                 Ok(Wake::Daemon(Some(message))) => {
-                    from_daemon.push_back(*message);
+                    heard.push_back((None, News::Message(message)));
+                    continue;
+                }
+                Ok(Wake::Machine(event)) => {
+                    if links.current(&event) {
+                        heard.push_back((Some(event.machine), event.news));
+                    }
                     continue;
                 }
                 Ok(Wake::Daemon(None)) => {
@@ -1027,8 +1197,19 @@ fn run(
                 }
                 continue;
             }
-            // Only a lost connection waits for these.
-            Wake::Daemon(_) | Wake::Reconnected(_) => continue,
+            // This machine's daemon is back while another is in view.
+            Wake::Reconnected(Ok(mut parts)) => {
+                forward(&mut parts, &wake_tx);
+                workspaces.connected(&None, parts);
+                dirty = true;
+                continue;
+            }
+            Wake::Reconnected(Err(_)) => {
+                reconnect(paths, size, None, &wake_tx);
+                continue;
+            }
+            // The loop took these above.
+            Wake::Daemon(_) | Wake::Machine(_) => continue,
         };
         if event == Event::FocusGained {
             screen.focus_gained()?;
@@ -1131,22 +1312,12 @@ fn run(
                             apply!(effect);
                             None
                         }
-                        OverlayOutcome::Loop(key) => {
-                            let effect = workspaces.inbox_loop(key);
-                            if effect.dialog.is_some()
-                                || matches!(key, twyx_protocol::lists::InboxKey::CleanUp(_))
-                            {
+                        OverlayOutcome::Inbox { machine, key } => {
+                            let effect = workspaces.inbox(&machine, key);
+                            if effect.close {
                                 overlay = None;
                             }
                             apply!(effect);
-                            None
-                        }
-                        OverlayOutcome::Inbox { item, dismiss } => {
-                            let _ = daemon.outgoing.send(if dismiss {
-                                ToDaemon::Dismiss { item }
-                            } else {
-                                ToDaemon::MarkUnread { item }
-                            });
                             None
                         }
                         OverlayOutcome::Confirmed {
@@ -1174,9 +1345,7 @@ fn run(
                             match choice {
                                 Choice::Command(command) => Some(command),
                                 choice => {
-                                    if let Some(request) = choice.request() {
-                                        let _ = daemon.outgoing.send(request);
-                                    }
+                                    apply!(workspaces.choose(choice));
                                     None
                                 }
                             }
@@ -1399,6 +1568,11 @@ fn run(
                     Some(Command::Integrations) => {
                         keymap.reset();
                         match twyx_protocol::offers::integrations_offer(paths) {
+                            // They go into the agents' files on this machine.
+                            _ if workspaces.view.is_some() => {
+                                workspaces.message =
+                                    Some("this installs on this machine; show it first".to_owned());
+                            }
                             Ok(offer) => overlay = Some(Overlay::Dialog(offer)),
                             Err(why) => workspaces.message = Some(why),
                         }
@@ -1503,11 +1677,11 @@ fn run(
                         && let Some(row) =
                             Sidebar::row_at(workspaces.rows.len(), cursor, area, event.row)
                     {
-                        if let Some(request) = workspaces.open(row) {
+                        if workspaces.rows[row].target.is_some() {
                             workspaces.cursor = row;
-                            let _ = daemon.outgoing.send(request);
                         }
                         keymap.reset();
+                        apply!(workspaces.open(row));
                     }
                     continue;
                 }
@@ -1568,6 +1742,9 @@ fn run(
             }
             other => {
                 if let Some(event) = input::to_input(other) {
+                    if let InputEvent::Focus(focused) = event {
+                        workspaces.focus_is(focused);
+                    }
                     let _ = daemon.outgoing.send(ToDaemon::Input(event));
                 }
             }
@@ -1865,6 +2042,16 @@ impl Screen {
             .until(Instant::now() + twyx_core::tuning::RECOLOUR_GAP);
         Out.write_all(probe::COLOUR_QUERIES)
             .context("ask the terminal for its colours")
+    }
+
+    fn notify(&mut self, title: &str, body: &str, sound: bool) -> Result<()> {
+        if let Some(form) = self.notice {
+            self.write(&form.encode(title, body))?;
+        }
+        if sound {
+            self.write("\x07")?;
+        }
+        Ok(())
     }
 
     fn write(&mut self, bytes: &str) -> Result<()> {

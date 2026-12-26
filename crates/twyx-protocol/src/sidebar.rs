@@ -21,12 +21,16 @@ pub enum Target {
     Open(String),
     /// Focus this pane, in its workspace.
     Pane(LeafId),
+    /// Show the machine, where the client was on it last.
+    Machine,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     /// A section's name, or the blank line before it. Nothing to choose.
     Heading,
+    /// A machine's name, over its rows; only once there is more than one.
+    Machine,
     Project,
     Worktree,
     Workspace,
@@ -39,15 +43,16 @@ pub struct Row {
     /// How far the row is indented: 0 for a project or a loose workspace.
     pub depth: u8,
     pub label: String,
-    /// The state of an agent session or of a worktree's landing, in a word;
-    /// empty on any other row.
+    /// The state of an agent session, of a worktree's landing or of the
+    /// connection to a machine, in a word; empty on any other row.
     pub word: String,
     /// The branch of a worktree, `detached` when HEAD is; the workspace of
     /// an agent session, after its pane's name when the workspace runs more
     /// than one of its kind.
     pub detail: String,
-    /// The ports of its worktree, for the status bar.
-    pub ports: String,
+    /// For the status bar: the ports of its worktree, or why its machine is
+    /// not there.
+    pub note: String,
     pub dirty: bool,
     /// The row of the workspace the client shows, or of its focused pane.
     pub current: bool,
@@ -62,6 +67,10 @@ pub struct Row {
     /// The pane, or a pane the row holds, rang its bell unseen. See
     /// [`ring`].
     pub bell: bool,
+    /// The machine the row's ids belong to; `None` is the client's own.
+    pub machine: Option<String>,
+    /// Whether that machine is out of reach, so the row may be old.
+    pub offline: bool,
 }
 
 /// The rows, in order. `shown` is the client's workspace and `focused` its
@@ -92,7 +101,7 @@ pub fn rows(
                     label: title(pane.pane),
                     word: String::new(),
                     detail: String::new(),
-                    ports: ports(overview, summary.worktree),
+                    note: ports(overview, summary.worktree),
                     dirty: false,
                     current: shown == Some(summary.workspace) && focused == Some(pane.leaf),
                     target: Some(Target::Pane(pane.leaf)),
@@ -100,6 +109,8 @@ pub fn rows(
                     project,
                     mark: pane.mark,
                     bell: false,
+                    machine: None,
+                    offline: false,
                 });
             }
         };
@@ -129,7 +140,7 @@ pub fn rows(
                 label: project.name.clone(),
                 word: String::new(),
                 detail: String::new(),
-                ports: String::new(),
+                note: String::new(),
                 dirty: false,
                 current: summary.is_some_and(|summary| shown == Some(summary.workspace)),
                 target: summary.map(|summary| Target::Workspace(summary.workspace)),
@@ -137,6 +148,8 @@ pub fn rows(
                 project: Some(project.project),
                 mark: summary.and_then(rollup),
                 bell: false,
+                machine: None,
+                offline: false,
             });
             if let Some(summary) = summary {
                 panes(&mut rows, summary, 1, Some(project.project));
@@ -153,7 +166,7 @@ pub fn rows(
             label: project.name.clone(),
             word: String::new(),
             detail: String::new(),
-            ports: String::new(),
+            note: String::new(),
             dirty: false,
             current: false,
             target: main.map(target).or_else(|| own.map(Target::Workspace)),
@@ -167,6 +180,8 @@ pub fn rows(
                     .filter_map(rollup),
             ),
             bell: false,
+            machine: None,
+            offline: false,
         });
         for worktree in &project.worktrees {
             rows.push(Row {
@@ -178,7 +193,7 @@ pub fn rows(
                     .map_or("", twyx_core::landing::State::word)
                     .to_owned(),
                 detail: branch(worktree),
-                ports: worktree.ports().unwrap_or_default(),
+                note: worktree.ports().unwrap_or_default(),
                 dirty: worktree.git.as_ref().is_some_and(|git| git.changed > 0),
                 current: worktree.workspace.is_some() && worktree.workspace == shown,
                 target: Some(target(worktree)),
@@ -186,6 +201,8 @@ pub fn rows(
                 project: Some(project.project),
                 mark: worktree.workspace.and_then(workspace).and_then(rollup),
                 bell: false,
+                machine: None,
+                offline: false,
             });
             if let Some(summary) = worktree.workspace.and_then(workspace) {
                 panes(&mut rows, summary, 2, Some(project.project));
@@ -206,7 +223,7 @@ pub fn rows(
             label: summary.name.clone(),
             word: String::new(),
             detail: String::new(),
-            ports: String::new(),
+            note: String::new(),
             dirty: false,
             current: shown == Some(summary.workspace),
             target: Some(Target::Workspace(summary.workspace)),
@@ -214,6 +231,8 @@ pub fn rows(
             project: summary.project,
             mark: rollup(summary),
             bell: false,
+            machine: None,
+            offline: false,
         });
         panes(&mut rows, summary, 1, summary.project);
     }
@@ -226,6 +245,22 @@ pub fn rows(
     rows
 }
 
+/// The blank line before a machine's rows.
+pub(crate) fn blank() -> Row {
+    heading("")
+}
+
+/// A machine's own row, over its rows.
+pub(crate) fn machine(label: &str, word: String, note: String) -> Row {
+    Row {
+        kind: Kind::Machine,
+        word,
+        note,
+        target: Some(Target::Machine),
+        ..heading(label)
+    }
+}
+
 fn heading(label: &str) -> Row {
     Row {
         kind: Kind::Heading,
@@ -233,7 +268,7 @@ fn heading(label: &str) -> Row {
         label: label.to_owned(),
         word: String::new(),
         detail: String::new(),
-        ports: String::new(),
+        note: String::new(),
         dirty: false,
         current: false,
         target: None,
@@ -241,6 +276,8 @@ fn heading(label: &str) -> Row {
         project: None,
         mark: None,
         bell: false,
+        machine: None,
+        offline: false,
     }
 }
 
@@ -293,7 +330,7 @@ fn agents(
                 } else {
                     format!("{} · {}", title(pane.pane), summary.name)
                 },
-                ports: ports(overview, summary.worktree),
+                note: ports(overview, summary.worktree),
                 dirty: false,
                 current: shown == Some(summary.workspace) && focused == Some(pane.leaf),
                 target: Some(Target::Pane(pane.leaf)),
@@ -301,6 +338,8 @@ fn agents(
                 project: summary.project,
                 mark: pane.mark,
                 bell: false,
+                machine: None,
+                offline: false,
             });
         }
     }
@@ -328,7 +367,7 @@ pub fn ring(rows: &mut [Row], overview: &Overview, bells: &BTreeSet<u64>) {
     };
     for row in rows {
         row.bell = match (row.kind, &row.target) {
-            (Kind::Heading, _) => false,
+            (Kind::Heading | Kind::Machine, _) => false,
             (Kind::Pane, Some(Target::Pane(leaf))) => overview
                 .workspaces
                 .iter()
@@ -442,6 +481,7 @@ mod tests {
                     },
                     agent: (*pane == 6).then(|| "claude".to_owned()),
                     looped: None,
+                    name: format!("p{pane}"),
                 })
                 .collect(),
             clients: 0,

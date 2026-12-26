@@ -31,7 +31,7 @@ pub(super) struct Fade {
 pub(super) type Fades = HashMap<String, (Option<AgentState>, Option<AgentState>, Instant)>;
 
 fn fade_key(row: &Row) -> String {
-    format!("{:?}{:?}", row.kind, row.target)
+    format!("{:?}{:?}{:?}", row.machine, row.kind, row.target)
 }
 
 /// The mark cell of a row: the new mark over the fading old one. A row with
@@ -216,6 +216,35 @@ impl Terminal {
                 .text_color(tones.graphite)
                 .child(row.label.to_uppercase());
         }
+        if row.kind == Kind::Machine {
+            return div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(DESKTOP.gap))
+                .px(px(DESKTOP.pad * 2.0))
+                .pt(px(DESKTOP.gap * 2.0))
+                .pb(px(DESKTOP.gap))
+                .text_size(px(DESKTOP.size.caption))
+                .text_color(tones.graphite)
+                .when(selected, |line| line.bg(tones.selection))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        this.open_row(index, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(row.label.to_uppercase()),
+                )
+                .child(div().flex_shrink_0().child(row.word));
+        }
         let focused_pane = row.current && row.kind == Kind::Pane;
         // A branch named like its worktree says nothing new.
         let detail = if row.detail == row.label {
@@ -228,7 +257,8 @@ impl Terminal {
         let agent = !row.word.is_empty();
         let label_colour = if focused_pane {
             tones.accent
-        } else if row.kind == Kind::Pane {
+        } else if row.kind == Kind::Pane || row.offline {
+            // An old row must not look like a present one.
             tones.graphite
         } else {
             tones.ink
@@ -345,7 +375,7 @@ impl Terminal {
                 .text_color(tones.graphite)
                 .child(text)
         };
-        let choice = lists::open(&item);
+        let (choice, machine) = (lists::open(&item), item.machine.clone());
         div()
             .mx(px(DESKTOP.pad))
             .mb(px(DESKTOP.unit))
@@ -359,7 +389,7 @@ impl Terminal {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    this.inbox(choice);
+                    this.inbox(&machine, choice);
                     cx.notify();
                     cx.stop_propagation();
                 }),
@@ -396,28 +426,15 @@ impl Terminal {
             )))
     }
 
-    /// Shows a pane wherever it is.
-    pub(super) fn jump(&mut self, pane: u64) {
-        let choice = lists::jump(pane, self.shared().workspaces.overview.as_ref());
-        if let Some(request) = choice.request() {
-            self.request(request);
-        }
-    }
-
     /// Shows what a sidebar row stands for, and puts the cursor on it.
     pub(super) fn open_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        let request = {
-            let mut shared = self.shared();
-            let request = shared.workspaces.open(index);
-            if request.is_some() {
-                shared.workspaces.cursor = index;
-            }
-            request
-        };
-        if let Some(request) = request {
-            self.request(request);
-        }
         self.keymap.reset();
+        let effect = {
+            let mut shared = self.shared();
+            shared.workspaces.cursor = index;
+            shared.workspaces.open(index)
+        };
+        self.apply(effect);
         cx.notify();
     }
 }

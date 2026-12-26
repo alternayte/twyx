@@ -169,7 +169,7 @@ impl Daemon {
     fn notice_client(&self) -> Option<&crate::daemon::Client> {
         self.clients
             .values()
-            .filter(|client| client.interactive)
+            .filter(|client| client.attended())
             .max_by_key(|client| (client.focused, client.used))
     }
 
@@ -418,6 +418,8 @@ impl Daemon {
                     review: (item.reason == Reason::Review)
                         .then(|| self.review_item(pane))
                         .flatten(),
+                    machine: None,
+                    offline: false,
                 })
             })
             .collect();
@@ -448,6 +450,8 @@ impl Daemon {
             looped: None,
             landing: Some(LandingItem { worktree, state }),
             review: None,
+            machine: None,
+            offline: false,
         })
     }
 }

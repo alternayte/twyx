@@ -12,15 +12,19 @@ use crate::client::{
     WorkspaceInfo,
 };
 use crate::dialog::{Dialog, Purpose};
+use crate::elsewhere::Known;
 use crate::field::Field;
 use crate::landing::{self, LandingKey};
 use crate::lists::{CheckKey, InboxKey};
+use crate::palette::Choice;
 use crate::sidebar::{self, Kind, Row, Target};
 use crate::task::TaskForm;
 
 /// What a command or an answer asks of the client.
 #[derive(Debug, Default, PartialEq)]
 pub struct Effect {
+    /// Put this machine in view first; `None` in it is the client's own.
+    pub view: Option<Option<String>>,
     pub requests: Vec<ToDaemon>,
     pub dialog: Option<Dialog>,
     /// Open the workspace switcher.
@@ -33,12 +37,36 @@ pub struct Effect {
     pub close: bool,
     /// Open the landing view of this worktree.
     pub landing: Option<u64>,
+    /// The worktree whose setup the requests ask for, on the machine that
+    /// comes into view.
+    pub setup: Option<u64>,
+}
+
+/// A workspace on its machine: two daemons use the same numbers.
+type On = (Option<String>, u64);
+
+/// What a worktree action applies to.
+struct Subject {
+    machine: Option<String>,
+    project: Option<u64>,
+    worktree: Option<u64>,
 }
 
 #[derive(Debug, Default)]
 pub struct Workspaces {
     pub overview: Option<Overview>,
-    /// The inbox, newest first, as the daemon last sent it.
+    /// The machine in view, by its name in the config; `None` is the one the
+    /// client runs on. The overview and the bells are its own.
+    pub view: Option<String>,
+    /// This machine, and the others the client shows.
+    pub(crate) home: Known,
+    pub(crate) others: Vec<Known>,
+    /// What `twyx attach <machine>:<name>` asked for, until the machine
+    /// says what it has.
+    pub wanted: Option<(String, String)>,
+    pub(crate) sidebar_shown: bool,
+    pub(crate) focused: bool,
+    /// The inbox of every machine, newest first.
     pub inbox: Vec<InboxItem>,
     /// The panes that rang their bell unseen, as the daemon last sent them.
     pub bells: BTreeSet<u64>,
@@ -76,34 +104,80 @@ impl Workspaces {
         Self {
             docked,
             fits,
+            focused: true,
+            home: Known::here(),
             ..Self::default()
         }
     }
 
-    /// Builds the rows again from the overview.
+    /// Builds the rows again from the overviews. Whether they changed, as
+    /// they also do with time.
     pub fn refresh(
         &mut self,
         shown: Option<&WorkspaceInfo>,
         focus: Option<LeafId>,
         panes: &HashMap<u64, PaneInfo>,
-    ) {
-        self.recent.observe(shown, focus);
-        let Some(overview) = &self.overview else {
-            self.rows.clear();
-            return;
-        };
-        self.rows = sidebar::rows(
-            overview,
-            shown.map(|shown| shown.workspace),
-            focus,
-            |pane| {
-                panes
-                    .get(&pane)
-                    .map(|pane| pane.name.clone())
-                    .unwrap_or_default()
-            },
-        );
-        sidebar::ring(&mut self.rows, overview, &self.bells);
+    ) -> bool {
+        self.recent.observe(&self.view, shown, focus);
+        let mut rows = Vec::new();
+        for known in self.every() {
+            let name = known.name();
+            let in_view = name == self.view;
+            let (overview, bells) = if in_view {
+                (self.overview.as_ref(), &self.bells)
+            } else {
+                (known.overview.as_ref(), &known.bells)
+            };
+            let mut group = overview.map_or_else(Vec::new, |overview| {
+                let title = |pane: u64| match panes.get(&pane).filter(|_| in_view) {
+                    Some(pane) => pane.name.clone(),
+                    None => overview
+                        .workspaces
+                        .iter()
+                        .flat_map(|workspace| &workspace.panes)
+                        .find(|each| each.pane == pane)
+                        .map(|each| each.name.clone())
+                        .unwrap_or_default(),
+                };
+                let mut rows = sidebar::rows(
+                    overview,
+                    shown.filter(|_| in_view).map(|shown| shown.workspace),
+                    focus.filter(|_| in_view),
+                    title,
+                );
+                sidebar::ring(&mut rows, overview, bells);
+                rows
+            });
+            if !self.others.is_empty() {
+                // The machine's name stands where its spaces' heading was.
+                let own = known.row();
+                match group.first_mut() {
+                    Some(heading) => *heading = own,
+                    None => group.push(own),
+                }
+                for row in &mut group {
+                    row.machine.clone_from(&name);
+                    if known.is_down() {
+                        // An old state must not look like a present one.
+                        row.offline = true;
+                        row.mark = None;
+                        row.bell = false;
+                        if row.kind != Kind::Machine {
+                            row.word.clear();
+                        }
+                    }
+                }
+                if !rows.is_empty() {
+                    rows.push(sidebar::blank());
+                }
+            }
+            rows.extend(group);
+        }
+        let changed = rows != self.rows;
+        self.rows = rows;
+        if self.rows.is_empty() {
+            return changed;
+        }
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         if self
             .rows
@@ -112,6 +186,7 @@ impl Workspaces {
         {
             self.cursor = self.step(self.cursor, true).unwrap_or(self.cursor);
         }
+        changed
     }
 
     /// The next row the cursor can stand on, past headings.
@@ -136,38 +211,49 @@ impl Workspaces {
         }
     }
 
-    /// The request that shows a row's workspace, worktree or pane.
-    pub fn open(&self, index: usize) -> Option<ToDaemon> {
-        Some(match self.rows.get(index)?.target.clone()? {
-            Target::Workspace(workspace) => ToDaemon::SwitchWorkspace { workspace },
-            Target::Open(path) => ToDaemon::Open { path, switch: true },
-            Target::Pane(leaf) => ToDaemon::FocusLeaf { leaf },
-        })
+    /// Shows a row's workspace, worktree, pane or machine.
+    pub fn open(&mut self, index: usize) -> Effect {
+        match self.rows.get(index) {
+            Some(Row {
+                target: Some(target),
+                machine,
+                ..
+            }) => self.show_target(machine.clone(), target.clone()),
+            _ => Effect::default(),
+        }
     }
 
-    /// The workspaces in sidebar order, for next and previous.
-    fn order(&self) -> Vec<u64> {
-        let mut order = Vec::new();
+    /// The workspaces in sidebar order, each on its machine, and whether it
+    /// is out of reach.
+    fn order(&self) -> Vec<(On, bool)> {
+        let mut order: Vec<(On, bool)> = Vec::new();
         for row in &self.rows {
             if let Some(Target::Workspace(workspace)) = row.target
                 && row.kind != Kind::Pane
-                && !order.contains(&workspace)
             {
-                order.push(workspace);
+                let on = (row.machine.clone(), workspace);
+                if order.iter().all(|(seen, _)| *seen != on) {
+                    order.push((on, row.offline));
+                }
             }
         }
         order
     }
 
-    /// The project and worktree a worktree action applies to: the cursor's
-    /// row in workspace mode, else the shown workspace.
-    fn subject(&self, in_mode: bool, shown: Option<&WorkspaceInfo>) -> (Option<u64>, Option<u64>) {
+    /// What a worktree action applies to: the cursor's row in workspace
+    /// mode, else the shown workspace.
+    fn subject(&self, in_mode: bool, shown: Option<&WorkspaceInfo>) -> Subject {
         if in_mode && let Some(row) = self.rows.get(self.cursor) {
-            return (row.project, row.worktree);
+            return Subject {
+                machine: row.machine.clone(),
+                project: row.project,
+                worktree: row.worktree,
+            };
         }
         let worktree = shown.and_then(|shown| shown.worktree.as_ref());
-        (
-            worktree.map(|worktree| worktree.project).or_else(|| {
+        Subject {
+            machine: self.view.clone(),
+            project: worktree.map(|worktree| worktree.project).or_else(|| {
                 let id = shown?.workspace;
                 self.overview
                     .as_ref()?
@@ -176,17 +262,23 @@ impl Workspaces {
                     .find(|summary| summary.workspace == id)?
                     .project
             }),
-            worktree.map(|worktree| worktree.worktree),
-        )
+            worktree: worktree.map(|worktree| worktree.worktree),
+        }
     }
 
-    fn git_project(&self, project: u64) -> bool {
-        self.overview.as_ref().is_some_and(|overview| {
+    fn git_project(&self, machine: &Option<String>, project: u64) -> bool {
+        self.overview_on(machine).is_some_and(|overview| {
             overview
                 .projects
                 .iter()
                 .any(|entry| entry.project == project && entry.git)
         })
+    }
+
+    /// The worktree whose setup was asked for on the machine that just came
+    /// into view.
+    pub fn sets_up(&mut self, worktree: Option<u64>) {
+        self.setup_for = worktree.or(self.setup_for);
     }
 
     /// Runs one workspace command.
@@ -211,26 +303,35 @@ impl Workspaces {
                 self.cursor = self.step(self.cursor, down).unwrap_or(self.cursor);
             }
             Command::SidebarOpen => {
-                effect.requests.extend(self.open(self.cursor));
+                effect = self.open(self.cursor);
                 effect.leave = true;
             }
             Command::NextWorkspace | Command::PreviousWorkspace => {
-                let order = self.order();
+                let order: Vec<On> = self
+                    .order()
+                    .into_iter()
+                    .filter(|(_, offline)| !offline)
+                    .map(|(on, _)| on)
+                    .collect();
                 let at = shown
-                    .and_then(|shown| order.iter().position(|id| *id == shown.workspace))
+                    .and_then(|shown| {
+                        order.iter().position(|(machine, id)| {
+                            *machine == self.view && *id == shown.workspace
+                        })
+                    })
                     .unwrap_or(0);
                 let next = if command == Command::NextWorkspace {
                     (at + 1) % order.len().max(1)
                 } else {
                     (at + order.len().max(1) - 1) % order.len().max(1)
                 };
-                if let Some(workspace) = order.get(next) {
-                    self.show(*workspace, &mut effect);
+                if let Some(on) = order.get(next) {
+                    effect = self.show(on.clone());
                 }
             }
             Command::GoToWorkspace(number) => {
                 match self.order().get(usize::from(number).saturating_sub(1)) {
-                    Some(workspace) => self.show(*workspace, &mut effect),
+                    Some((on, _)) => effect = self.show(on.clone()),
                     None => self.message = Some(format!("no workspace {number}")),
                 }
                 effect.leave = true;
@@ -240,9 +341,10 @@ impl Workspaces {
                 match self
                     .recent
                     .last_workspace()
-                    .filter(|workspace| order.contains(workspace))
+                    .filter(|last| order.iter().any(|(on, _)| on == *last))
+                    .cloned()
                 {
-                    Some(workspace) => self.show(workspace, &mut effect),
+                    Some(on) => effect = self.show(on),
                     None => self.message = Some("no workspace to go back to".to_owned()),
                 }
                 effect.leave = true;
@@ -255,37 +357,64 @@ impl Workspaces {
                 Some(request) => effect.requests.push(request),
                 None => self.message = Some("no tab to go back to".to_owned()),
             },
-            Command::NewWorktree => match self.subject(in_mode, shown) {
-                (Some(project), _) if self.git_project(project) => {
-                    effect.dialog = Some(Dialog::Prompt {
-                        title: "new worktree: branch".to_owned(),
-                        text: Field::new(),
-                        purpose: Purpose::NewWorktree { project },
-                    });
+            Command::NewWorktree => {
+                let on = self.subject(in_mode, shown);
+                match on.project {
+                    Some(project) if self.git_project(&on.machine, project) => {
+                        effect = self.at(
+                            on.machine,
+                            Effect {
+                                dialog: Some(Dialog::Prompt {
+                                    title: "new worktree: branch".to_owned(),
+                                    text: Field::new(),
+                                    purpose: Purpose::NewWorktree { project },
+                                }),
+                                ..Effect::default()
+                            },
+                        );
+                    }
+                    _ => self.message = Some("not in a Git repository".to_owned()),
                 }
-                _ => self.message = Some("not in a Git repository".to_owned()),
-            },
+            }
             Command::OpenProject => {
                 effect.dialog = Some(Dialog::Prompt {
-                    title: "open project".to_owned(),
+                    title: self.view.as_ref().map_or_else(
+                        || "open project".to_owned(),
+                        |machine| format!("open project on {machine}"),
+                    ),
                     text: Field::with("~/"),
-                    purpose: Purpose::OpenProject,
+                    purpose: Purpose::OpenProject {
+                        completes: self.view.is_none(),
+                    },
                 });
                 effect.leave = true;
             }
-            Command::RemoveWorktree => match self.subject(in_mode, shown) {
-                (_, Some(worktree)) => {
-                    effect.requests.push(ToDaemon::PlanRemoval { worktree });
+            Command::RemoveWorktree | Command::SetupWorktree => {
+                let on = self.subject(in_mode, shown);
+                match on.worktree {
+                    Some(worktree) => {
+                        let setup = command == Command::SetupWorktree;
+                        effect = self.at(
+                            on.machine,
+                            Effect {
+                                requests: vec![if setup {
+                                    ToDaemon::Setup { worktree }
+                                } else {
+                                    ToDaemon::PlanRemoval { worktree }
+                                }],
+                                setup: setup.then_some(worktree),
+                                ..Effect::default()
+                            },
+                        );
+                        // A turn to another machine forgets what this one
+                        // was asked, so the client says this after it.
+                        if effect.view.is_none() {
+                            self.setup_for = effect.setup.take().or(self.setup_for);
+                        }
+                    }
+                    None => self.message = Some("no worktree here".to_owned()),
                 }
-                _ => self.message = Some("no worktree here".to_owned()),
-            },
-            Command::SetupWorktree => match self.subject(in_mode, shown) {
-                (_, Some(worktree)) => {
-                    self.setup_for = Some(worktree);
-                    effect.requests.push(ToDaemon::Setup { worktree });
-                }
-                _ => self.message = Some("no worktree here".to_owned()),
-            },
+            }
             _ => {}
         }
         effect
@@ -293,21 +422,44 @@ impl Workspaces {
 
     /// Shows a workspace, and moves the cursor to it: the worktree's row
     /// rather than its project's.
-    fn show(&mut self, workspace: u64, effect: &mut Effect) {
+    fn show(&mut self, (machine, workspace): On) -> Effect {
         let target = Some(Target::Workspace(workspace));
         let row = |kinds: &[Kind]| {
-            self.rows
-                .iter()
-                .position(|row| row.target == target && kinds.contains(&row.kind))
+            self.rows.iter().position(|row| {
+                row.target == target && row.machine == machine && kinds.contains(&row.kind)
+            })
         };
         if let Some(index) =
             row(&[Kind::Worktree, Kind::Workspace]).or_else(|| row(&[Kind::Project]))
         {
             self.cursor = index;
         }
-        effect
-            .requests
-            .push(ToDaemon::SwitchWorkspace { workspace });
+        self.show_target(machine, Target::Workspace(workspace))
+    }
+
+    /// Does what a palette entry stands for; a command runs in the client
+    /// instead.
+    pub fn choose(&mut self, choice: Choice) -> Effect {
+        let requests = choice.request().into_iter().collect();
+        let effect = Effect {
+            requests,
+            ..Effect::default()
+        };
+        match choice {
+            Choice::On { machine, .. } => self.at(machine, effect),
+            _ => effect,
+        }
+    }
+
+    /// Drops what the client asked the machine that was in view.
+    pub(crate) fn forget_asked(&mut self) {
+        self.switch_to_new = false;
+        self.setup_for = None;
+        self.checks = None;
+        self.landing = None;
+        self.landing_for = None;
+        self.files = Default::default();
+        self.message = None;
     }
 
     /// Takes a prompt's text.
@@ -352,9 +504,10 @@ impl Workspaces {
                 message: text.clone(),
             });
         }
-        if purpose == Purpose::OpenProject {
+        if let Purpose::OpenProject { .. } = purpose {
+            // Its machine's daemon knows the home directory there.
             effect.requests.push(ToDaemon::Open {
-                path: crate::files::home_expanded(&text),
+                path: text.clone(),
                 switch: true,
             });
         }
@@ -443,6 +596,12 @@ impl Workspaces {
                     .requests
                     .push(ToDaemon::TrustChecks { worktree, hash });
             }
+            Purpose::Reconnect { machine } => {
+                return self.ssh_pane(&machine, crate::machines::sign_in);
+            }
+            Purpose::InstallOn { machine } => {
+                return self.ssh_pane(&machine, crate::machines::install);
+            }
             Purpose::Close { what } => {
                 if key == 'y' {
                     effect.requests.push(ToDaemon::Close { what, ask: false });
@@ -456,7 +615,7 @@ impl Workspaces {
             | Purpose::RenameTab { .. }
             | Purpose::CopySearch { .. }
             | Purpose::OpenLink { .. }
-            | Purpose::OpenProject
+            | Purpose::OpenProject { .. }
             | Purpose::NewTask { .. }
             | Purpose::NewLoop { .. }
             | Purpose::LoopAnswer { .. }
@@ -472,7 +631,7 @@ impl Workspaces {
         let mut effect = Effect::default();
         match message {
             FromDaemon::Overview(overview) => self.overview = Some(overview.clone()),
-            FromDaemon::Inbox(items) => self.inbox = items.clone(),
+            FromDaemon::Inbox(items) => self.take_inbox(&self.view.clone(), items.clone()),
             FromDaemon::ReviewerStarted { agent, .. } => {
                 self.message = Some(format!(
                     "{agent} reviews in a tab of its own; its findings show here"
@@ -692,20 +851,33 @@ impl Workspaces {
         effect
     }
 
-    /// Does what a loop key or a landing in the inbox asks.
-    pub fn inbox_loop(&mut self, key: InboxKey) -> Effect {
+    /// Does what a key in the inbox asks of an item on `machine`. What can
+    /// be done without a look at the machine leaves the view as it is.
+    pub fn inbox(&mut self, machine: &Option<String>, key: InboxKey) -> Effect {
         let mut effect = Effect::default();
         match key {
+            InboxKey::Stay => return effect,
+            InboxKey::Close => {
+                effect.close = true;
+                return effect;
+            }
+            InboxKey::Unread(item) => return self.aside(machine, ToDaemon::MarkUnread { item }),
+            InboxKey::Dismiss(item) => return self.aside(machine, ToDaemon::Dismiss { item }),
             InboxKey::Continue(id) => {
+                return self.aside(machine, ToDaemon::ContinueLoop { id, answer: None });
+            }
+            InboxKey::Jump(pane) => {
+                effect.close = true;
                 effect
                     .requests
-                    .push(ToDaemon::ContinueLoop { id, answer: None });
+                    .push(crate::lists::jump(pane, self.overview_on(machine)));
             }
             InboxKey::Review(worktree) => effect.requests.push(ToDaemon::OpenReview {
                 worktree: Some(worktree),
             }),
             InboxKey::Landing(worktree) => effect.landing = Some(worktree),
             InboxKey::CleanUp(worktree) => {
+                effect.close = true;
                 effect.requests.push(ToDaemon::PlanRemoval { worktree });
             }
             InboxKey::Answer(id) => {
@@ -715,13 +887,12 @@ impl Workspaces {
                     purpose: Purpose::LoopAnswer { id },
                 });
             }
-            InboxKey::Stay
-            | InboxKey::Close
-            | InboxKey::Jump(_)
-            | InboxKey::Unread(_)
-            | InboxKey::Dismiss(_) => {}
         }
-        effect
+        let effect = self.at(machine.clone(), effect);
+        Effect {
+            close: effect.close || effect.view.is_some() || effect.dialog.is_some(),
+            ..effect
+        }
     }
 
     /// Takes a form's values.
@@ -1190,6 +1361,7 @@ mod tests {
                 mark: None,
                 agent: None,
                 looped: None,
+                name: String::new(),
             }],
             clients: 0,
         };
@@ -1216,19 +1388,19 @@ mod tests {
         // spaces, app, main, its pane, fix, default, its pane
         assert_eq!(workspaces.rows.len(), 7);
         assert_eq!(
-            workspaces.open(2),
-            Some(ToDaemon::SwitchWorkspace { workspace: 2 })
+            workspaces.open(2).requests,
+            [ToDaemon::SwitchWorkspace { workspace: 2 }]
         );
         assert_eq!(
-            workspaces.open(4),
-            Some(ToDaemon::Open {
+            workspaces.open(4).requests,
+            [ToDaemon::Open {
                 path: "/src/fix".to_owned(),
                 switch: true
-            })
+            }]
         );
         assert_eq!(
-            workspaces.open(6),
-            Some(ToDaemon::FocusLeaf { leaf: LeafId(1) })
+            workspaces.open(6).requests,
+            [ToDaemon::FocusLeaf { leaf: LeafId(1) }]
         );
         workspaces.cursor = 5;
         let effect = workspaces.command(Command::SidebarDown, true, None);
@@ -1474,12 +1646,11 @@ mod tests {
         };
         assert_eq!(text.as_str(), "~/");
         assert!(!text.selected(), "the path goes on from home");
-        let home = std::env::var("HOME").unwrap();
         let effect = workspaces.prompted(purpose, "~/code/app/".to_owned());
         assert_eq!(
             effect.requests,
             vec![ToDaemon::Open {
-                path: format!("{home}/code/app/"),
+                path: "~/code/app/".to_owned(),
                 switch: true,
             }]
         );

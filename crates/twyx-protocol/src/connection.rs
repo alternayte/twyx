@@ -44,6 +44,26 @@ pub fn connect(
 ) -> Result<Connection> {
     let stream = crate::peer::dial(socket)
         .with_context(|| format!("connect to the daemon on {}", socket.display()))?;
+    let hello = ClientHello {
+        major: MAJOR,
+        minor: MINOR,
+        build: crate::BUILD_ID.to_owned(),
+        cols,
+        rows,
+        interactive,
+        workspace,
+    };
+    greet(stream, hello, twyx_core::tuning::DAEMON_WELCOME_TIMEOUT).with_context(|| {
+        format!(
+            "the daemon on {} did not welcome this client",
+            socket.display()
+        )
+    })
+}
+
+/// Greets the daemon at the other end of `stream`, which may take `limit`
+/// to answer.
+pub(crate) fn greet(stream: UnixStream, hello: ClientHello, limit: Duration) -> Result<Connection> {
     let reader = BufReader::new(stream.try_clone().context("clone the socket")?);
     let mut connection = Connection {
         reader,
@@ -60,27 +80,14 @@ pub fn connect(
             sidebar: None,
         },
     };
-    connection.send(&ToDaemon::Hello(ClientHello {
-        major: MAJOR,
-        minor: MINOR,
-        build: crate::BUILD_ID.to_owned(),
-        cols,
-        rows,
-        interactive,
-        workspace,
-    }))?;
+    connection.send(&ToDaemon::Hello(hello))?;
     // A daemon that takes the connection but never answers is hung; the
     // client says so rather than wait without end.
     connection
         .writer
-        .set_read_timeout(Some(twyx_core::tuning::DAEMON_WELCOME_TIMEOUT))
+        .set_read_timeout(Some(limit))
         .context("set the welcome timeout")?;
-    let greeting = connection.receive().with_context(|| {
-        format!(
-            "the daemon on {} did not welcome this client",
-            socket.display()
-        )
-    })?;
+    let greeting = connection.receive()?;
     connection
         .writer
         .set_read_timeout(None)

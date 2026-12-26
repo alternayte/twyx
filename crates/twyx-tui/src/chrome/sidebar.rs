@@ -113,9 +113,16 @@ impl Widget for Sidebar<'_> {
                 let tone = ground(pen.fg(Tone::Rgb(pen.theme.needs_approval)));
                 put(buf, left, y, right, &BELL.to_string(), tone);
             }
-            let x = left + 2 + 2 * u16::from(row.depth);
+            // A machine's name starts where its spaces' heading would.
+            let x = match row.kind {
+                Kind::Machine => left,
+                _ => left + 2 + 2 * u16::from(row.depth),
+            };
             let style = match (row.current && row.kind == Kind::Pane, bar, row.kind) {
                 (true, _, _) => pen.accent(),
+                (_, _, Kind::Machine) => pen.face(kind.caption).add_modifier(Modifier::BOLD),
+                // An old row must not look like a present one.
+                _ if row.offline => pen.face(kind.caption),
                 (false, true, _) | (false, false, Kind::Project) => pen.face(kind.title),
                 (false, false, Kind::Pane) => pen.face(kind.caption),
                 (false, false, _) => pen.face(kind.label),
@@ -188,7 +195,7 @@ mod tests {
 
     fn row(kind: Kind, depth: u8, label: &str, detail: &str, dirty: bool) -> Row {
         Row {
-            ports: String::new(),
+            note: String::new(),
             kind,
             depth,
             label: label.to_owned(),
@@ -201,6 +208,8 @@ mod tests {
             project: None,
             mark: None,
             bell: false,
+            machine: None,
+            offline: false,
         }
     }
 

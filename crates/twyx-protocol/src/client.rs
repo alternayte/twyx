@@ -21,7 +21,7 @@ use crate::input::InputEvent;
 pub const MAJOR: u16 = 4;
 /// New messages and new last variants need a new minor, which goes on
 /// counting when the major changes.
-pub const MINOR: u16 = 26;
+pub const MINOR: u16 = 27;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -314,6 +314,8 @@ pub struct PaneRef {
     /// The pane's loop: steps started and steps the cap grants. Since
     /// minor 17.
     pub looped: Option<(u32, u32)>,
+    /// The pane's name. Since minor 27.
+    pub name: String,
 }
 
 /// A worktree's review: its base and each changed file's state.
@@ -453,6 +455,13 @@ pub struct InboxItem {
     pub landing: Option<LandingItem>,
     /// The review, when the item is a reviewer's end.
     pub review: Option<ReviewItem>,
+    /// The machine the item is on, as the client that shows it knows it;
+    /// `None` is the client's own.
+    #[serde(skip)]
+    pub machine: Option<String>,
+    /// Whether that machine is out of reach, so the item may be old.
+    #[serde(skip)]
+    pub offline: bool,
 }
 
 /// What an inbox item says of a worktree's landing.
@@ -1304,6 +1313,18 @@ pub enum ToDaemon {
     RunsIn {
         pane: u64,
     },
+    /// The user looks at another machine in this client: it gets the
+    /// overview, the inbox and notifications, and no screens, sizes no tab
+    /// and shows no workspace, until `Attend`. Since minor 27.
+    Rest,
+    /// The user looks at this machine again, or for the first time on a
+    /// connection that greeted as a command. Answered as a greeting is,
+    /// with `Welcome` and what the client shows. Since minor 27.
+    Attend {
+        cols: u16,
+        rows: u16,
+        workspace: Option<u64>,
+    },
 }
 
 /// What a `Close` closes. Since minor 21.
@@ -1685,6 +1706,10 @@ pub const TOO_OLD_TO_MOVE: &str = "this daemon is too old to move tabs; `twyx da
 
 /// The client protocol minor that brings `Bell` and `Bells`.
 pub const BELL_MINOR: u16 = 21;
+
+/// The first minor whose daemon can rest a client that looks at another
+/// machine.
+pub const MACHINES_MINOR: u16 = 27;
 
 /// The request a keymap command makes of the daemon, for a client whose
 /// focused pane is `focused`, of a daemon that speaks client protocol

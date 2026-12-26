@@ -19,6 +19,7 @@ use twyx_protocol::client::{
     InboxItem, Launch, Overview, PaneInfo, PaneState, TabInfo, WorkspaceInfo, leaf_name,
 };
 use twyx_protocol::grid::{Attrs, Cell, Colour, Cursor, CursorShape, Underline};
+use twyx_protocol::palette::Listed;
 use twyx_protocol::position::{Label, Position};
 use twyx_protocol::sidebar::Row;
 use twyx_protocol::view::View;
@@ -61,6 +62,12 @@ pub struct Scene<'a> {
     pub notice: Option<&'a str>,
     /// Every project, worktree and workspace, once the daemon sent them.
     pub overview: Option<&'a Overview>,
+    /// The machine in view; `None` is the one the client runs on.
+    pub machine: Option<&'a str>,
+    /// Whether that machine is out of reach, so its marks are old.
+    pub away: bool,
+    /// What the client knows of the machines not in view.
+    pub elsewhere: Vec<Listed<'a>>,
     /// The inbox, newest first.
     pub inbox: &'a [InboxItem],
     /// The panes that rang their bell unseen.
@@ -224,7 +231,8 @@ impl<'a> Scene<'a> {
 
     /// A pane's status mark, from the overview.
     fn mark(&self, pane: u64) -> Option<AgentState> {
-        self.overview?
+        self.overview
+            .filter(|_| !self.away)?
             .workspaces
             .iter()
             .flat_map(|workspace| &workspace.panes)
@@ -232,17 +240,26 @@ impl<'a> Scene<'a> {
             .mark
     }
 
-    /// How many panes of every workspace show each mark.
+    /// How many panes of every workspace show each mark, on every machine
+    /// that is there.
     fn roll_up(&self) -> Vec<(AgentState, usize)> {
         let mut marks = std::collections::BTreeMap::new();
-        for pane in self
+        let others = self.elsewhere.iter().filter(|other| !other.offline);
+        for (at, overview) in self
             .overview
-            .iter()
-            .flat_map(|overview| &overview.workspaces)
-            .flat_map(|workspace| &workspace.panes)
+            .filter(|_| !self.away)
+            .into_iter()
+            .chain(others.map(|other| other.overview))
+            .enumerate()
         {
-            if let Some(mark) = pane.mark {
-                marks.insert(pane.pane, mark);
+            for pane in overview
+                .workspaces
+                .iter()
+                .flat_map(|workspace| &workspace.panes)
+            {
+                if let Some(mark) = pane.mark {
+                    marks.insert((at, pane.pane), mark);
+                }
             }
         }
         AgentState::ALL
@@ -464,11 +481,16 @@ impl<'a> Scene<'a> {
             return;
         };
         let (names, marks) = self.bar_tabs();
+        // Which machine takes the input shows with the workspace.
+        let name = match self.machine {
+            Some(machine) => format!("{machine}: {}", workspace.name),
+            None => workspace.name.clone(),
+        };
         TabBar {
             pen: self.pen,
             tabs: &bar_tabs(&names, &marks),
             active: self.active_tab(),
-            workspace: &workspace.name,
+            workspace: &name,
         }
         .render(self.tab_bar_area(), buf);
     }
@@ -482,12 +504,13 @@ impl<'a> Scene<'a> {
         let note = match self.notice {
             Some(notice) => notice,
             None if lease.is_some() && lease != Some(self.client) => "sized by another client",
-            // Where a server of the worktree under the cursor is.
+            // Where a server of the worktree under the cursor is, or why its
+            // machine is not there.
             None => self
                 .sidebar
                 .as_ref()
                 .and_then(|sidebar| sidebar.rows.get(sidebar.cursor?))
-                .map_or("", |row| &row.ports),
+                .map_or("", |row| &row.note),
         };
         StatusBar {
             pen: self.pen,
@@ -1055,6 +1078,9 @@ mod tests {
                 overlay: self.overlay.as_ref(),
                 notice: None,
                 overview: None,
+                machine: None,
+                away: false,
+                elsewhere: Vec::new(),
                 inbox: &[],
                 bells: &self.bells,
                 reviews: &Reviews::default(),

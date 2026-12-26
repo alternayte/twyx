@@ -34,15 +34,13 @@ pub enum Outcome {
         purpose: Purpose,
         key: char,
     },
-    /// Mark an inbox item unread, or dismiss it.
+    /// A key for an inbox item, on its machine.
     Inbox {
-        item: u64,
-        dismiss: bool,
+        machine: Option<String>,
+        key: InboxKey,
     },
     /// A request a key in the finder made.
     Send(twyx_protocol::client::ToDaemon),
-    /// A loop key in the inbox.
-    Loop(InboxKey),
     /// A key in the checks list of `worktree`.
     Check {
         worktree: u64,
@@ -169,20 +167,13 @@ impl Overlay {
             Overlay::Inbox { selected } => match lists::inbox_key(selected, scene.inbox, chord) {
                 InboxKey::Stay => Outcome::Stay,
                 InboxKey::Close => Outcome::Close,
-                InboxKey::Jump(pane) => Outcome::Choose(lists::jump(pane, scene.overview)),
-                InboxKey::Unread(item) => Outcome::Inbox {
-                    item,
-                    dismiss: false,
+                key => Outcome::Inbox {
+                    machine: scene
+                        .inbox
+                        .get(*selected)
+                        .and_then(|item| item.machine.clone()),
+                    key,
                 },
-                InboxKey::Dismiss(item) => Outcome::Inbox {
-                    item,
-                    dismiss: true,
-                },
-                key @ (InboxKey::Continue(_)
-                | InboxKey::Answer(_)
-                | InboxKey::Landing(_)
-                | InboxKey::Review(_)
-                | InboxKey::CleanUp(_)) => Outcome::Loop(key),
             },
             Overlay::Find(finder) => match finder.key(chord) {
                 FindKey::Stay => Outcome::Stay,
@@ -532,7 +523,9 @@ fn entries(scene: &Scene<'_>, scope: palette::Scope) -> Vec<palette::Entry> {
     palette::entries(
         scene.keymap,
         scene.workspace,
+        scene.machine,
         scene.overview,
+        &scene.elsewhere,
         |leaf| scene.leaf_title(leaf),
         |pane| scene.title(pane),
         files,

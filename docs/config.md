@@ -234,6 +234,23 @@ twyx takes the source key, the Git tree of the tracked files and the untracked f
 
 A pass or a fail shows as `stale` once the source changes after it. A result keeps the exit code and the last 20 lines of output. A pass is evidence, not proof: the command exited 0 on that source.
 
+## `[[machine]]`
+
+A machine that you reach over SSH and that runs twyx too. The clients on this machine show its workspaces, agents and inbox beside their own. See [Over SSH](ssh.md#machines-in-one-client).
+
+| Key | Values | Default |
+|---|---|---|
+| `host` | a host as `ssh` takes it: a name from `~/.ssh/config`, a hostname, or `user@hostname` | none; required |
+| `name` | what twyx calls the machine: one word without a `:` | none; required |
+
+```toml
+[[machine]]
+name = "workbox"
+host = "me@workbox.example.com"
+```
+
+`twyx machine add <host>` tests the connection and writes the table. Without `--name`, the name is the hostname.
+
 ## `[landing]`
 
 Landing gets a worktree's branch into its base branch. `ctrl-g L` opens the landing view. It shows what stops the merge: uncommitted changes, unreviewed hunks, checks, conflicts, and the CI, reviews and comments of a watched pull request. The sidebar shows the state as a word: `ci running`, `ci failed`, `conflict`, `changes asked`, `ready` or `merged`.

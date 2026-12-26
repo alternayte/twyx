@@ -11,7 +11,7 @@ mod review;
 mod sidebar;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,12 +36,14 @@ use twyx_protocol::client::{
     FromDaemon, Launch, PaneInfo, PaneState, Place, TabInfo, ToDaemon, WorkspaceInfo, leaf_name,
     request,
 };
-use twyx_protocol::connection;
+use twyx_protocol::connection::{self, Parts};
 use twyx_protocol::dialog::{Answer, Dialog, Purpose};
 use twyx_protocol::files::Finder;
 use twyx_protocol::grid::{Frame, MouseMode, Snapshot};
 use twyx_protocol::holder::{CopyAction, SelectAction, SelectUnit};
 use twyx_protocol::input::{InputEvent, Modifiers, MouseAction, MouseEvent};
+use twyx_protocol::lists::InboxKey;
+use twyx_protocol::machines::{Event, Links, News, Trouble};
 use twyx_protocol::palette::{Choice, Entry, Pick, Picker, Scope, entries};
 use twyx_protocol::position::{EDGE_SCROLL, edge_lines};
 use twyx_protocol::review::{Action as ReviewAction, Reviews};
@@ -75,8 +77,9 @@ struct Shared {
     had_panes: bool,
     asked: bool,
     /// The workspace the window first showed, whose first pane starts in
-    /// the app's own directory.
+    /// the app's own directory; none once it showed another machine.
     first: Option<u64>,
+    here: bool,
     clipboard: Option<String>,
     /// The sidebar's rows and the worktree actions.
     workspaces: Workspaces,
@@ -84,9 +87,7 @@ struct Shared {
     dialog: Option<Dialog>,
     reviews: Reviews,
     documents: twyx_protocol::documents::Documents,
-    /// Notifications the daemon asked this client to show: title, body,
-    /// sound, and the pane.
-    notices: Vec<(String, String, bool, Option<u64>)>,
+    notices: Vec<Notice>,
     /// A pane rang its bell, and the daemon picked this client to ring.
     ring: bool,
     /// Text found in the files, for the find sheet.
@@ -96,6 +97,16 @@ struct Shared {
 }
 
 impl Shared {
+    fn welcome(&mut self, hello: &twyx_protocol::client::ServerHello) {
+        self.client = hello.client;
+        self.minor = hello.minor;
+        self.panes = hello
+            .panes
+            .iter()
+            .map(|info| (info.pane, info.clone()))
+            .collect();
+    }
+
     fn tab_info(&self) -> Option<&TabInfo> {
         self.workspace
             .as_ref()?
@@ -144,6 +155,34 @@ impl Shared {
     fn title(&self, leaf: &Leaf) -> String {
         leaf_name(leaf, &self.panes, self.workspaces.overview.as_ref())
     }
+}
+
+/// A notification a machine's daemon asked this client to show.
+struct Notice {
+    machine: Option<String>,
+    title: String,
+    body: String,
+    sound: bool,
+    pane: Option<u64>,
+}
+
+/// The tag of a notification: what a click on it shows. A landing has no
+/// pane.
+fn notice_tag(machine: &Option<String>, pane: Option<u64>) -> String {
+    let pane = pane.map_or("landing".to_owned(), |pane| pane.to_string());
+    match machine {
+        Some(machine) => format!("{machine}/{pane}"),
+        None => pane,
+    }
+}
+
+/// The machine and the pane of a notification's tag.
+fn noticed(tag: &str) -> (Option<String>, Option<u64>) {
+    let (machine, pane) = match tag.rsplit_once('/') {
+        Some((machine, pane)) => (Some(machine.to_owned()), pane),
+        None => (None, tag),
+    };
+    (machine, pane.parse().ok())
 }
 
 /// A press that the following moves continue.
@@ -206,7 +245,16 @@ struct Placement {
 
 pub struct Terminal {
     shared: Arc<Mutex<Shared>>,
-    outgoing: Option<Sender<ToDaemon>>,
+    /// The connection in view. A lost one stays until the next comes.
+    daemon: Option<Parts>,
+    /// What this machine's daemon sends, in view or not.
+    home: Option<Receiver<FromDaemon>>,
+    /// The connections to the other machines, and what they bring.
+    links: Option<(Links, Receiver<Event>)>,
+    /// The machines of the config.
+    machines: Vec<twyx_core::machine::Machine>,
+    /// When a machine out of reach last had its age drawn.
+    aged: std::time::Instant,
     metrics: Metrics,
     family: &'static str,
     focus: FocusHandle,
@@ -331,9 +379,12 @@ impl Terminal {
             if this.focused != focused {
                 this.focused = focused;
                 this.send(InputEvent::Focus(focused));
+                this.shared().workspaces.focus_is(focused);
             }
         })
         .detach();
+        let mut workspaces = Workspaces::new(true, None);
+        workspaces.machines(&config.machines);
         let shared = Arc::new(Mutex::new(Shared {
             views: HashMap::new(),
             asked_screens: HashSet::new(),
@@ -346,9 +397,10 @@ impl Terminal {
             had_panes: false,
             asked: false,
             first: None,
+            here: true,
             clipboard: None,
             opens: Vec::new(),
-            workspaces: Workspaces::new(true, None),
+            workspaces,
             // The first window on a machine offers the agent integrations.
             dialog: Paths::discover()
                 .ok()
@@ -362,10 +414,10 @@ impl Terminal {
         let this = cx.weak_entity();
         cx.on_system_notification_response(move |response, cx| {
             let _ = this.update(cx, |terminal, cx| {
-                match response.tag.parse::<u64>() {
-                    Ok(pane) => terminal.jump(pane),
+                match noticed(&response.tag) {
+                    (machine, Some(pane)) => terminal.inbox(&machine, InboxKey::Jump(pane)),
                     // A landing has no pane: its inbox item opens it.
-                    Err(_) => terminal.list = Some(List::Inbox { selected: 0 }),
+                    (_, None) => terminal.list = Some(List::Inbox { selected: 0 }),
                 }
                 cx.activate(true);
                 cx.notify();
@@ -375,7 +427,11 @@ impl Terminal {
         // so the connection starts on the first render.
         Self {
             shared,
-            outgoing: None,
+            daemon: None,
+            home: None,
+            links: None,
+            machines: config.machines,
+            aged: std::time::Instant::now(),
             metrics,
             family,
             focus: cx.focus_handle(),
@@ -427,6 +483,30 @@ impl Terminal {
         }
     }
 
+    /// Connects to every machine, and takes what they bring from here on.
+    fn start(&mut self, cx: &mut Context<Self>) {
+        self.connect(cx);
+        if let Ok(paths) = Paths::discover() {
+            let (tell, news) = channel();
+            let mut links = Links::new(&paths, move |event| tell.send(event).is_ok());
+            links.keep(&self.machines);
+            self.links = Some((links, news));
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                if this.update(cx, Self::tick).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Connects to this machine's daemon, away from the window's thread: a
+    /// daemon that has to start holds up no other machine.
     fn connect(&mut self, cx: &mut Context<Self>) {
         let paths = match Paths::discover() {
             Ok(paths) => paths,
@@ -435,226 +515,368 @@ impl Terminal {
                 return;
             }
         };
-        // The window has no prompt yet, so a daemon from another build that
-        // other clients use is kept rather than replaced.
-        let mut shown = self
-            .shared()
-            .workspace
-            .as_ref()
-            .map(|shown| shown.workspace);
-        // Started in a repository, the first window shows its workspace,
-        // as `twyx` does.
-        if !self.opened_here {
-            match connection::open_here(&paths) {
-                Ok(here) => {
-                    self.opened_here = true;
-                    shown = shown.or(here);
-                }
-                Err(error) => eprintln!("twyx-desktop: {error:#}"),
-            }
-        }
-        let attached =
-            connection::attach(&paths, self.grid.0, self.grid.1, true, shown, |others| {
-                eprintln!(
-                    "twyx-desktop: the daemon runs another build; {others} other clients use it"
-                );
-                false
-            });
-        let connection = match attached {
-            Ok(connection) => connection,
-            Err(error) => {
-                eprintln!("twyx-desktop: {error:#}");
-                self.retry_connect(cx);
-                return;
-            }
+        let view = {
+            let shared = self.shared();
+            let shown = shared.workspace.as_ref().map(|shown| shown.workspace);
+            shared.workspaces.view.is_none().then_some(shown)
         };
+        let (grid, opened) = (self.grid, self.opened_here);
+        cx.spawn(async move |this, cx| {
+            let dialled = cx
+                .background_executor()
+                .spawn(async move { dial_home(&paths, grid, view, opened) })
+                .await;
+            let _ = this.update(cx, |terminal, cx| {
+                terminal.opened_here |= dialled.opened;
+                match dialled.connection {
+                    Ok(connection) => terminal.home_is(connection.split()),
+                    Err(error) => {
+                        eprintln!("twyx-desktop: {error:#}");
+                        terminal.retry_connect(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 
-        let parts = connection.split();
-        let outgoing = parts.outgoing.clone();
-        self.outgoing = Some(outgoing.clone());
+    /// Takes a new connection to this machine's daemon.
+    fn home_is(&mut self, mut parts: Parts) {
+        let (_, unused) = channel();
+        self.home = Some(std::mem::replace(&mut parts.incoming, unused));
+        let (parts, leaf) = {
+            let mut shared = self.shared();
+            // A daemon before 0.3.0 says nothing of bells.
+            if shared.workspaces.view.is_none() {
+                shared.workspaces.bells.clear();
+            }
+            (shared.workspaces.connected(&None, parts), shared.leaf)
+        };
+        // Another machine may be in view.
+        if let Some(parts) = parts {
+            let _ = parts.outgoing.send(ToDaemon::WatchOverview);
+            self.enter(parts, leaf);
+        }
+    }
+
+    /// Shows the daemon at the other end of `parts`, with the focus on
+    /// `leaf` where the client had it there before.
+    fn enter(&mut self, parts: Parts, leaf: Option<LeafId>) {
         self.colours_sent = None;
         self.keymap.reset();
         self.drag = None;
-        let _ = outgoing.send(ToDaemon::WatchOverview);
         // The daemon takes a client that just came for focused.
         if !self.focused {
-            let _ = outgoing.send(ToDaemon::Input(InputEvent::Focus(false)));
+            let _ = parts
+                .outgoing
+                .send(ToDaemon::Input(InputEvent::Focus(false)));
         }
+        // A reconnect keeps this window's own focus: the daemon keeps the
+        // leaves.
+        if let Some(leaf) = leaf {
+            let _ = parts.outgoing.send(ToDaemon::FocusLeaf { leaf });
+        }
+        // The daemon says what to show.
+        let mut shared = self.shared();
+        shared.welcome(&parts.hello);
+        shared.workspace = None;
+        shared.views.clear();
+        shared.asked_screens.clear();
+        shared.tab = None;
+        shared.leaf = None;
+        drop(shared);
+        self.daemon = Some(parts);
+    }
 
-        // The daemon says what to show. A reconnect keeps this window's own
-        // focus: the new daemon keeps the leaves.
+    /// Comes into the view of another machine, on `workspace`. Nothing of
+    /// the machine before stays: two daemons use the same numbers.
+    fn attend(&mut self, parts: Parts, workspace: Option<u64>, leaf: Option<LeafId>) {
+        let _ = parts.outgoing.send(ToDaemon::Attend {
+            cols: self.grid.0,
+            rows: self.grid.1,
+            workspace,
+        });
+        self.drop = None;
+        self.mark = None;
+        self.tab_mark = None;
+        self.picker = None;
+        self.list = None;
+        self.finder = None;
+        self.files_focus = false;
+        self.files_asked = None;
+        self.selection = None;
+        self.held = None;
+        self.hover_link = None;
+        self.link_press = None;
+        self.copying = None;
+        self.tab_drag = None;
+        self.document_scroll.clear();
         {
             let mut shared = self.shared();
-            if let Some(leaf) = shared.leaf {
-                let _ = outgoing.send(ToDaemon::FocusLeaf { leaf });
-            }
-            shared.client = parts.hello.client;
-            shared.minor = parts.hello.minor;
-            shared.workspace = None;
-            shared.panes = parts
-                .hello
-                .panes
-                .iter()
-                .map(|info| (info.pane, info.clone()))
-                .collect();
-            shared.views.clear();
-            shared.asked_screens.clear();
-            shared.tab = None;
-            shared.leaf = None;
-            // A daemon before 0.3.0 says nothing of bells.
-            shared.workspaces.bells.clear();
+            shared.had_panes = false;
+            shared.asked = false;
+            // The app's own directory is for its first workspace only.
+            shared.first = None;
+            shared.here = false;
+            shared.dialog = None;
+            shared.reviews = Reviews::default();
+            shared.documents = Default::default();
+            shared.found.clear();
+            shared.opens.clear();
         }
+        self.enter(parts, leaf);
+    }
 
-        let window = self.window;
-        let shared = Arc::clone(&self.shared);
-        let incoming = parts.incoming;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(8))
-                    .await;
-                let mut dirty = false;
-                let mut effects = Vec::new();
-                loop {
-                    let message = match incoming.try_recv() {
-                        Ok(message) => message,
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            // The daemon went away. Reconnect now rather than on
-                            // the next paint: a covered window does not paint.
-                            let _ = this.update(cx, |terminal, cx| {
-                                terminal.outgoing = None;
-                                terminal.connect(cx);
-                            });
-                            return;
-                        }
-                    };
-                    dirty = true;
-                    let mut state = shared.lock().unwrap_or_else(|poison| poison.into_inner());
-                    effects.extend(receive(&mut state, message));
-                }
-                let mut state = shared.lock().unwrap_or_else(|poison| poison.into_inner());
-                let empty = state
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|workspace| workspace.tabs.is_empty());
-                if empty && state.had_panes {
-                    // The last pane closed: the window has nothing to show.
-                    drop(state);
-                    let _ = this.update(cx, |_, cx| cx.quit());
-                    return;
-                }
-                if empty && !state.asked {
-                    state.asked = true;
-                    let first =
-                        state.workspace.as_ref().map(|shown| shown.workspace) == state.first;
-                    let _ = outgoing.send(ToDaemon::NewPane {
-                        launch: Launch::Shell,
-                        // Elsewhere the daemon starts it in the workspace's
-                        // directory.
-                        cwd: if first {
-                            working_directory()
-                        } else {
-                            String::new()
-                        },
-                        place: Place::NewTab,
-                        history: true,
+    /// Puts another machine in view; whether it is there.
+    fn turn(&mut self, machine: Option<String>) -> bool {
+        let Some(now) = self.daemon.take() else {
+            self.shared().workspaces.message = Some("connecting".to_owned());
+            return false;
+        };
+        let (next, turned) = {
+            let mut shared = self.shared();
+            let shown = shared.workspace.as_ref().map(|shown| shown.workspace);
+            shared.workspaces.turn(machine, shown, now)
+        };
+        match turned {
+            Some(workspace) => {
+                self.attend(next, workspace, None);
+                true
+            }
+            None => {
+                self.daemon = Some(next);
+                false
+            }
+        }
+    }
+
+    /// Takes a message of a machine, in view or not.
+    fn hear(&mut self, machine: Option<String>, message: FromDaemon) {
+        let effect = {
+            let mut shared = self.shared();
+            match message {
+                FromDaemon::Notify {
+                    title,
+                    body,
+                    sound,
+                    pane,
+                } => {
+                    let body = shared.workspaces.titled(&machine, &body);
+                    shared.notices.push(Notice {
+                        machine,
+                        title,
+                        body,
+                        sound,
+                        pane,
                     });
-                } else if state.workspace.is_some() && !empty {
-                    state.had_panes = true;
+                    None
                 }
-                // A shown pane with no screen yet asks for one.
-                let missing: Vec<u64> = state
-                    .tab_info()
-                    .map(|tab| tab.layout.shown())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|pane| pane.raw())
-                    .filter(|pane| !state.views.contains_key(pane))
-                    .collect();
-                for pane in missing {
-                    if state.asked_screens.insert(pane) {
-                        let _ = outgoing.send(ToDaemon::Snapshot { pane });
-                    }
+                FromDaemon::Bell { .. } => {
+                    shared.ring = true;
+                    None
                 }
-                let shown = state.shown_reviews();
-                let Shared {
-                    reviews,
-                    workspaces,
-                    ..
-                } = &mut *state;
-                for request in reviews.wanted(&shown, workspaces.overview.as_ref()) {
-                    let _ = outgoing.send(request);
-                }
-                let shown = state.shown_documents();
-                for request in state.documents.wanted(&shown) {
-                    let _ = outgoing.send(request);
-                }
-                drop(state);
-                let (notices, ring) = {
-                    let mut state = shared.lock().unwrap_or_else(|poison| poison.into_inner());
-                    (
-                        std::mem::take(&mut state.notices),
-                        std::mem::take(&mut state.ring),
-                    )
-                };
-                if ring {
-                    let _ = window.update(cx, |_, window, _| window.play_system_bell());
-                }
-                let updated = this.update(cx, |terminal, cx| {
-                    for effect in effects {
-                        terminal.apply(effect);
-                    }
-                    terminal.scroll_edge();
-                    if terminal.reload() {
-                        cx.notify();
-                    }
-                    let found = std::mem::take(&mut terminal.shared().found);
-                    if let Some(finder) = terminal.finder.as_mut() {
-                        for answer in found {
-                            finder.answer(answer);
-                        }
-                    }
-                    let wanted = terminal.files_view
-                        || terminal
-                            .picker
-                            .as_ref()
-                            .is_some_and(|picker| picker.scope != Scope::Switcher);
-                    terminal.refresh_files(wanted);
-                    let unread = terminal
-                        .shared()
-                        .workspaces
-                        .inbox
-                        .iter()
-                        .filter(|item| !item.read)
-                        .count();
-                    if unread != terminal.badge {
-                        terminal.badge = unread;
-                        crate::dock::badge(unread);
-                    }
-                    for (title, body, sound, pane) in notices {
-                        cx.show_system_notification(SystemNotification {
-                            tag: pane
-                                .map_or("landing".to_owned(), |pane| pane.to_string())
-                                .into(),
-                            title: title.into(),
-                            body: body.into(),
-                            actions: Vec::new(),
-                        });
-                        if sound {
-                            notice_sound();
-                        }
-                    }
-                    if dirty {
-                        cx.notify();
-                    }
-                });
-                if updated.is_err() {
-                    break;
+                message if machine == shared.workspaces.view => receive(&mut shared, message),
+                message => Some(shared.workspaces.hear(&machine, message)),
+            }
+        };
+        if let Some(effect) = effect {
+            self.apply(effect);
+        }
+    }
+
+    /// Takes what every connection brought. Whether anything came.
+    fn take_news(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut came = false;
+        while let Some(home) = &self.home {
+            match home.try_recv() {
+                Ok(message) => self.hear(None, message),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // Reconnect now rather than on the next paint: a covered
+                    // window does not paint.
+                    self.home = None;
+                    let trouble = Trouble::Offline("the daemon ended".to_owned());
+                    self.shared().workspaces.lost(&None, trouble);
+                    self.connect(cx);
                 }
             }
-        })
-        .detach();
+            came = true;
+        }
+        while let Some(event) = self
+            .links
+            .as_ref()
+            .and_then(|(_, news)| news.try_recv().ok())
+        {
+            if !self
+                .links
+                .as_ref()
+                .is_some_and(|(links, _)| links.current(&event))
+            {
+                continue;
+            }
+            came = true;
+            let machine = Some(event.machine);
+            match event.news {
+                News::Message(message) => self.hear(machine, *message),
+                News::Down(trouble) => {
+                    let effect = self.shared().workspaces.lost(&machine, trouble);
+                    self.apply(effect);
+                }
+                News::Up(parts) => {
+                    let (back, shown, leaf) = {
+                        let mut shared = self.shared();
+                        (
+                            shared.workspaces.connected(&machine, *parts),
+                            shared.workspace.as_ref().map(|shown| shown.workspace),
+                            shared.leaf,
+                        )
+                    };
+                    // The machine in view is back: its panes went on.
+                    if let Some(parts) = back {
+                        self.attend(parts, shown, leaf);
+                    }
+                }
+            }
+        }
+        came
+    }
+
+    /// Asks for what the shown workspace needs: its first pane, and the
+    /// screens, reviews and documents not here yet. Whether the window has
+    /// nothing left to show.
+    fn ask_wanted(&mut self) -> bool {
+        let mut shared = self.shared();
+        let state = &mut *shared;
+        let mut requests = Vec::new();
+        let empty = state
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.tabs.is_empty());
+        if empty && state.had_panes {
+            // The last pane closed.
+            if state.workspaces.view.is_none() {
+                return true;
+            }
+            state.had_panes = false;
+            state.asked = true;
+            let effect = state.workspaces.go_home();
+            drop(shared);
+            self.apply(effect);
+            return false;
+        }
+        if empty && !state.asked {
+            state.asked = true;
+            let first = state.first.is_some()
+                && state.workspace.as_ref().map(|shown| shown.workspace) == state.first;
+            requests.push(ToDaemon::NewPane {
+                launch: Launch::Shell,
+                // Elsewhere the daemon starts it in the workspace's
+                // directory.
+                cwd: if first {
+                    working_directory()
+                } else {
+                    String::new()
+                },
+                place: Place::NewTab,
+                history: true,
+            });
+        } else if state.workspace.is_some() && !empty {
+            state.had_panes = true;
+        }
+        // A shown pane with no screen yet asks for one.
+        let missing: Vec<u64> = state
+            .tab_info()
+            .map(|tab| tab.layout.shown())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|pane| pane.raw())
+            .filter(|pane| !state.views.contains_key(pane))
+            .collect();
+        for pane in missing {
+            if state.asked_screens.insert(pane) {
+                requests.push(ToDaemon::Snapshot { pane });
+            }
+        }
+        let shown = state.shown_reviews();
+        requests.extend(
+            state
+                .reviews
+                .wanted(&shown, state.workspaces.overview.as_ref()),
+        );
+        let shown = state.shown_documents();
+        requests.extend(state.documents.wanted(&shown));
+        drop(shared);
+        for request in requests {
+            self.request(request);
+        }
+        false
+    }
+
+    /// One turn of the loop beside the window's own events.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let mut dirty = self.take_news(cx);
+        if self.ask_wanted() {
+            cx.quit();
+            return;
+        }
+        // The row of a machine out of reach says since when.
+        if self.aged.elapsed() >= Duration::from_secs(1) && self.shared().workspaces.ages() {
+            self.aged = std::time::Instant::now();
+            dirty = true;
+        }
+        let (notices, ring) = {
+            let mut shared = self.shared();
+            (
+                std::mem::take(&mut shared.notices),
+                std::mem::take(&mut shared.ring),
+            )
+        };
+        if ring {
+            let window = self.window;
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| window.play_system_bell());
+            });
+        }
+        self.scroll_edge();
+        dirty |= self.reload();
+        let found = std::mem::take(&mut self.shared().found);
+        if let Some(finder) = self.finder.as_mut() {
+            for answer in found {
+                finder.answer(answer);
+            }
+        }
+        let wanted = self.files_view
+            || self
+                .picker
+                .as_ref()
+                .is_some_and(|picker| picker.scope != Scope::Switcher);
+        self.refresh_files(wanted);
+        let unread = self
+            .shared()
+            .workspaces
+            .inbox
+            .iter()
+            .filter(|item| !item.read)
+            .count();
+        if unread != self.badge {
+            self.badge = unread;
+            crate::dock::badge(unread);
+        }
+        for notice in notices {
+            cx.show_system_notification(SystemNotification {
+                tag: notice_tag(&notice.machine, notice.pane).into(),
+                title: notice.title.into(),
+                body: notice.body.into(),
+                actions: Vec::new(),
+            });
+            if notice.sound {
+                notice_sound();
+            }
+        }
+        if dirty {
+            cx.notify();
+        }
     }
 
     /// Tries the connection again shortly.
@@ -681,6 +903,12 @@ impl Terminal {
                 self.theme = config.theme;
                 self.default_agent = config.default_agent;
                 self.notch = config.scroll_lines;
+                self.machines = config.machines;
+                let effect = self.shared().workspaces.machines(&self.machines);
+                if let Some((links, _)) = &mut self.links {
+                    links.keep(&self.machines);
+                }
+                self.apply(effect);
             }
             Err(error) => self.config_error = Some(error.brief()),
         }
@@ -698,7 +926,13 @@ impl Terminal {
     }
 
     /// Sends a workspace action's requests and opens its dialog.
-    fn apply(&mut self, effect: Effect) {
+    fn apply(&mut self, mut effect: Effect) {
+        if let Some(machine) = effect.view.take() {
+            if !self.turn(machine) {
+                return;
+            }
+            self.shared().workspaces.sets_up(effect.setup.take());
+        }
         for request in effect.requests {
             self.request(request);
         }
@@ -776,8 +1010,8 @@ impl Terminal {
     }
 
     fn request(&self, message: ToDaemon) {
-        if let Some(outgoing) = &self.outgoing {
-            let _ = outgoing.send(message);
+        if let Some(daemon) = &self.daemon {
+            let _ = daemon.outgoing.send(message);
         }
     }
 
@@ -1019,7 +1253,9 @@ impl Terminal {
         entries(
             &self.keymap,
             shared.workspace.as_ref(),
+            shared.workspaces.view.as_deref(),
             shared.workspaces.overview.as_ref(),
+            &shared.workspaces.listed(),
             |leaf| shared.title(leaf),
             |pane| {
                 shared
@@ -1063,9 +1299,8 @@ impl Terminal {
         match choice {
             Choice::Command(command) => self.run(command, cx),
             choice => {
-                if let Some(request) = choice.request() {
-                    self.request(request);
-                }
+                let effect = self.shared().workspaces.choose(choice);
+                self.apply(effect);
             }
         }
         cx.notify();
@@ -1136,6 +1371,10 @@ impl Terminal {
                             shared.workspace.as_ref(),
                             &shared.panes,
                         ),
+                        // They go into the agents' files on this machine.
+                        _ if shared.workspaces.view.is_some() => {
+                            Err("this installs on this machine; show it first".to_owned())
+                        }
                         _ => Paths::discover()
                             .map_err(|error| format!("{error:#}"))
                             .and_then(|paths| twyx_protocol::offers::integrations_offer(&paths)),
@@ -1947,6 +2186,15 @@ impl Terminal {
             let shared = self.shared();
             (running(&shared, pane), shared.minor)
         };
+        // Their paths are of this machine, and mean nothing on another.
+        let view = self.shared().workspaces.view.clone();
+        if let Some(machine) = view {
+            self.shared().workspaces.message = Some(format!(
+                "these files are on this machine, not on {machine}; nothing is pasted"
+            ));
+            cx.notify();
+            return;
+        }
         let copying = self.keymap.mode() == Mode::Copy;
         if !running || (copying && self.copying == Some(pane)) {
             return;
@@ -1992,7 +2240,7 @@ impl Terminal {
         }
         if !self.connected {
             self.connected = true;
-            self.connect(cx);
+            self.start(cx);
         }
 
         let clipboard = self.shared().clipboard.take();
@@ -2197,7 +2445,9 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
                 state.had_panes = false;
                 state.asked = false;
             }
-            state.first.get_or_insert(id);
+            if state.here {
+                state.first.get_or_insert(id);
+            }
             state.workspace = Some(workspace);
         }
         FromDaemon::Focus { tab, leaf } => {
@@ -2257,13 +2507,6 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         // The form that asked heard them above.
         FromDaemon::TaskItems { .. } | FromDaemon::TaskItem { .. } => {}
         FromDaemon::Found(found) => state.found.push(found),
-        FromDaemon::Notify {
-            title,
-            body,
-            sound,
-            pane,
-        } => state.notices.push((title, body, sound, pane)),
-        FromDaemon::Bell { .. } => state.ring = true,
         FromDaemon::Review(info) => state.reviews.answer(info),
         FromDaemon::Document(text) => state.documents.answer(text),
         FromDaemon::Notes { worktree, notes } => {
@@ -2277,8 +2520,11 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
             state.views.remove(&pane);
             state.asked_screens.remove(&pane);
         }
-        FromDaemon::Welcome(_)
-        | FromDaemon::Opened { .. }
+        // The answer to a client that comes back into this view.
+        FromDaemon::Welcome(hello) => state.welcome(&hello),
+        // `hear` took these.
+        FromDaemon::Notify { .. } | FromDaemon::Bell { .. } => {}
+        FromDaemon::Opened { .. }
         | FromDaemon::Switched { .. }
         | FromDaemon::Synced { .. }
         | FromDaemon::Loops(_)
@@ -2387,6 +2633,42 @@ fn notice_sound() {
     }
 }
 
+/// What came of dialling this machine's daemon.
+struct Dialled {
+    connection: anyhow::Result<connection::Connection>,
+    /// Whether the repository the app started in has its workspace open.
+    opened: bool,
+}
+
+/// Connects to this machine's daemon: as a client that shows the workspace
+/// in `view`, or as one at rest while another machine is in view.
+fn dial_home(
+    paths: &Paths,
+    (cols, rows): (u16, u16),
+    view: Option<Option<u64>>,
+    mut opened: bool,
+) -> Dialled {
+    let mut shown = view.flatten();
+    // Started in a repository, the first window shows its workspace, as
+    // `twyx` does.
+    if !opened {
+        match connection::open_here(paths) {
+            Ok(here) => {
+                opened = true;
+                shown = shown.or(here);
+            }
+            Err(error) => eprintln!("twyx-desktop: {error:#}"),
+        }
+    }
+    // The window has no prompt yet, so a daemon from another build that
+    // other clients use is kept rather than replaced.
+    let connection = connection::attach(paths, cols, rows, view.is_some(), shown, |others| {
+        eprintln!("twyx-desktop: the daemon runs another build; {others} other clients use it");
+        false
+    });
+    Dialled { connection, opened }
+}
+
 fn working_directory() -> String {
     std::env::current_dir()
         .map(|path| path.to_string_lossy().into_owned())
@@ -2418,7 +2700,7 @@ impl Render for Terminal {
             paper: [sheet.paper.r, sheet.paper.g, sheet.paper.b],
             ink: [sheet.ink.r, sheet.ink.g, sheet.ink.b],
         };
-        if self.outgoing.is_some() && self.colours_sent != Some(colours) {
+        if self.daemon.is_some() && self.colours_sent != Some(colours) {
             self.colours_sent = Some(colours);
             self.request(ToDaemon::Colours(colours));
         }
@@ -2638,6 +2920,21 @@ impl Render for Terminal {
 
 #[cfg(test)]
 mod tests {
+    use super::{notice_tag, noticed};
+
+    #[test]
+    fn a_notification_leads_back_to_its_machine_and_pane() {
+        for (machine, pane) in [
+            (None, Some(7)),
+            (None, None),
+            (Some("workbox".to_owned()), Some(7)),
+            (Some("a/b".to_owned()), None),
+        ] {
+            let tag = notice_tag(&machine, pane);
+            assert_eq!(noticed(&tag), (machine, pane), "{tag}");
+        }
+    }
+
     use super::*;
 
     #[test]

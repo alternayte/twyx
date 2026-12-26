@@ -110,8 +110,18 @@ pub enum Purpose {
     OpenLink {
         target: String,
     },
-    /// A directory to open as a project; tab completes it.
-    OpenProject,
+    /// A directory to open as a project. On this machine tab completes it.
+    OpenProject {
+        completes: bool,
+    },
+    /// Open a pane where the user signs in on this machine.
+    Reconnect {
+        machine: String,
+    },
+    /// Open a pane that installs twyx on this machine.
+    InstallOn {
+        machine: String,
+    },
     /// Close a pane or a tab whose panes run programs.
     Close {
         what: crate::client::Closing,
@@ -315,7 +325,7 @@ impl Dialog {
                         },
                     }
                 }
-                Key::Tab if *purpose == Purpose::OpenProject => {
+                Key::Tab if *purpose == (Purpose::OpenProject { completes: true }) => {
                     text.set(crate::files::complete_directory(text.as_str()));
                     Answer::Stay
                 }
@@ -466,7 +476,7 @@ mod tests {
             let mut dialog = Dialog::Prompt {
                 title: String::new(),
                 text: Field::with(text),
-                purpose: Purpose::OpenProject,
+                purpose: Purpose::OpenProject { completes: true },
             };
             assert_eq!(dialog.key(Chord::plain(Key::Tab)), Answer::Stay);
             let Dialog::Prompt { text, .. } = dialog else {

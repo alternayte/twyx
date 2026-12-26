@@ -15,6 +15,7 @@ pub mod launch;
 pub mod layout;
 pub mod links;
 pub mod loops;
+pub mod machine;
 pub mod markdown;
 pub mod palette;
 pub mod pane;

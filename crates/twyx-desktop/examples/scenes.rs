@@ -286,6 +286,32 @@ fn smallest(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) ->
     shot(cx, window, out, "m4-keys-end")
 }
 
+/// Another machine from the config, in the sidebar, the switcher and the
+/// inbox; its workspace in view, a file dropped on its pane, and the
+/// reconnect dialog once its connection is lost, for which there are twenty
+/// seconds after the fifth picture.
+fn machines(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
+    shot(cx, window, out, "h1-two-machines")?;
+    keys(cx, window, &["ctrl-g", "s"])?;
+    shot(cx, window, out, "h2-switcher")?;
+    keys(cx, window, &["escape", "ctrl-g", "i"])?;
+    shot(cx, window, out, "h3-inbox")?;
+    keys(cx, window, &["enter"])?;
+    pump(cx, window, Duration::from_secs(2))?;
+    shot(cx, window, out, "h4-other-machine")?;
+    let drop = |event| PlatformInput::FileDrop(event);
+    let position = at(300.0, 300.0);
+    let paths = ExternalPaths(vec![std::path::PathBuf::from("/tmp/a file")].into());
+    mouse(cx, window, drop(FileDropEvent::Entered { position, paths }))?;
+    mouse(cx, window, drop(FileDropEvent::Pending { position }))?;
+    mouse(cx, window, drop(FileDropEvent::Submit { position }))?;
+    shot(cx, window, out, "h5-drop-refused")?;
+    pump(cx, window, Duration::from_secs(20))?;
+    shot(cx, window, out, "h6-offline")?;
+    keys(cx, window, &["ctrl-g", "w", "enter"])?;
+    shot(cx, window, out, "h7-reconnect")
+}
+
 fn main() -> Result<()> {
     let out = std::path::PathBuf::from(std::env::args().nth(1).context("an output directory")?);
     let text = gpui_platform::current_platform(true).text_system();
@@ -310,7 +336,7 @@ fn main() -> Result<()> {
                 terminal::Terminal::new(
                     window,
                     cx,
-                    twyx_core::config::Config::default(),
+                    twyx_core::config::load(&file).unwrap_or_default(),
                     Some(watch),
                     None,
                 )
@@ -330,6 +356,7 @@ fn main() -> Result<()> {
         Some("landing") => return landing(cx, window, &out),
         Some("reviewer") => return reviewer(cx, window, &out),
         Some("task") => return task(cx, window, &out),
+        Some("machines") => return machines(cx, window, &out),
         Some("smallest") => return smallest(cx, window, &out),
         _ => {}
     }

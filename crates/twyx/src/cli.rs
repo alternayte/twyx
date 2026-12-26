@@ -71,8 +71,13 @@ enum Command {
     /// Attach this terminal to a workspace; the active one when left out.
     Attach {
         /// A workspace id or name, a project name, a worktree name or
-        /// branch, or a path.
+        /// branch, or a path; `<machine>:<name>` on another machine.
         target: Option<String>,
+    },
+    /// Show the workspaces and agents of other machines, over SSH.
+    Machine {
+        #[command(subcommand)]
+        command: crate::machines::MachineCommand,
     },
     /// Open the project a path is in and show its workspace: outside twyx,
     /// attach this terminal to it; inside a pane, show it in the client that
@@ -318,6 +323,9 @@ enum DaemonCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Join standard input and output to the daemon, which starts when none
+    /// runs: how a client on another machine reaches it over SSH.
+    Connect,
     /// Stop the daemon. Panes keep running.
     Stop {
         #[arg(long)]
@@ -467,10 +475,11 @@ pub fn run() -> Result<()> {
         {
             return crate::projects::open(&here, false, false);
         }
-        return twyx_tui::app::attach(&paths, None);
+        return twyx_tui::app::attach(&paths, None, None);
     };
     match command {
         Command::Daemon { command } => daemon(command),
+        Command::Machine { command } => crate::machines::run(command),
         Command::Pane { command } => pane(command),
         Command::Attach { target } => crate::projects::attach(target.as_deref()),
         Command::Open {
@@ -613,6 +622,7 @@ fn daemon(command: DaemonCommand) -> Result<()> {
             say!("daemon running, pid {pid}");
             Ok(())
         }
+        DaemonCommand::Connect => crate::machines::connect(&paths),
         DaemonCommand::Stop { json } => {
             if twyx_protocol::peer::dial(&paths.socket()).is_ok() {
                 let pid = match client::connect(&paths.socket(), 80, 24, false, None) {

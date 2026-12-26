@@ -134,7 +134,12 @@ impl Terminal {
             let workspace = shared
                 .workspace
                 .as_ref()
-                .map(|workspace| workspace.name.clone())
+                // Which machine takes the input shows with it.
+                .map(|shown| {
+                    shared
+                        .workspaces
+                        .titled(&shared.workspaces.view, &shown.name)
+                })
                 .unwrap_or_default();
             (tabs, shared.tab, workspace)
         };
@@ -290,12 +295,13 @@ impl Terminal {
                 self.config_error
                     .clone()
                     .or_else(|| shared.workspaces.message.clone())
-                    // Where a server of the worktree under the cursor is.
+                    .or_else(|| shared.workspaces.away())
+                    // Where a server of the worktree under the cursor is, or
+                    // why its machine is not there.
                     .or_else(|| {
                         let workspaces = &shared.workspaces;
                         let row = workspaces.rows.get(workspaces.cursor)?;
-                        (mode == Mode::Workspace && !row.ports.is_empty())
-                            .then(|| row.ports.clone())
+                        (mode == Mode::Workspace && !row.note.is_empty()).then(|| row.note.clone())
                     }),
                 copy,
                 self.front(&shared),

@@ -170,7 +170,7 @@ impl Daemon {
 
     /// Tells each client about the workspace it shows.
     pub(crate) fn broadcast_workspace(&self) {
-        for client in self.clients.values() {
+        for client in self.clients.values().filter(|client| !client.resting) {
             self.post(
                 &client.out,
                 FromDaemon::Workspace(self.workspace_info(client.workspace)),
@@ -180,7 +180,7 @@ impl Daemon {
 
     /// Tells the clients that show a worktree's workspace about it.
     pub(crate) fn broadcast_worktree(&self, worktree: u64) {
-        for client in self.clients.values() {
+        for client in self.clients.values().filter(|client| !client.resting) {
             if self
                 .workspaces
                 .get(&client.workspace)
@@ -223,6 +223,11 @@ impl Daemon {
                                         .and_then(|entry| entry.agent.session.as_ref())
                                         .map(|session| session.kind.clone()),
                                     looped: self.loop_count(pane),
+                                    name: self
+                                        .panes
+                                        .get(&pane)
+                                        .map(|entry| entry.name.clone())
+                                        .unwrap_or_default(),
                                 })
                             })
                         })

@@ -100,4 +100,5 @@ twyx has two clients: the TUI and the desktop app. Both attach to the same daemo
 | Config reload | full | full |
 | Motion: travelling focus, tab and selection marks, mark cross-fade | none: the TUI stays still | full |
 | Reduced motion | not needed | full |
-| Runs over SSH | full | none: run the TUI on the remote host |
+| Other machines over SSH in one client: sidebar groups, one inbox, reconnect | full | full |
+| Runs in an SSH session | full | none: add the machine to the desktop app |

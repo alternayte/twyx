@@ -885,7 +885,7 @@ impl Daemon {
         let sidebar = self
             .clients
             .values()
-            .any(|client| client.interactive && client.sidebar);
+            .any(|client| client.attended() && client.sidebar);
         let shown: BTreeSet<u64> = if sidebar {
             self.worktrees.keys().copied().collect()
         } else {

@@ -21,13 +21,21 @@ pub enum Choice {
     Go(Target),
     /// Open a file of the shown workspace in Neovim.
     File(String),
+    /// Something on a machine that is not in view; `None` is the client's
+    /// own.
+    On {
+        machine: Option<String>,
+        choice: Box<Choice>,
+    },
 }
 
 impl Choice {
-    /// The request a choice sends; a command runs in the client instead.
+    /// The request a choice sends to its machine; a command runs in the
+    /// client instead.
     pub fn request(&self) -> Option<ToDaemon> {
         Some(match self {
-            Choice::Command(_) => return None,
+            Choice::Command(_) | Choice::Go(Target::Machine) => return None,
+            Choice::On { choice, .. } => return choice.request(),
             Choice::Tab(tab) => ToDaemon::SelectTab { tab: *tab },
             Choice::Leaf(leaf) => ToDaemon::FocusLeaf { leaf: *leaf },
             Choice::Pane(pane) => ToDaemon::ShowPane { pane: *pane },
@@ -151,14 +159,29 @@ impl Picker {
     }
 }
 
+/// What a client knows of a machine whose workspaces it lists.
+#[derive(Debug, Clone, Copy)]
+pub struct Listed<'a> {
+    /// `None` is the client's own.
+    pub machine: Option<&'a str>,
+    pub overview: &'a Overview,
+    /// Whether it is out of reach, so all of this may be old.
+    pub offline: bool,
+}
+
 /// Everything the palette offers: the commands with their keys, the tabs
 /// of this workspace, the projects, worktrees and workspaces, the panes
 /// and agent sessions of every workspace, and `files`. The switcher leaves
 /// out the commands, tabs, panes and files; quick open has the files alone.
+/// `here` is the machine in view and `others` the rest; what is on another
+/// machine than the client's own has that machine's name before it.
+#[allow(clippy::too_many_arguments)]
 pub fn entries(
     keymap: &Keymap,
     workspace: Option<&WorkspaceInfo>,
+    here: Option<&str>,
     overview: Option<&Overview>,
+    others: &[Listed<'_>],
     leaf_title: impl Fn(&Leaf) -> String,
     pane_title: impl Fn(u64) -> String,
     files: &[String],
@@ -210,32 +233,83 @@ pub fn entries(
             }
         }
     }
-    let Some(overview) = overview else {
+    match overview {
+        Some(overview) => listed(
+            &mut lines,
+            Listed {
+                machine: here,
+                overview,
+                offline: false,
+            },
+            &pane_title,
+            switcher,
+        ),
         // Before the first overview, this workspace's panes.
-        if let (false, Some(workspace)) = (switcher, workspace) {
-            for tab in &workspace.tabs {
-                for leaf in tab.layout.leaves() {
-                    lines.push(Entry {
-                        label: leaf_title(&leaf),
-                        kind: "pane".to_owned(),
-                        choice: Choice::Leaf(leaf.id),
-                    });
-                }
+        None => {
+            for leaf in workspace
+                .filter(|_| !switcher)
+                .iter()
+                .flat_map(|workspace| &workspace.tabs)
+                .flat_map(|tab| tab.layout.leaves())
+            {
+                lines.push(Entry {
+                    label: leaf_title(&leaf),
+                    kind: "pane".to_owned(),
+                    choice: Choice::Leaf(leaf.id),
+                });
             }
         }
-        return lines;
-    };
-    for project in &overview.projects {
-        if !project.git {
-            continue;
+    }
+    for other in others {
+        let from = lines.len();
+        let name = |pane: u64| {
+            other
+                .overview
+                .workspaces
+                .iter()
+                .flat_map(|workspace| &workspace.panes)
+                .find(|each| each.pane == pane)
+                .map(|each| each.name.clone())
+                .unwrap_or_default()
+        };
+        listed(&mut lines, *other, &name, switcher);
+        for entry in &mut lines[from..] {
+            let choice = std::mem::replace(&mut entry.choice, Choice::Go(Target::Machine));
+            entry.choice = Choice::On {
+                machine: other.machine.map(str::to_owned),
+                choice: Box::new(choice),
+            };
+            if other.offline {
+                entry.kind = "offline".to_owned();
+            }
         }
+    }
+    if !switcher {
+        lines.extend(file_entries());
+    }
+    lines
+}
+
+/// The projects, worktrees, workspaces, panes and agent sessions of one
+/// machine.
+fn listed(
+    lines: &mut Vec<Entry>,
+    of: Listed<'_>,
+    pane_title: &dyn Fn(u64) -> String,
+    switcher: bool,
+) {
+    let overview = of.overview;
+    let on = of
+        .machine
+        .map_or(String::new(), |machine| format!("{machine}: "));
+    for project in overview.projects.iter().filter(|project| project.git) {
         for worktree in &project.worktrees {
             let target = match worktree.workspace {
                 Some(workspace) => Target::Workspace(workspace),
                 None => Target::Open(worktree.path.clone()),
             };
             lines.push(Entry {
-                label: format!("{} / {}", project.name, worktree.name),
+                label: format!("{on}{} / {}", project.name, worktree.name),
                 kind: "worktree".to_owned(),
                 choice: Choice::Go(target),
             });
@@ -252,7 +326,7 @@ pub fn entries(
                 .any(|entry| entry.project == project && !entry.git)
         });
         lines.push(Entry {
-            label: summary.name.clone(),
+            label: format!("{on}{}", summary.name),
             kind: if is_project { "project" } else { "workspace" }.to_owned(),
             choice: Choice::Go(Target::Workspace(summary.workspace)),
         });
@@ -262,30 +336,30 @@ pub fn entries(
             let name = pane_title(pane.pane);
             if !switcher {
                 lines.push(Entry {
-                    label: format!("{name} · {}", summary.name),
+                    label: format!("{on}{name} · {}", summary.name),
                     kind: "pane".to_owned(),
                     choice: Choice::Leaf(pane.leaf),
                 });
             }
             if let Some(agent) = &pane.agent {
-                let state = pane.mark.map_or("", |mark| mark.word());
+                // An old state must not look like a present one.
+                let state = match pane.mark {
+                    Some(mark) if !of.offline => format!(" {}", mark.word()),
+                    _ => String::new(),
+                };
                 let place = if name == *agent {
                     summary.name.clone()
                 } else {
                     format!("{name} · {}", summary.name)
                 };
                 lines.push(Entry {
-                    label: format!("{agent} {state} · {place}"),
+                    label: format!("{on}{agent}{state} · {place}"),
                     kind: "agent session".to_owned(),
                     choice: Choice::Leaf(pane.leaf),
                 });
             }
         }
     }
-    if !switcher {
-        lines.extend(file_entries());
-    }
-    lines
 }
 
 #[cfg(test)]

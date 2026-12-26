@@ -131,6 +131,9 @@ pub(crate) struct Client {
     pub cols: u16,
     pub rows: u16,
     pub interactive: bool,
+    /// Whether the client shows another machine now, and wants only the
+    /// overview, the inbox and notifications of this one.
+    pub resting: bool,
     pub workspace: u64,
     pub tab: Option<u64>,
     /// This client's focus in each tab it has shown.
@@ -158,6 +161,13 @@ pub(crate) struct Client {
     pub lineage: Vec<u32>,
     /// The pane the client says it runs in.
     pub runs_in: Option<PaneId>,
+}
+
+impl Client {
+    /// Whether a user is at the client, at this machine or at another.
+    pub(crate) fn attended(&self) -> bool {
+        self.interactive || self.resting
+    }
 }
 
 #[derive(Debug)]
@@ -766,6 +776,24 @@ impl Daemon {
         Ok(())
     }
 
+    fn welcome(&self, id: u64) -> FromDaemon {
+        FromDaemon::Welcome(ServerHello {
+            major: MAJOR,
+            minor: MINOR,
+            build: self.build.clone(),
+            pid: std::process::id(),
+            client: id,
+            panes: self.pane_infos(),
+            clients: self
+                .clients
+                .iter()
+                .filter(|(other, client)| **other != id && client.interactive)
+                .count() as u32,
+            legacy: self.legacy.clone(),
+            sidebar: self.sidebar,
+        })
+    }
+
     fn client_hello(
         &mut self,
         id: u64,
@@ -773,34 +801,8 @@ impl Daemon {
         out: Sender<FromDaemon>,
         watch: Option<crate::outgoing::Watch>,
     ) {
-        self.post(
-            &out,
-            FromDaemon::Welcome(ServerHello {
-                major: MAJOR,
-                minor: MINOR,
-                build: self.build.clone(),
-                pid: std::process::id(),
-                client: id,
-                panes: self.pane_infos(),
-                clients: self
-                    .clients
-                    .values()
-                    .filter(|client| client.interactive)
-                    .count() as u32,
-                legacy: self.legacy.clone(),
-                sidebar: self.sidebar,
-            }),
-        );
-        let workspace = hello
-            .workspace
-            .filter(|workspace| hello.interactive && self.workspaces.contains_key(workspace))
-            .unwrap_or(self.active_workspace);
-        // The workspace an interactive client shows is the one the next
-        // client shows, as after a switch.
-        if hello.interactive {
-            self.active_workspace = workspace;
-        }
-        let tab = self.landing_tab(workspace);
+        self.post(&out, self.welcome(id));
+        let workspace = self.active_workspace;
         self.uses += 1;
         self.clients.insert(
             id,
@@ -810,8 +812,9 @@ impl Daemon {
                 cols: hello.cols,
                 rows: hello.rows,
                 interactive: hello.interactive,
+                resting: false,
                 workspace,
-                tab,
+                tab: self.landing_tab(workspace),
                 focus: BTreeMap::new(),
                 used: self.uses,
                 watching: false,
@@ -826,11 +829,30 @@ impl Daemon {
                 runs_in: None,
             },
         );
-        self.hello_bells(id);
-        if !hello.interactive {
+        if hello.interactive {
+            self.enter_view(id, hello.workspace);
+        } else {
             self.post(&out, FromDaemon::Workspace(self.workspace_info(workspace)));
-            return;
         }
+    }
+
+    /// Shows an interactive client a workspace with every screen: `wanted`
+    /// while it is there, else the one a new client shows.
+    fn enter_view(&mut self, id: u64, wanted: Option<u64>) {
+        let workspace = wanted
+            .filter(|workspace| self.workspaces.contains_key(workspace))
+            .unwrap_or(self.active_workspace);
+        // The workspace an interactive client shows is the one the next
+        // client shows, as after a switch.
+        self.active_workspace = workspace;
+        let tab = self.landing_tab(workspace);
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        client.workspace = workspace;
+        client.tab = tab;
+        let out = client.out.clone();
+        self.hello_bells(id);
         // A tab whose leaseholder stopped reading follows the new client.
         if let Some(tab) = tab
             && self.tab(tab).is_some_and(|tab| match tab.lease {
@@ -860,9 +882,46 @@ impl Daemon {
         }
     }
 
+    /// The user looks at this daemon's machine in the client.
+    fn attend(&mut self, id: u64, cols: u16, rows: u16, workspace: Option<u64>) {
+        self.uses += 1;
+        let used = self.uses;
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        client.cols = cols;
+        client.rows = rows;
+        client.interactive = true;
+        client.resting = false;
+        client.used = used;
+        self.reply(id, self.welcome(id));
+        self.enter_view(id, workspace);
+    }
+
+    /// The user looks at another machine in the client.
+    fn rest(&mut self, id: u64) {
+        let Some(client) = self.clients.get_mut(&id) else {
+            return;
+        };
+        client.resting = true;
+        let shown = std::mem::take(&mut client.interactive);
+        let copying = client.copying.take();
+        client.tab = None;
+        if shown {
+            self.view_left(id, copying);
+        }
+        self.hello_bells(id);
+    }
+
     fn client_message(&mut self, id: u64, message: ToDaemon) {
         match message {
             ToDaemon::Hello(_) | ToDaemon::Shutdown => {}
+            ToDaemon::Rest => self.rest(id),
+            ToDaemon::Attend {
+                cols,
+                rows,
+                workspace,
+            } => self.attend(id, cols, rows, workspace),
             ToDaemon::Notify {
                 pane,
                 agent,
@@ -1298,7 +1357,9 @@ impl Daemon {
             ToDaemon::NudgeFloating { side } => {
                 self.edit_focused(id, |layout, leaf| layout.nudge_floating(leaf, side));
             }
-            ToDaemon::Open { path, switch } => self.open(id, path, switch),
+            ToDaemon::Open { path, switch } => {
+                self.open(id, twyx_protocol::files::home_expanded(&path), switch);
+            }
             ToDaemon::SwitchWorkspace { workspace } => {
                 if !self.workspaces.contains_key(&workspace) {
                     self.refuse(id, format!("no workspace {workspace}"));
@@ -1492,9 +1553,14 @@ impl Daemon {
         let Some(gone) = self.clients.remove(&id) else {
             return;
         };
-        if !gone.interactive {
-            return;
+        if gone.interactive {
+            self.view_left(id, gone.copying);
         }
+    }
+
+    /// An interactive client shows nothing here any more: it is gone, or
+    /// at rest.
+    fn view_left(&mut self, id: u64, copying: Option<PaneId>) {
         // Copy mode the client left open would stay open with no keymap in
         // copy mode to close it. When the last client goes, no pane stays in
         // copy mode or scrolled into its history: the next client to attach
@@ -1507,13 +1573,13 @@ impl Daemon {
             link.own.remove(&id);
             link.send_from(id, ClientAct::Leave);
         }
-        if let Some(pane) = gone.copying {
+        if let Some(pane) = copying {
             self.release_copy(id, pane);
         }
         if !self.clients.values().any(|client| client.interactive) {
             let panes: Vec<PaneId> = self.panes.keys().copied().collect();
             for pane in panes {
-                if Some(pane) != gone.copying {
+                if Some(pane) != copying {
                     self.close_copy(pane);
                 }
             }
@@ -2053,7 +2119,7 @@ impl Daemon {
     }
 
     pub(crate) fn broadcast(&self, message: FromDaemon) {
-        for client in self.clients.values() {
+        for client in self.clients.values().filter(|client| !client.resting) {
             self.post(&client.out, message.clone());
         }
     }

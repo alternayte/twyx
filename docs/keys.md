@@ -24,6 +24,8 @@ Output that arrives while copy mode is open does not move the view, so what you 
 
 Workspace mode (`ctrl-g w`) shows the sidebar while it is open and moves a cursor over it: `j` and `k` move, `enter` shows the workspace, worktree or pane under the cursor, `h` and `l` go to the previous and next workspace, `n` makes a worktree of the project under the cursor, `x` removes the worktree under the cursor after a prompt, and `u` sets it up again, and `o` opens a project: type its directory, `tab` completes it, and `enter` opens it. The desktop sidebar has an `open project` row that does the same. `1` to `9` show the first to the ninth workspace in the sidebar's order, as `ctrl-g 1` to `9` show a tab, and `tab` (`last-workspace`) shows the workspace this client showed before; each closes workspace mode. `ctrl-g s` opens the workspace switcher, which also lists the agent sessions with their states.
 
+With a [`[[machine]]`](config.md#machine) in the config, the sidebar has a group for each machine, and all these keys go over the rows of every machine. `n`, `x`, `u` and `o` work on the machine of the row under the cursor. `enter` on a row of a machine out of reach offers to reconnect. See [Over SSH](ssh.md#machines-in-one-client).
+
 `ctrl-g b` opens and closes the sidebar beside the panes. Until you press it, the TUI's sidebar opens by itself when an agent session runs and the terminal has at least 140 columns. It closes when the terminal gets narrower, and stays when the agents end. After you press it, twyx keeps your choice for every later TUI.
 
 These are all the keys twyx can take from a pane: the prefix, the keys below once the prefix has opened a mode, the keys you bind in `[keys.normal]`, and the desktop shortcuts.

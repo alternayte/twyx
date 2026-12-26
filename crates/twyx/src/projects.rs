@@ -14,6 +14,7 @@ use twyx_protocol::client::{
     Overview, ProjectInfo, RemovalPlan, SetupInfo, SetupReport, WorkspaceSummary, WorktreeInfo,
 };
 use twyx_protocol::connection as client;
+use twyx_protocol::find;
 
 /// An API v1 connection to the daemon.
 pub(crate) type Connection = api::Client;
@@ -186,7 +187,7 @@ pub fn open(path: &Path, no_switch: bool, json: bool) -> Result<()> {
     }
     if here || (client.is_none() && !no_switch && interactive) {
         drop(connection);
-        return twyx_tui::app::attach(&paths, Some(workspace));
+        return twyx_tui::app::attach(&paths, Some(workspace), None);
     }
     match client {
         Some(client) => say!("{} is open in client {client}", summary.name),
@@ -354,16 +355,16 @@ pub fn workspace(command: WorkspaceCommand) -> Result<()> {
 /// With `switch`, the client that last had input shows it.
 fn resolve(connection: &mut Connection, target: &str, switch: bool) -> Result<(u64, Option<u64>)> {
     let overview = overview(connection, false)?;
-    Ok(match find_workspace(&overview, target)? {
+    Ok(match find::workspace(&overview, target)? {
         Some(workspace) if switch => {
             let shown: Shown =
                 connection.call("workspace.switch", &api::WorkspaceRef { workspace })?;
             (shown.workspace, shown.client)
         }
         Some(workspace) => (workspace, None),
-        None => match find_worktree(&overview, None, target)? {
+        None => match find::worktree(&overview, None, target)? {
             Some(worktree) => open_path(connection, Path::new(&worktree.path), switch)?,
-            None => match main_worktree(&overview, target) {
+            None => match find::main_worktree(&overview, target) {
                 Some(worktree) => open_path(connection, Path::new(&worktree.path), switch)?,
                 None if Path::new(target).is_dir() => {
                     open_path(connection, Path::new(target), switch)?
@@ -374,78 +375,25 @@ fn resolve(connection: &mut Connection, target: &str, switch: bool) -> Result<(u
     })
 }
 
-/// The main worktree of the repository project named `name`.
-fn main_worktree<'a>(overview: &'a Overview, name: &str) -> Option<&'a WorktreeInfo> {
-    overview
-        .projects
-        .iter()
-        .find(|project| project.git && project.name == name)?
-        .worktrees
-        .iter()
-        .find(|worktree| worktree.name == "main")
-}
-
 /// Attaches this terminal to the workspace `target` names, or to the active
-/// workspace. Other clients stay where they are.
+/// workspace; `<machine>:<name>` is one on another machine. Other clients
+/// stay where they are.
 pub fn attach(target: Option<&str>) -> Result<()> {
     if std::env::var_os("TWYX_PANE_ID").is_some() {
         bail!("this terminal is a twyx pane; twyx workspace switch shows a workspace here");
     }
     let paths = Paths::discover()?;
+    let config = twyx_core::config::load(&paths.config.join("config.toml")).unwrap_or_default();
+    if let Some((machine, name)) = target.and_then(|target| target.split_once(':'))
+        && config.machines.iter().any(|known| known.name == machine)
+    {
+        return twyx_tui::app::attach(&paths, None, Some((machine.to_owned(), name.to_owned())));
+    }
     let workspace = match target {
         Some(target) => Some(resolve(&mut connect(&paths)?, target, false)?.0),
         None => None,
     };
-    twyx_tui::app::attach(&paths, workspace)
-}
-
-fn find_workspace(overview: &Overview, target: &str) -> Result<Option<u64>> {
-    let found: Vec<&WorkspaceSummary> = overview
-        .workspaces
-        .iter()
-        .filter(|workspace| workspace.workspace.to_string() == target || workspace.name == target)
-        .collect();
-    match found.as_slice() {
-        [] => Ok(None),
-        [one] => Ok(Some(one.workspace)),
-        _ => bail!("{target} names more than one workspace; use its id"),
-    }
-}
-
-/// A worktree by id, name, `project/name`, branch or path, in one project
-/// or in all of them.
-fn find_worktree<'a>(
-    overview: &'a Overview,
-    project: Option<u64>,
-    target: &str,
-) -> Result<Option<&'a WorktreeInfo>> {
-    let path = std::path::absolute(target)
-        .ok()
-        .and_then(|path| path.canonicalize().ok());
-    let found: Vec<&WorktreeInfo> = overview
-        .projects
-        .iter()
-        .filter(|entry| project.is_none_or(|project| entry.project == project))
-        .flat_map(|entry| {
-            entry
-                .worktrees
-                .iter()
-                .map(move |worktree| (entry, worktree))
-        })
-        .filter(|(entry, worktree)| {
-            worktree.worktree.to_string() == target
-                || worktree.name == target
-                || format!("{}/{}", entry.name, worktree.name) == target
-                || worktree.branch.as_deref() == Some(target)
-                || path.as_deref() == Some(Path::new(&worktree.path))
-        })
-        .map(|(_, worktree)| worktree)
-        .collect();
-    match found.as_slice() {
-        [] => Ok(None),
-        [one] => Ok(Some(one)),
-        _ => bail!("{target} names more than one worktree; use --project or its id"),
-    }
+    twyx_tui::app::attach(&paths, workspace, None)
 }
 
 /// A project by id or name, else the project of the current directory,
@@ -558,7 +506,7 @@ pub fn worktree(command: WorktreeCommand) -> Result<()> {
                 }
                 None => None,
             };
-            let target = find_worktree(&overview, project, &worktree)?
+            let target = find::worktree(&overview, project, &worktree)?
                 .with_context(|| format!("no worktree {worktree}; twyx ls lists them"))?
                 .worktree;
             set_up(&mut connection, target, yes)
@@ -576,7 +524,7 @@ pub fn worktree(command: WorktreeCommand) -> Result<()> {
                 }
                 None => None,
             };
-            let target = find_worktree(&overview, project, &worktree)?
+            let target = find::worktree(&overview, project, &worktree)?
                 .with_context(|| format!("no worktree {worktree}; twyx ls lists them"))?
                 .worktree;
             let plan: RemovalPlan = connection.call(
