@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use twyx_core::agent::{AgentState, Source};
+use twyx_core::agent::{AgentState, Need, Source};
 use twyx_core::inbox::Reason;
 use twyx_core::layout::Axis;
 use twyx_core::theme::AgentState as Mark;
 use twyx_protocol::client::{InboxItem, Launch, PaneState, Place, ToDaemon};
-use twyx_protocol::input::InputEvent;
+use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 
 mod support;
 
@@ -26,7 +26,8 @@ use support::{Client, Sandbox, new_pane_at, sh};
 /// ran, as Claude Code's post-tool hook of integration version 2 does.
 /// `nest-` lines run the agent again as a tool, through a shell, and that
 /// run reports as a hook does with its own session. `cd-` lines change its
-/// directory, and `pwd` prints it.
+/// directory, and `pwd` prints it. `say-` lines report a state on the
+/// terminal with OSC 7501.
 const FAKE_AGENT: &str = r#"#!/bin/sh
 if [ "$1" = --nested ]; then
   printf '{"session_id":"s-99"}' |
@@ -50,6 +51,7 @@ while IFS= read -r line; do
     nest-*) "TWYX" notify working --agent fakeagent
       sh -c "'$0' --nested '${line#nest-}'; true"
       printf 'NESTED RAN\n' ;;
+    say-*) printf '\033]7501;state=%s\033\\' "${line#say-}" ;;
     cd-*) cd "${line#cd-}" ;;
     pwd) pwd ;;
     quit) exit 0 ;;
@@ -681,4 +683,160 @@ fn an_agent_the_panes_agent_runs_as_a_tool_reports_nothing_for_the_pane() {
         AgentState::AwaitingPrompt,
         Source::Integration,
     );
+}
+
+#[test]
+fn an_agents_own_word_decides_its_state_over_its_screen_and_its_hooks() {
+    let mut sandbox = Sandbox::new("aprogram");
+    let agent = install(&sandbox, "fakeagent", FAKE_RULES, FAKE_AGENT);
+    sandbox.start();
+    let mut client = sandbox.connect(60, 10);
+    client.send(&ToDaemon::WatchOverview).expect("watch");
+    let pane = start(&sandbox, &mut client, &agent);
+    wait_for_state(
+        &mut client,
+        pane,
+        AgentState::AwaitingPrompt,
+        Source::Screen,
+    );
+    client
+        .send(&ToDaemon::Input(InputEvent::Focus(false)))
+        .expect("focus out");
+
+    client.type_text("say-working\r");
+    wait_for_state(&mut client, pane, AgentState::Working, Source::Program);
+    client.type_text("hook-turn-finished\r");
+    client.wait_until("the session reference", |c| {
+        reported(c, pane).2.as_deref() == Some("s-42")
+    });
+    assert_eq!(reported(&client, pane).0, AgentState::Working);
+
+    // "Which db?", from a helper of the agent.
+    client.type_text("say-blocked:kind=question:id=w/1:msg=V2hpY2ggZGI/\r");
+    client.wait_until("the question in the inbox", |client| {
+        item(client, pane).is_some_and(|(item, mark)| {
+            item.reason == Reason::NeedsApproval
+                && mark == Some(Mark::NeedsAnswer)
+                && item.message.as_deref() == Some("Which db?")
+        })
+    });
+    let info = client.panes[&pane].agent.clone().expect("an agent");
+    assert_eq!(info.need, Some(Need::Answer));
+    client.wait_until("a notification", |client| !client.notices.is_empty());
+    assert_eq!(
+        client.notices,
+        vec![(
+            "fakeagent needs answer · default: Which db?".to_owned(),
+            true
+        )]
+    );
+
+    // The daemon goes; the next one hears it all again, and the user not.
+    client.type_text("say-clear:id=w\r");
+    wait_for_state(&mut client, pane, AgentState::Working, Source::Program);
+    let created = client.inbox[0].created_ms;
+    drop(client);
+    sandbox.kill();
+    sandbox.start();
+    let mut client = sandbox.connect(60, 10);
+    client.send(&ToDaemon::WatchOverview).expect("watch");
+    wait_for_state(&mut client, pane, AgentState::Working, Source::Program);
+    client.wait_until("the inbox", |client| !client.inbox.is_empty());
+    assert_eq!(client.inbox[0].created_ms, created);
+
+    client
+        .send(&ToDaemon::Input(InputEvent::Focus(false)))
+        .expect("focus out");
+    client.type_text("say-error:msg=UmF0ZSBsaW1pdA==\r");
+    client.wait_until("a failed item", |client| {
+        item(client, pane).is_some_and(|(item, mark)| {
+            item.reason == Reason::Failed
+                && mark == Some(Mark::Failed)
+                && item.message.as_deref() == Some("Rate limit")
+        })
+    });
+    assert_eq!(reported(&client, pane).0, AgentState::AwaitingPrompt);
+}
+
+#[test]
+fn a_program_that_is_no_agent_raises_an_item_until_its_process_ends() {
+    let mut sandbox = Sandbox::new("aplain");
+    sandbox.start();
+    let mut client = sandbox.connect(60, 10);
+    client.send(&ToDaemon::WatchOverview).expect("watch");
+    let pane = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        Launch::Command(vec!["/bin/sh".to_owned(), "-i".to_owned()]),
+        Place::Split(Axis::Row),
+    );
+    client
+        .send(&ToDaemon::Input(InputEvent::Focus(false)))
+        .expect("focus out");
+    client.type_text(
+        "printf '\\033]7501;state=blocked:kind=permission:msg=QXBwbHk/\\033\\134'; sleep 60\r",
+    );
+    client.wait_until("the request in the inbox", |client| {
+        item(client, pane).is_some_and(|(item, mark)| {
+            mark == Some(Mark::NeedsApproval) && item.message.as_deref() == Some("Apply?")
+        })
+    });
+    // It waits as long as its process does.
+    std::thread::sleep(Duration::from_millis(1500));
+    client.send(&ToDaemon::Inbox).expect("ask for the inbox");
+    client.wait_until("the inbox", |client| !client.inbox.is_empty());
+    assert_eq!(
+        item(&client, pane).map(|(_, mark)| mark),
+        Some(Some(Mark::NeedsApproval))
+    );
+    client
+        .send(&ToDaemon::Input(InputEvent::Key(KeyEvent::press(
+            KeyCode::Char('c'),
+            Modifiers::CTRL,
+        ))))
+        .expect("interrupt");
+    client.wait_until("the item says it no longer waits", |client| {
+        item(client, pane).is_some_and(|(item, mark)| {
+            mark.is_none()
+                && item.message.is_none()
+                && twyx_protocol::lists::state(&item) == "no longer waits"
+        })
+    });
+}
+
+#[test]
+fn a_pane_answers_the_state_query_and_a_wait_ends_at_the_state() {
+    let mut sandbox = Sandbox::new("awaitstate");
+    let agent = install(&sandbox, "fakeagent", FAKE_RULES, FAKE_AGENT);
+    sandbox.start();
+    let mut client = sandbox.connect(80, 10);
+    let asker = new_pane_at(
+        &mut client,
+        &sandbox.cwd(),
+        sh(
+            "stty -echo -icanon; printf '\\033]7501;?\\033\\134'; dd bs=1 count=12 2>/dev/null | od -c | head -1; sleep 60",
+        ),
+        Place::NewTab,
+    );
+    client.wait_for_text(asker, "]   7   5   0   1   ;   ?");
+
+    let pane = start(&sandbox, &mut client, &agent);
+    client.type_text("say-working\r");
+    wait_for_state(&mut client, pane, AgentState::Working, Source::Program);
+    let waiting = sandbox
+        .command(&[
+            "pane",
+            "wait",
+            &pane.to_string(),
+            "--state",
+            "awaiting-prompt",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run twyx pane wait");
+    std::thread::sleep(Duration::from_millis(500));
+    client.type_text("say-done\r");
+    let output = waiting.wait_with_output().expect("the wait ends");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"awaiting-prompt\n");
 }

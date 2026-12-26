@@ -273,3 +273,59 @@ fn approved_steps_for_one_worktree_run_one_after_the_other() {
         "the second merge started after the first reported"
     );
 }
+
+/// An interactive agent that reports its state with OSC 7501 and nothing
+/// else: its prompt is one turn, with one step report, and it stays open.
+const TOLD: &str = r#"#!/bin/sh
+say() { printf '\033]7501;state=%s\033\\' "$1"; }
+say working
+sleep 1
+"$TWYX" step done done --note told
+sleep 1
+say done
+sleep 120
+"#;
+
+#[test]
+fn a_loop_step_of_an_agent_that_reports_its_own_state_ends_with_its_turn() {
+    let mut sandbox = sandbox("told");
+    let bin = sandbox.root.join("toldagent");
+    std::fs::write(
+        &bin,
+        TOLD.replace("\"$TWYX\"", &format!("'{}'", env!("CARGO_BIN_EXE_twyx"))),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(
+        sandbox.root.join("config/twyx/agents/told.toml"),
+        format!(
+            "title = \"Told\"\nprocesses = [\"toldagent\"]\ncommand = [\"{0}\"]\nlaunch_with_prompt = [\"{0}\", \"{{prompt}}\"]\nreports_state = true\n",
+            bin.display()
+        ),
+    )
+    .unwrap();
+    sandbox.start();
+    let main = repo(&sandbox, "app");
+    let mut client = Client::command(&sandbox.socket());
+    let worktree = worktree_of(&mut client, &main);
+    client
+        .send(&ToDaemon::StartLoop {
+            worktree,
+            agent: "told".to_owned(),
+            prompt: "do the work".to_owned(),
+            spec: LoopSpec {
+                cap: 3,
+                checks: Vec::new(),
+            },
+        })
+        .unwrap();
+    let id = client.expect("the loop's start", |message| match message {
+        FromDaemon::LoopStarted { id, note, .. } => {
+            assert_eq!(*note, None, "it runs interactive");
+            Some(*id)
+        }
+        _ => None,
+    });
+    let info = wait(&mut client, id, State::Done);
+    assert_eq!(info.steps, 1);
+}

@@ -1,6 +1,7 @@
 //! The inbox and checks lists both clients share: their keys and the text
 //! of each row.
 
+use twyx_core::inbox::Reason;
 use twyx_core::keys::{Chord, Key};
 use twyx_core::text::width;
 
@@ -157,17 +158,27 @@ pub fn place(item: &InboxItem) -> String {
 }
 
 /// What an inbox item says: its loop's state and detail, else its pane's
-/// name.
+/// name with what the agent or program in it says.
 pub fn summary(item: &InboxItem) -> String {
-    match &item.looped {
-        Some(looped) => format!("loop {}: {}", looped.state.name(), looped.detail),
-        None => item.title.clone(),
+    match (&item.looped, &item.message) {
+        (Some(looped), _) => format!("loop {}: {}", looped.state.name(), looped.detail),
+        (None, Some(message)) => format!(
+            "{}: {}",
+            item.title,
+            twyx_core::inbox::plain(message, twyx_core::tuning::NOTIFY_TEXT_MAX)
+        ),
+        (None, None) => item.title.clone(),
     }
 }
 
-/// An inbox item's state word: its mark's, else its reason's.
+/// An inbox item's state word: its mark's, else its reason's. A pane that
+/// asked for the user and has no state now waits no longer.
 pub fn state(item: &InboxItem) -> &'static str {
-    item.mark.map_or(item.reason.name(), |mark| mark.word())
+    match (item.mark, item.reason) {
+        (Some(mark), _) => mark.word(),
+        (None, Reason::NeedsApproval) => "no longer waits",
+        (None, reason) => reason.name(),
+    }
 }
 
 /// A check's last result and how long ago it ended, or what stands in for

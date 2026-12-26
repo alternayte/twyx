@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use regex::Regex;
 
+use twyx_core::agent::AgentState;
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
 use twyx_protocol::client::{FromDaemon, PaneState};
@@ -30,6 +31,7 @@ pub(crate) struct Reads {
     /// Reads a holder has yet to answer, by id.
     asked: BTreeMap<u64, Asked>,
     waits: Vec<Wait>,
+    states: Vec<StateWait>,
     /// The last lines of panes whose command ended.
     ended: BTreeMap<PaneId, String>,
     /// The holders of ended panes, kept until they give their last lines.
@@ -64,6 +66,19 @@ struct Wait {
     reading: bool,
     /// Output came while it was.
     again: bool,
+}
+
+/// A wait for an agent state.
+#[derive(Debug)]
+struct StateWait {
+    client: u64,
+    token: u64,
+    pane: PaneId,
+    state: AgentState,
+    timeout: Duration,
+    deadline: Instant,
+    /// The pane had an agent, whose end ends the wait.
+    had: bool,
 }
 
 /// The newest line of `text` that `pattern` matches.
@@ -216,6 +231,63 @@ impl Daemon {
             again: false,
         });
         self.ask(&link, Asked::Wait(id), Some(lines), false);
+    }
+
+    /// `WaitState`: answered once the pane's agent is in the state.
+    pub(crate) fn wait_state(
+        &mut self,
+        client: u64,
+        token: u64,
+        pane: PaneId,
+        state: AgentState,
+        timeout: Duration,
+    ) {
+        self.reads.states.push(StateWait {
+            client,
+            token,
+            pane,
+            state,
+            timeout,
+            deadline: Instant::now() + timeout,
+            had: false,
+        });
+        self.settle_state_waits();
+    }
+
+    /// Answers each wait for a state that its pane reached, or that can no
+    /// longer come.
+    pub(crate) fn settle_state_waits(&mut self) {
+        let now = Instant::now();
+        for mut wait in std::mem::take(&mut self.reads.states) {
+            let (pane, wanted) = (wait.pane, wait.state.name());
+            let seen = self.pane_agent_state(pane);
+            let running = self
+                .panes
+                .get(&pane)
+                .is_some_and(|entry| entry.state == PaneState::Running);
+            let result = if seen == Some(wait.state) {
+                Ok((wanted.to_owned(), false))
+            } else if !self.panes.contains_key(&pane) {
+                Err(format!("no pane {pane}"))
+            } else if !running {
+                Err(format!("pane {pane} has ended before it was {wanted}"))
+            } else if seen.is_none() && wait.had {
+                Err(format!(
+                    "the agent in pane {pane} ended before it was {wanted}"
+                ))
+            } else if now >= wait.deadline {
+                Err(format!(
+                    "pane {pane} was not {wanted} in {} s; it is {}",
+                    wait.timeout.as_secs_f64(),
+                    seen.map_or("without an agent", AgentState::name)
+                ))
+            } else {
+                wait.had = seen.is_some();
+                self.reads.states.push(wait);
+                continue;
+            };
+            self.pane_text(wait.client, wait.token, pane, result);
+        }
     }
 
     /// The pane showed new output: each wait on it reads it again.
@@ -378,11 +450,13 @@ impl Daemon {
         for wait in due {
             self.wait_timed_out(&wait);
         }
+        self.settle_state_waits();
     }
 
     /// A client went: its reads and waits go with it.
     pub(crate) fn reads_client_gone(&mut self, client: u64) {
         self.reads.waits.retain(|wait| wait.client != client);
+        self.reads.states.retain(|wait| wait.client != client);
         self.reads.asked.retain(|_, asked| match asked {
             Asked::Read { client: asker, .. } => *asker != client,
             Asked::Wait(_) | Asked::Last(_) => true,

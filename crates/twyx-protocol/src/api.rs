@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::client::{AgentEvent, LoopSpec, Place};
 
 pub const VERSION: u16 = 1;
-pub const MINOR: u16 = 2;
+pub const MINOR: u16 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
@@ -227,12 +227,17 @@ pub struct PaneText {
 }
 
 /// `pane.wait`: waits until a line of the pane matches `text`, a regular
-/// expression. Since API minor 2.
+/// expression, or until its agent is in `state`. Since API minor 2.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WaitForText {
     pub pane: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    /// An agent state by name, such as `awaiting-prompt`, in place of
+    /// `text`. Since API minor 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     /// Seconds; 30 without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<f64>,
@@ -247,6 +252,13 @@ pub struct PaneMatch {
     pub pane: u64,
     /// The newest line that matched.
     pub line: String,
+}
+
+/// What `pane.wait` answers for a `state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneReached {
+    pub pane: u64,
+    pub state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

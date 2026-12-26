@@ -442,9 +442,15 @@ impl Integration {
     }
 }
 
-/// Whether the agent kind `kind` reports a trusted turn end: its
-/// integration is installed, at any version.
+/// Whether the agent kind `kind` reports a trusted turn end: it reports its
+/// state itself, or its integration is installed, at any version.
 pub fn reports_turns(kinds: &AgentKinds, kind: &str, at: &Locations) -> bool {
+    kinds.get(kind).is_some_and(|kind| kind.reports_state) || installed(kinds, kind, at)
+}
+
+/// Whether the integration of the agent kind `kind` is installed, at any
+/// version.
+pub fn installed(kinds: &AgentKinds, kind: &str, at: &Locations) -> bool {
     kinds
         .get(kind)
         .and_then(|kind| kind.integration)

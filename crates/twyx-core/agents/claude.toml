@@ -7,6 +7,8 @@ launch_with_prompt = ["claude", "{prompt}"]
 resume = ["claude", "--resume", "{session}"]
 headless = ["claude", "-p", "{prompt}"]
 integration = "claude-code"
+# Since Claude Code 2.1.358.
+reports_state = true
 
 [[screen]]
 name = "permission dialog"

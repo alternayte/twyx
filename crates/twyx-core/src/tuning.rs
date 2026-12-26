@@ -60,6 +60,9 @@ pub const EXIT_GRACE: Duration = Duration::from_secs(30);
 /// The longest operating system command the holder reads from pane output.
 pub const MAX_OSC_BYTES: usize = 4096;
 
+/// The most OSC 7501 records a pane keeps, its helpers' included.
+pub const PROGRAM_RECORDS: usize = 256;
+
 /// The longest title a pane reports, in characters.
 pub const TITLE_CHARS: usize = 512;
 
@@ -144,6 +147,10 @@ pub const SIDEBAR_COLS: u16 = 140;
 
 /// How often the holder looks at the pane's foreground process.
 pub const FOREGROUND_POLL: Duration = Duration::from_millis(500);
+
+/// The shortest time between two looks at the foreground process because the
+/// pane's program reported its state.
+pub const REPORT_LOOK_GAP: Duration = Duration::from_millis(50);
 
 /// The shortest time between two notifications for one pane; one that
 /// comes sooner stays in the inbox only.

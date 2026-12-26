@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use twyx_core::agent::AgentKinds;
+use twyx_core::agent::{AgentKinds, AgentState};
 use twyx_core::pane::PaneId;
 use twyx_core::paths::Paths;
 use twyx_core::theme::Variant;
@@ -255,6 +255,24 @@ enum NotifyEvent {
     ToolFinished,
 }
 
+/// The agent states `twyx pane wait` takes.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum WaitedState {
+    Working,
+    AwaitingApproval,
+    AwaitingPrompt,
+}
+
+impl WaitedState {
+    fn state(self) -> AgentState {
+        match self {
+            WaitedState::Working => AgentState::Working,
+            WaitedState::AwaitingApproval => AgentState::AwaitingApproval,
+            WaitedState::AwaitingPrompt => AgentState::AwaitingPrompt,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum Skill {
     /// Write a repository's checks, worktree setup and recipes.
@@ -404,14 +422,18 @@ enum PaneCommand {
         json: bool,
     },
     /// Wait until a line of a pane matches a regular expression, and print
-    /// that line. Exits non-zero when the time is up or the pane ends
-    /// first.
+    /// that line, or until the agent in it reaches a state. Exits non-zero
+    /// when the time is up or the pane ends first.
     Wait {
         /// The pane to watch.
         pane: u64,
         /// The regular expression a line must match.
+        #[arg(long, required_unless_present = "state", conflicts_with = "state")]
+        text: Option<String>,
+        /// The agent state to wait for. A state the agent is in already
+        /// counts.
         #[arg(long)]
-        text: String,
+        state: Option<WaitedState>,
         /// Seconds to wait.
         #[arg(long, value_name = "SECONDS", default_value_t = 30.0)]
         timeout: f64,
@@ -933,18 +955,37 @@ fn pane(command: PaneCommand) -> Result<()> {
         PaneCommand::Wait {
             pane,
             text,
+            state,
             timeout,
             lines,
             json,
         } => {
+            if let Some(state) = state {
+                needs_minor(&connection, 3, "pane wait --state")?;
+                let reached: api::PaneReached = connection.call(
+                    "pane.wait",
+                    &api::WaitForText {
+                        pane,
+                        state: Some(state.state().name().to_owned()),
+                        timeout: Some(timeout),
+                        ..api::WaitForText::default()
+                    },
+                )?;
+                if json {
+                    return print_json(&reached);
+                }
+                say!("{}", reached.state);
+                return Ok(());
+            }
             needs_minor(&connection, 2, "pane wait")?;
             let found: api::PaneMatch = connection.call(
                 "pane.wait",
                 &api::WaitForText {
                     pane,
-                    text,
+                    text: text.unwrap_or_default(),
                     timeout: Some(timeout),
                     lines: Some(lines),
+                    ..api::WaitForText::default()
                 },
             )?;
             if json {
@@ -1060,7 +1101,7 @@ fn inbox(json: bool) -> Result<()> {
         say!(
             "{}  {}  {}  {place}  pane {}  {}  {}s ago{}",
             item.item,
-            item.mark.map_or(item.reason.name(), |mark| mark.word()),
+            twyx_protocol::lists::state(&item),
             state,
             item.pane,
             twyx_protocol::lists::summary(&item),

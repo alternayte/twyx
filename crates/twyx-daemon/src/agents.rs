@@ -1,4 +1,4 @@
-//! Agent sessions: which agent runs in a pane, and its state from four
+//! Agent sessions: which agent runs in a pane, and its state from five
 //! sources of different strength.
 //!
 //! The process source starts a session when the foreground process names an
@@ -6,6 +6,10 @@
 //! strongest source with an observation decides the state, so a weaker source
 //! never overrides a stronger one. Nothing here runs on a timer: output
 //! silence leaves the state as it is.
+//!
+//! The strongest source is the program itself, with OSC 7501: its report
+//! stands until it replaces it, so nothing else ends it. A program that is
+//! no agent can report too; its pane then has a state with no session.
 //!
 //! A key the user sends to the pane removes the integration's observation:
 //! the user answered or interrupted what it last reported, and an agent's
@@ -19,11 +23,13 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use twyx_core::agent::{AgentState, Source};
+use twyx_core::agent::{AgentState, Need, Source};
 use twyx_core::inbox::{Reason, Turn};
 use twyx_core::pane::PaneId;
 use twyx_protocol::client::{AgentEvent, AgentInfo, PaneState};
-use twyx_protocol::holder::{AgentRules, PromptMark, ScreenMatch, ToHolder};
+use twyx_protocol::holder::{
+    AgentRules, ProgramState, ProgramStatus, PromptMark, ScreenMatch, ToHolder,
+};
 
 use crate::daemon::Daemon;
 use crate::store::SavedAgent;
@@ -63,6 +69,8 @@ pub(crate) struct PaneAgent {
     /// The directory on this machine the pane's foreground process last
     /// reported with OSC 7.
     pub reported_directory: Option<String>,
+    /// What a program that is not the pane's agent says of itself.
+    pub program: Option<ProgramStatus>,
 }
 
 #[derive(Debug)]
@@ -81,6 +89,8 @@ pub(crate) struct Session {
     /// The state the integration last reported, which a key does not
     /// clear.
     reported: Option<AgentState>,
+    /// What the agent itself last said, while that stands.
+    program: Option<ProgramStatus>,
 }
 
 impl PaneAgent {
@@ -110,6 +120,7 @@ impl Session {
             turn: Turn::default(),
             prompt_mark: false,
             reported: None,
+            program: None,
         };
         session.observe(Source::Process, AgentState::Unknown);
         session
@@ -123,11 +134,14 @@ impl Session {
         session
             .observed
             .insert(saved.source, (saved.state, saved.observed_ms));
+        // The user heard of this state already.
+        session.turn.moved(saved.state);
         session
     }
 
     /// The daemon's half of Invariant 5: the agent waits at its prompt by
-    /// its integration's word or by a prompt mark, not by the screen alone.
+    /// its own or its integration's word or by a prompt mark, not by the
+    /// screen alone.
     pub fn trusted_prompt(&self) -> bool {
         let at_prompt = |source| {
             self.observed
@@ -135,7 +149,25 @@ impl Session {
                 .is_some_and(|(state, _)| *state == AgentState::AwaitingPrompt)
         };
         self.info().state == AgentState::AwaitingPrompt
-            && (at_prompt(Source::Integration) || (at_prompt(Source::Terminal) && self.prompt_mark))
+            && (self.says(|state| matches!(state, ProgramState::Idle | ProgramState::Done))
+                || at_prompt(Source::Integration)
+                || (at_prompt(Source::Terminal) && self.prompt_mark))
+    }
+
+    /// Whether the agent itself says it is in a state that `is` takes.
+    fn says(&self, is: impl Fn(ProgramState) -> bool) -> bool {
+        self.program
+            .as_ref()
+            .is_some_and(|program| is(program.state))
+    }
+
+    /// Whether the agent stopped with an error, by its own word.
+    pub fn failed(&self) -> bool {
+        self.says(|state| state == ProgramState::Error)
+    }
+
+    pub fn message(&self) -> Option<String> {
+        self.program.as_ref()?.message.clone()
     }
 
     /// Whether the agent waits for an approval: the pane shows it, or the
@@ -177,6 +209,12 @@ impl Session {
             source,
             observed_ms,
             session: self.reference.clone(),
+            need: match (state, &self.program) {
+                (AgentState::AwaitingApproval, Some(program)) => program.state.need(),
+                (AgentState::AwaitingApproval, None) => Some(Need::Approval),
+                _ => None,
+            },
+            message: self.message(),
         }
     }
 }
@@ -262,6 +300,10 @@ impl Daemon {
         if let Some(entry) = self.panes.get_mut(&pane) {
             entry.agent.ended = entry.agent.session.take();
             entry.agent.foreground = None;
+            entry
+                .agent
+                .program
+                .take_if(|program| program.state.ends_with_process());
         }
     }
 
@@ -359,6 +401,18 @@ impl Daemon {
     }
 
     fn observe(&mut self, pane: PaneId, source: Source, state: Option<AgentState>) {
+        self.change(pane, |session| match state {
+            Some(state) => session.observe(source, state),
+            None => {
+                session.observed.remove(&source);
+            }
+        });
+    }
+
+    /// Changes what the sources say of the pane's agent session, and does
+    /// what follows from its new state: the inbox, a waiting prompt, and
+    /// the end of a loop's step.
+    fn change(&mut self, pane: PaneId, change: impl FnOnce(&mut Session)) {
         let Some(session) = self
             .panes
             .get_mut(&pane)
@@ -367,19 +421,38 @@ impl Daemon {
             return;
         };
         let before = session.info();
-        match state {
-            Some(state) => session.observe(source, state),
-            None => {
-                session.observed.remove(&source);
-            }
-        }
+        let had_failed = session.failed();
+        change(session);
         let after = session.info();
-        let reason = (after.state != before.state)
+        let turn = (after.state != before.state)
             .then(|| session.turn.moved(after.state))
             .flatten();
-        let trusted = session.trusted_prompt();
-        if (after.state, after.source) != (before.state, before.source) {
+        let ended = turn == Some(Reason::TurnFinished);
+        let failed = session.failed();
+        let trusted = failed || session.trusted_prompt();
+        let silent = session.program.is_none();
+        let kind = session.kind.clone();
+        let reason = if failed && !had_failed {
+            Some(Reason::Failed)
+        } else if after.state == AgentState::AwaitingApproval
+            && before.state == after.state
+            && before.source == Source::Program
+            && after.source == Source::Program
+            && (&before.need, &before.message) != (&after.need, &after.message)
+        {
+            // It waits for something else now.
+            Some(Reason::NeedsApproval)
+        } else {
+            turn
+        };
+        if (AgentInfo {
+            observed_ms: before.observed_ms,
+            ..after.clone()
+        }) != before
+        {
             self.broadcast_pane(pane);
+            // Its inbox item shows the state.
+            self.inbox_changed = true;
         }
         if let Some(reason) = reason {
             self.raise(pane, reason);
@@ -387,9 +460,71 @@ impl Daemon {
         if after.state == AgentState::AwaitingPrompt {
             self.prompt_ready(pane);
         }
-        if reason == Some(Reason::TurnFinished) && trusted {
+        if ended && trusted {
             self.loop_turn_ended(pane);
+        } else if ended && silent {
+            self.loop_turn_unsure(pane, &kind);
         }
+    }
+
+    /// What the pane's program says of itself changed. `told` is set when
+    /// an earlier daemon heard it: then the user has too.
+    pub(crate) fn program(&mut self, pane: PaneId, status: Option<ProgramStatus>, told: bool) {
+        let Some(entry) = self.panes.get_mut(&pane) else {
+            return;
+        };
+        let front = entry.agent.in_front();
+        let knew = entry
+            .agent
+            .session
+            .as_ref()
+            .is_some_and(|session| session.observed.contains_key(&Source::Program));
+        if front && status.is_some() {
+            // A result that a program before this agent left in the pane.
+            if told && !knew {
+                return;
+            }
+            entry.agent.program = None;
+        } else {
+            let before = std::mem::replace(&mut entry.agent.program, status.clone());
+            if before != entry.agent.program {
+                self.broadcast_pane(pane);
+                self.inbox_changed = true;
+                let reason = status.as_ref().and_then(|status| match status.state {
+                    ProgramState::Blocked(_) => Some(Reason::NeedsApproval),
+                    ProgramState::Error => Some(Reason::Failed),
+                    ProgramState::Done => Some(Reason::TurnFinished),
+                    ProgramState::Idle | ProgramState::Working => None,
+                });
+                if let Some(reason) = reason.filter(|_| !told) {
+                    self.raise(pane, reason);
+                }
+            }
+            if !knew {
+                return;
+            }
+        }
+        let status = status.filter(|_| front);
+        self.change(pane, |session| {
+            match &status {
+                Some(status) => session.observe(Source::Program, status.state.agent()),
+                None => {
+                    session.observed.remove(&Source::Program);
+                }
+            }
+            session.program = status;
+        });
+    }
+
+    /// The state of the pane's agent, or of another program that reports
+    /// its own.
+    pub(crate) fn pane_agent_state(&self, pane: PaneId) -> Option<AgentState> {
+        let agent = &self.panes.get(&pane)?.agent;
+        agent
+            .program
+            .as_ref()
+            .map(|program| program.state.agent())
+            .or_else(|| agent.session.as_ref().map(|session| session.info().state))
     }
 
     /// Sends a waiting task prompt once the agent first shows its prompt.
@@ -456,6 +591,10 @@ impl Daemon {
             }
             return Ok(());
         }
+        // A hook that outlived its agent's pane must not open a session there.
+        if entry.state != PaneState::Running {
+            return Err(format!("pane {pane} has ended"));
+        }
         let current = entry
             .agent
             .session
@@ -500,25 +639,12 @@ impl Daemon {
             }
             AgentEvent::Session | AgentEvent::ToolFinished => None,
         };
-        let before = session.info().state;
-        if let Some(state) = state {
-            session.reported = Some(state);
-            session.observe(Source::Integration, state);
-        }
-        let after = session.info().state;
-        let reason = (after != before)
-            .then(|| session.turn.moved(after))
-            .flatten();
-        let trusted = session.trusted_prompt();
         self.broadcast_pane(pane);
-        if let Some(reason) = reason {
-            self.raise(pane, reason);
-        }
-        if after == AgentState::AwaitingPrompt {
-            self.prompt_ready(pane);
-        }
-        if reason == Some(Reason::TurnFinished) && trusted {
-            self.loop_turn_ended(pane);
+        if let Some(state) = state {
+            self.change(pane, |session| {
+                session.reported = Some(state);
+                session.observe(Source::Integration, state);
+            });
         }
         Ok(())
     }

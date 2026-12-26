@@ -72,9 +72,22 @@ impl AgentState {
     }
 }
 
+/// What an agent or a program that is blocked needs from the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Need {
+    /// Permission for something it is about to do.
+    Approval,
+    /// An answer to a question.
+    Answer,
+    /// A login, a token or a credential.
+    SignIn,
+}
+
 /// Where an agent state came from, strongest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Source {
+    /// The program's own report on its terminal, with OSC 7501.
+    Program,
     /// The agent's own hooks or plugins, through `twyx notify`.
     Integration,
     /// A screen rule of the agent kind.
@@ -91,7 +104,8 @@ impl Source {
         Self::ALL.into_iter().find(|source| source.name() == name)
     }
 
-    pub const ALL: [Source; 4] = [
+    pub const ALL: [Source; 5] = [
+        Source::Program,
         Source::Integration,
         Source::Screen,
         Source::Terminal,
@@ -100,6 +114,7 @@ impl Source {
 
     pub fn name(self) -> &'static str {
         match self {
+            Source::Program => "program",
             Source::Integration => "integration",
             Source::Screen => "screen",
             Source::Terminal => "terminal",
@@ -148,6 +163,24 @@ pub fn process_name(argv: &[String]) -> String {
     name
 }
 
+const SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "nu", "elvish", "xonsh",
+];
+
+/// Whether this is a shell that reads its commands from the user, not one
+/// that runs a script or a `-c` command: in the foreground, it shows its
+/// prompt.
+pub fn prompting_shell(argv: &[String]) -> bool {
+    let Some((program, args)) = argv.split_first() else {
+        return false;
+    };
+    let name = program.rsplit('/').next().unwrap_or(program);
+    SHELLS.contains(&name.trim_start_matches('-'))
+        && args
+            .iter()
+            .all(|arg| arg.starts_with("--") || (arg.starts_with('-') && !arg.contains('c')))
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentKind {
     pub name: String,
@@ -166,6 +199,9 @@ pub struct AgentKind {
     pub screen: Vec<ScreenRule>,
     /// The hooks or plugin twyx can install into the agent's own config.
     pub integration: Option<Integration>,
+    /// The agent reports its state on its terminal with OSC 7501, so its
+    /// turn ends are trusted with no integration.
+    pub reports_state: bool,
 }
 
 impl AgentKind {
@@ -378,6 +414,8 @@ struct RawKind {
     headless: Option<Spanned<Vec<String>>>,
     integration: Option<Spanned<String>>,
     #[serde(default)]
+    reports_state: bool,
+    #[serde(default)]
     screen: Vec<Spanned<RawRule>>,
 }
 
@@ -486,6 +524,7 @@ fn parse(name: &str, file: &Path, text: &str) -> Result<AgentKind, ConfigError> 
         headless,
         screen,
         integration,
+        reports_state: raw.reports_state,
     })
 }
 
@@ -692,6 +731,25 @@ mod tests {
             Some("cursor")
         );
         assert!(kinds.by_process("zsh").is_none());
+    }
+
+    #[test]
+    fn only_a_shell_without_a_script_or_a_command_shows_a_prompt() {
+        let prompts = |argv: &[&str]| {
+            prompting_shell(&argv.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        for argv in [&["-zsh"][..], &["/bin/bash", "--login", "-i"], &["fish"]] {
+            assert!(prompts(argv), "{argv:?}");
+        }
+        for argv in [
+            &["sh", "-c", "printf x; sleep 9"][..],
+            &["bash", "-lc", "make"],
+            &["bash", "deploy.sh"],
+            &["claude"],
+            &[],
+        ] {
+            assert!(!prompts(argv), "{argv:?}");
+        }
     }
 
     #[test]

@@ -8,6 +8,8 @@
 use twyx_core::tuning;
 use twyx_protocol::holder::PromptMark;
 
+use crate::program;
+
 /// One thing the pane's output told the holder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneSignal {
@@ -20,6 +22,10 @@ pub enum PaneSignal {
     /// A link target that pane output named. The client decides whether to
     /// offer it; only `http`, `https` and `file` are ever opened.
     Link(String),
+    /// The program's own state, with OSC 7501.
+    Program(program::Report),
+    /// A full reset (RIS), which drops every program state.
+    Reset,
 }
 
 /// Reads operating system commands from split output.
@@ -42,6 +48,9 @@ impl Scanner {
                     self.pending.clear();
                     self.escaped = false;
                 } else {
+                    if self.escaped && byte == b'c' {
+                        signals.push(PaneSignal::Reset);
+                    }
                     self.escaped = byte == 0x1b;
                 }
                 continue;
@@ -142,6 +151,7 @@ fn parse(payload: &str) -> Option<PaneSignal> {
                 _ => None,
             }
         }
+        "7501" => program::parse(rest).map(PaneSignal::Program),
         // `7 ; file://host/path`
         "7" => rest
             .starts_with("file://")

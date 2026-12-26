@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use twyx_core::agent::{AgentState, Source};
+use twyx_core::agent::{AgentState, Need, Source};
 use twyx_core::inbox::Reason;
 use twyx_core::keys::Command;
 use twyx_core::layout::{Axis, Content, Drop, Fractions, Layout, Leaf, LeafId, Side};
@@ -13,8 +13,13 @@ use twyx_core::theme::AgentState as Mark;
 use crate::holder::{CopyAction, SelectAction};
 use crate::input::InputEvent;
 
-pub const MAJOR: u16 = 3;
-pub const MINOR: u16 = 22;
+/// A field added to a struct that is sent, or a variant that is not the
+/// last of its enum, needs a new major: a peer of another build reads the
+/// bytes by position.
+pub const MAJOR: u16 = 4;
+/// New messages and new last variants need a new minor, which goes on
+/// counting when the major changes.
+pub const MINOR: u16 = 23;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -85,6 +90,10 @@ pub struct AgentInfo {
     pub observed_ms: u64,
     /// The agent's own reference to its session, for resume.
     pub session: Option<String>,
+    /// What it waits for, while it awaits approval.
+    pub need: Option<Need>,
+    /// The agent's own words for its state, one line of plain text.
+    pub message: Option<String>,
 }
 
 /// What an agent's integration reports through `twyx notify`.
@@ -374,6 +383,8 @@ pub struct InboxItem {
     pub project: Option<String>,
     pub worktree: Option<String>,
     pub title: String,
+    /// What the pane's agent or program says now, one line of plain text.
+    pub message: Option<String>,
     /// The loop the pane runs, when the item is the loop's. Since minor 17.
     pub looped: Option<LoopItem>,
 }
@@ -1074,6 +1085,16 @@ pub enum ToDaemon {
     /// that way. Since minor 22.
     KeepSidebar {
         open: bool,
+    },
+    /// Waits until the agent in a pane, or another program there that
+    /// reports its own state, is in `state`, at once if it is, or until
+    /// `timeout_ms` passes. Answered with `PaneText` for `token`, with the
+    /// state's name. Since minor 23.
+    WaitState {
+        token: u64,
+        pane: u64,
+        state: AgentState,
+        timeout_ms: u64,
     },
 }
 

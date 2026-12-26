@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 # Its build script clones the Ghostty commit it pins and builds it with Zig 0.17.
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs.git", rev = "d7a4271" }
 portable-pty = "0.9"

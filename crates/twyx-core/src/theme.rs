@@ -315,6 +315,8 @@ pub const BELL: char = '♪';
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AgentState {
     NeedsApproval,
+    NeedsAnswer,
+    NeedsSignIn,
     Failed,
     Done,
     Working,
@@ -323,8 +325,10 @@ pub enum AgentState {
 }
 
 impl AgentState {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::NeedsApproval,
+        Self::NeedsAnswer,
+        Self::NeedsSignIn,
         Self::Failed,
         Self::Done,
         Self::Working,
@@ -335,7 +339,7 @@ impl AgentState {
     /// The glyph that carries the state without colour.
     pub fn glyph(self) -> char {
         match self {
-            Self::NeedsApproval => '!',
+            Self::NeedsApproval | Self::NeedsAnswer | Self::NeedsSignIn => '!',
             Self::Failed => '✗',
             Self::Done => '✓',
             Self::Working => '●',
@@ -347,6 +351,8 @@ impl AgentState {
     pub fn word(self) -> &'static str {
         match self {
             Self::NeedsApproval => "needs approval",
+            Self::NeedsAnswer => "needs answer",
+            Self::NeedsSignIn => "needs sign-in",
             Self::Failed => "failed",
             Self::Done => "done",
             Self::Working => "working",
@@ -528,7 +534,9 @@ impl Theme {
     /// others are drawn in the grey ramp.
     pub fn agent(&self, state: AgentState) -> Tone {
         match state {
-            AgentState::NeedsApproval => Tone::Rgb(self.needs_approval),
+            AgentState::NeedsApproval | AgentState::NeedsAnswer | AgentState::NeedsSignIn => {
+                Tone::Rgb(self.needs_approval)
+            }
             AgentState::Failed => Tone::Rgb(self.failed),
             AgentState::Done => Tone::Rgb(self.done),
             AgentState::Working => Tone::Ink,

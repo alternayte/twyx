@@ -5,6 +5,8 @@ launch_with_prompt = ["pi", "{prompt}"]
 resume = ["pi", "--session", "{session}"]
 headless = ["pi", "-p", "{prompt}"]
 integration = "pi"
+# Since Pi 1.3.0.
+reports_state = true
 
 [[screen]]
 name = "working border"

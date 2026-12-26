@@ -91,17 +91,13 @@ The loop acts on the report when your turn ends, so finish what you do, such as 
 
 ## Wait for an agent
 
-`twyx events --kind agent` prints one JSON line each time an agent session changes state:
-
-```json
-{"event":"agent","data":{"pane":12,"agent":{"kind":"claude","state":"AwaitingApproval","source":"Integration","observed_ms":1792517230732,"session":null}}}
-```
-
-`state` is `Working`, `AwaitingApproval`, `AwaitingPrompt`, `Unknown` or `None`. Read lines until the pane you wait for shows the state you want, then stop reading:
-
 ```sh
-twyx events --kind agent | grep -m1 '"pane":12,"agent":{[^}]*"state":"AwaitingPrompt"'
+twyx pane wait 12 --state awaiting-prompt --timeout 600
 ```
+
+`pane wait --state` waits until the agent in a pane is `working`, `awaiting-approval` or `awaiting-prompt`, then prints that state. A state the agent is in already counts: after you send an agent a prompt, wait for `working` first, then for `awaiting-prompt`. It exits non-zero when `--timeout`, 30 seconds by default, passes first, or the agent or the pane ends first.
+
+`twyx events --kind agent` prints one JSON line each time an agent session changes state, for all panes.
 
 `twyx inbox` lists the agent sessions and panes that need the user now, newest first.
 

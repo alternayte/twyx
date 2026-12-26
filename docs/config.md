@@ -76,7 +76,7 @@ An agent pane whose process is gone after a reboot offers to resume its agent se
 
 An agent resumes in the directory it last ran in, as twyx saw it, not the one its pane started in. When a resumed agent exits, your shell takes its place in that directory, with the agent's output above; the pane does not stay a dead command.
 
-A rule file in `~/.config/twyx/agents/<kind>.toml` adds an agent kind or replaces a built-in one. Its `headless` key is an argv with `{prompt}` in one argument that runs one task and exits, such as `["codex", "exec", "{prompt}"]`. A loop step uses it when the kind has no integration installed: the step ends when the process exits.
+A rule file in `~/.config/twyx/agents/<kind>.toml` adds an agent kind or replaces a built-in one. Its `headless` key is an argv with `{prompt}` in one argument that runs one task and exits, such as `["codex", "exec", "{prompt}"]`. A loop step uses it when the kind has no integration installed and does not report its own state: the step ends when the process exits. `reports_state = true` says that the CLI reports its state itself, with the terminal sequence OSC 7501. Claude Code, Codex and Pi do.
 
 ## `[notifications]`
 

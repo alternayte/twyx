@@ -5,14 +5,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+use twyx_core::agent::Need;
 use twyx_core::config::Notice;
-use twyx_core::inbox::{Reason, mark, plain};
+use twyx_core::inbox::{Reason, mark, plain, waits};
 use twyx_core::pane::PaneId;
 use twyx_core::theme::AgentState as Mark;
 use twyx_core::tuning;
 use twyx_protocol::client::{FromDaemon, InboxItem, PaneState};
+use twyx_protocol::holder::ProgramState;
 
-use crate::agents::now_ms;
+use crate::agents::{Session, now_ms};
 use crate::daemon::Daemon;
 use crate::store::SavedItem;
 
@@ -120,8 +122,9 @@ impl Daemon {
             .as_ref()
             .or(entry.agent.ended.as_ref())
             .map(|session| session.kind.clone());
+        let (need, message) = self.program_words(pane);
         let what = match reason {
-            Reason::NeedsApproval => "needs approval",
+            Reason::NeedsApproval => waits(need).word(),
             Reason::TurnFinished => "is done",
             Reason::Failed => "failed",
             Reason::CheckEnded | Reason::Loop => "",
@@ -142,7 +145,10 @@ impl Daemon {
                     .unwrap_or_default();
                 format!("{detail} · {place}")
             }
-            _ => format!("{who} {what} · {place}"),
+            _ => match message {
+                Some(message) => format!("{who} {what} · {place}: {message}"),
+                None => format!("{who} {what} · {place}"),
+            },
         };
         let body = plain(&body, tuning::NOTIFY_TEXT_MAX);
         self.post(
@@ -240,6 +246,22 @@ impl Daemon {
         }
     }
 
+    /// What the pane's agent or program needs, and its own words for its
+    /// state.
+    fn program_words(&self, pane: PaneId) -> (Option<Need>, Option<String>) {
+        let Some(entry) = self.panes.get(&pane) else {
+            return (None, None);
+        };
+        match (&entry.agent.program, &entry.agent.session) {
+            (Some(program), _) => (program.state.need(), program.message.clone()),
+            (None, Some(session)) => {
+                let info = session.info();
+                (info.need, info.message)
+            }
+            (None, None) => (None, None),
+        }
+    }
+
     /// A pane's status mark.
     pub(crate) fn mark(&self, pane: PaneId) -> Option<Mark> {
         let entry = self.panes.get(&pane)?;
@@ -252,11 +274,19 @@ impl Daemon {
             .inbox
             .values()
             .any(|item| item.pane == pane && !item.read);
-        let agent = entry
-            .agent
-            .session
-            .as_ref()
-            .map(|session| session.info().state);
+        if let Some(program) = &entry.agent.program {
+            let state = (program.state.agent(), program.state.need());
+            let failed = failed || (unread && program.state == ProgramState::Error);
+            // What it left stays until the user saw it.
+            let shown = unread || program.state.ends_with_process();
+            return mark(failed, shown.then_some(state), unread);
+        }
+        let session = entry.agent.session.as_ref();
+        let failed = failed || (unread && session.is_some_and(Session::failed));
+        let agent = session.map(|session| {
+            let info = session.info();
+            (info.state, info.need)
+        });
         mark(failed, agent, unread)
     }
 
@@ -289,6 +319,7 @@ impl Daemon {
                     project: project.map(|project| project.name.clone()),
                     worktree: worktree.map(|worktree| worktree.admin.clone()),
                     title: self.pane_info(item.pane, entry).name,
+                    message: self.program_words(item.pane).1,
                     looped: (item.reason == Reason::Loop)
                         .then(|| self.loop_item(item.pane))
                         .flatten(),

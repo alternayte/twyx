@@ -225,7 +225,7 @@ impl Daemon {
             return Ok((
                 true,
                 Some(format!(
-                    "{kind} runs headless: no integration; {fix} makes it interactive"
+                    "{kind} runs headless: it does not report its state; {fix} makes it interactive"
                 )),
             ));
         }
@@ -614,6 +614,29 @@ impl Daemon {
             self.step_ended(id, Ending::Turn);
         }
         self.dequeue_loops();
+    }
+
+    /// A turn end that only the screen shows, of an agent that said nothing
+    /// itself. The kind reports its state in the versions twyx knows; an
+    /// older one never will, so the loop asks the user instead of waiting
+    /// for a word that does not come.
+    pub(crate) fn loop_turn_unsure(&mut self, pane: PaneId, kind: &str) {
+        let Some(id) = self.loop_of(pane) else {
+            return;
+        };
+        let waits = self.loops.get(&id).is_some_and(|entry| {
+            !entry.headless && entry.restarting.is_none() && entry.state == State::Running
+        });
+        let installed = twyx_core::integration::Locations::from_env()
+            .is_ok_and(|at| twyx_core::integration::installed(&self.agents, kind, &at));
+        if !waits || installed {
+            return;
+        }
+        let why = format!(
+            "{kind} does not report its state, so twyx cannot tell when a step ends; update {kind}, or run `twyx integration install {kind}`"
+        );
+        self.end_record(id, Some(why.clone()));
+        self.block(id, why);
     }
 
     /// A loop pane's process exited.

@@ -4,13 +4,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use twyx_core::agent::AgentState;
+use twyx_core::agent::{AgentState, Need};
 use twyx_core::keys::CopyMotion;
 
 use crate::input::InputEvent;
 
 pub const MAJOR: u16 = 1;
-pub const MINOR: u16 = 9;
+pub const MINOR: u16 = 10;
 
 /// Sent by the daemon when it connects.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +68,60 @@ pub enum Signal {
     /// The screen rule that matches the visible screen changed. Since
     /// minor 2.
     Screen(Option<ScreenMatch>),
+    /// What the pane's program says of itself with OSC 7501 changed;
+    /// `None` once it says nothing any more. Since minor 10.
+    Program {
+        status: Option<ProgramStatus>,
+        /// A daemon was told this before: the holder says it again to one
+        /// that just attached.
+        told: bool,
+    },
+}
+
+/// What a program reports of itself with OSC 7501.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatus {
+    pub state: ProgramState,
+    /// One line of plain text, for the user.
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProgramState {
+    /// At rest, for the user's next instruction.
+    Idle,
+    Working,
+    /// Finished, with a result the user has not seen.
+    Done,
+    /// It goes on once the user acts.
+    Blocked(Need),
+    /// Failed and stopped.
+    Error,
+}
+
+impl ProgramState {
+    /// The agent state it stands for.
+    pub fn agent(self) -> AgentState {
+        match self {
+            ProgramState::Working => AgentState::Working,
+            ProgramState::Blocked(_) => AgentState::AwaitingApproval,
+            ProgramState::Idle | ProgramState::Done | ProgramState::Error => {
+                AgentState::AwaitingPrompt
+            }
+        }
+    }
+
+    pub fn need(self) -> Option<Need> {
+        match self {
+            ProgramState::Blocked(need) => Some(need),
+            _ => None,
+        }
+    }
+
+    /// Whether the state ends with the process that reported it.
+    pub fn ends_with_process(self) -> bool {
+        matches!(self, ProgramState::Working | ProgramState::Blocked(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

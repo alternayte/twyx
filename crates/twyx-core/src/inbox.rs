@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent::AgentState;
+use crate::agent::{AgentState, Need};
 use crate::theme::AgentState as Mark;
 
 /// Why an inbox item appeared.
@@ -87,14 +87,26 @@ pub fn plain(text: &str, max: usize) -> String {
     }
 }
 
+/// The mark of an agent or a program that waits for the user; `None` when
+/// it does not say for what.
+pub fn waits(need: Option<Need>) -> Mark {
+    match need {
+        Some(Need::Approval) | None => Mark::NeedsApproval,
+        Some(Need::Answer) => Mark::NeedsAnswer,
+        Some(Need::SignIn) => Mark::NeedsSignIn,
+    }
+}
+
 /// A pane's mark: `failed` when it exited with an error, else from its agent
-/// state. A finished turn shows as done until the user sees the pane.
-pub fn mark(failed: bool, agent: Option<AgentState>, unread: bool) -> Option<Mark> {
+/// state and what the agent needs. A finished turn shows as done until the
+/// user sees the pane.
+pub fn mark(failed: bool, agent: Option<(AgentState, Option<Need>)>, unread: bool) -> Option<Mark> {
     if failed {
         return Some(Mark::Failed);
     }
-    Some(match agent? {
-        AgentState::AwaitingApproval => Mark::NeedsApproval,
+    let (state, need) = agent?;
+    Some(match state {
+        AgentState::AwaitingApproval => waits(need),
         AgentState::Working => Mark::Working,
         AgentState::AwaitingPrompt if unread => Mark::Done,
         AgentState::AwaitingPrompt => Mark::Idle,
@@ -134,11 +146,11 @@ mod tests {
     #[test]
     fn marks_roll_up_to_the_most_urgent() {
         assert_eq!(
-            mark(false, Some(AgentState::AwaitingPrompt), true),
+            mark(false, Some((AgentState::AwaitingPrompt, None)), true),
             Some(Mark::Done)
         );
         assert_eq!(
-            mark(false, Some(AgentState::AwaitingPrompt), false),
+            mark(false, Some((AgentState::AwaitingPrompt, None)), false),
             Some(Mark::Idle)
         );
         assert_eq!(mark(true, None, false), Some(Mark::Failed));

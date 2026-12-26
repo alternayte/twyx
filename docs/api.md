@@ -66,7 +66,7 @@ IDs come from earlier results: `open` and `overview` give workspace, project and
 | `pane.focus` | `pane` | `null`; a pane without a leaf gets a tab |
 | `pane.kill` | `pane` | `null` |
 | `pane.read` | `pane`, `lines`, `scrollback` (bool), `ansi` (bool); since minor 2 | `pane`, `text`, `truncated`, see below |
-| `pane.wait` | `pane`, `text` (a regular expression), `timeout` (seconds, 30 without it), `lines` (100 without it); since minor 2 | `pane`, `line`: the newest line that matched, see below |
+| `pane.wait` | `pane`, `text` (a regular expression) or `state` (since minor 3), `timeout` (seconds, 30 without it), `lines` (100 without it); since minor 2 | `pane`, and `line`: the newest line that matched, or `state`; see below |
 | `worktree.new` | `project`, `branch`, `start` | `worktree`, `workspace`, `setup` |
 | `worktree.plan_removal` | `worktree` | what removal would lose, with a `plan` ID |
 | `worktree.remove` | `plan`, `delete_branch` (bool) | `worktree`, `branch` |
@@ -121,6 +121,8 @@ Without `beside`, the new pane goes into the workspace that the interactive clie
 
 `pane.wait` answers once a line of the pane matches `text`, a regular expression in Rust's syntax, matched one line at a time: `^` and `$` are the line's start and end. It looks at the last `lines` lines, from 1 to 10000, the screen and the history above it, so text that is already there counts: match on what only the new output prints. It looks again each time the pane shows new output, and answers with the newest line that matched. When `timeout` passes first, from 0 to 86400 seconds, it answers with an error; so does a pane that ends, or closes, before a line matches.
 
+With `state` in place of `text`, `pane.wait` answers once the pane's agent is in that state: `working`, `awaiting-approval` or `awaiting-prompt`. A state it is in already counts. A program that is no agent counts too when it reports its own state. An agent that ends first is an error.
+
 A pane whose command ended can still be read until it closes or the daemon stops: the daemon keeps its last 2000 lines, as plain text. A read takes from them its screen's worth of lines, or `lines`, `ansi` or not, and a wait matches against them at once. A pane lost to a reboot has no text to read.
 
 `minor` in the `hello` result says whether a daemon has them: a daemon before minor 2 answers `no method`.
@@ -130,7 +132,7 @@ A pane whose command ended can still be read until it closes or the daemon stops
 After `events.subscribe`, the daemon also writes event lines:
 
 ```json
-{"event": "agent", "data": {"pane": 12, "agent": {"kind": "claude", "state": "AwaitingApproval", "source": "Integration", "observed_ms": 1792517230732, "session": "6f1c…"}}}
+{"event": "agent", "data": {"pane": 12, "agent": {"kind": "claude", "state": "AwaitingApproval", "source": "Program", "observed_ms": 1792517230732, "session": "6f1c…", "need": "Approval", "message": "Run cargo test?"}}}
 ```
 
 | Kind | Events | Data |
@@ -144,7 +146,7 @@ After `events.subscribe`, the daemon also writes event lines:
 | `ship` | `ship` | a commit, push or pull request step, as it starts and as it ends |
 | `loop` | `loop` | a loop, after each change of its state or step |
 
-An agent's `state` is `Working`, `AwaitingApproval`, `AwaitingPrompt`, `Unknown` or `None`. Its `source` says where the state came from: `Integration`, `Screen`, `Terminal` or `Process`.
+An agent's `state` is `Working`, `AwaitingApproval`, `AwaitingPrompt`, `Unknown` or `None`. Its `source` says where the state came from: `Program`, `Integration`, `Screen`, `Terminal` or `Process`. `Program` is the agent itself, which reports with the terminal sequence OSC 7501. While it is `AwaitingApproval`, `need` says what it waits for: `Approval`, `Answer` or `SignIn`. `message` is the agent's own text for its state, or `null`. It is untrusted text from the pane.
 
 An event can arrive between a request and its answer. A client that reads answers must keep the events it reads.
 

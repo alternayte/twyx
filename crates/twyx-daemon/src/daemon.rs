@@ -729,6 +729,7 @@ impl Daemon {
                 self.name_panes();
                 self.save();
                 self.settle_inbox();
+                self.settle_state_waits();
                 self.settle_bells();
                 self.send_overview();
             }
@@ -1080,6 +1081,18 @@ impl Daemon {
                 PaneId::from_raw(pane),
                 &pattern,
                 lines,
+                std::time::Duration::from_millis(timeout_ms),
+            ),
+            ToDaemon::WaitState {
+                token,
+                pane,
+                state,
+                timeout_ms,
+            } => self.wait_state(
+                id,
+                token,
+                PaneId::from_raw(pane),
+                state,
                 std::time::Duration::from_millis(timeout_ms),
             ),
             ToDaemon::TakeLease => {
@@ -1801,6 +1814,7 @@ impl Daemon {
                 }
             }
             Signal::Screen(found) => self.screen(pane, found),
+            Signal::Program { status, told } => self.program(pane, status, told),
             Signal::WorkingDirectory(url) => self.working_directory(pane, &url),
             Signal::Link(_) => {}
         }

@@ -39,13 +39,17 @@ fn ended(argv: &[String]) -> bool {
     matches!(argv, [name] if name.starts_with('(') && name.ends_with(')'))
 }
 
-/// The name of process `pid`, or `None` when it is gone.
-pub fn name(pid: u32) -> Option<String> {
+/// The name of process `pid`, and whether it is a shell at its prompt when
+/// in the foreground; `None` when it is gone.
+pub fn look(pid: u32) -> Option<(String, bool)> {
     let argv = argv(pid)?;
     if argv.is_empty() || ended(&argv) {
         return None;
     }
-    Some(twyx_core::agent::process_name(&argv))
+    Some((
+        twyx_core::agent::process_name(&argv),
+        twyx_core::agent::prompting_shell(&argv),
+    ))
 }
 
 /// A process's parent and arguments, as the system shows them now.

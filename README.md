@@ -75,7 +75,7 @@ Every command takes `--help`. Every command except `twyx attach` takes `--json`.
 
 ## Agents and the inbox
 
-twyx knows Claude Code, Codex, Cursor CLI, OpenCode and Pi. It reads each agent's state from its screen, and from its hooks when you install the integration that twyx offers on the first run. The sidebar, the tabs and the status bar mark each agent: `●` working, `!` needs you, `✓` done, `○` idle, `✗` failed.
+twyx knows Claude Code, Codex, Cursor CLI, OpenCode and Pi. Claude Code, Codex and Pi tell twyx their state themselves, with no setup, and the inbox shows what they ask. For the others, twyx reads the state from the screen, and from their hooks when you install the integration that twyx offers on the first run. The integration also reports the session to resume. The sidebar, the tabs and the status bar mark each agent: `●` working, `!` needs you, `✓` done, `○` idle, `✗` failed.
 
 - `twyx task new --agent claude --prompt "..."` makes a worktree on a new branch and starts the agent there with the prompt. `ctrl-g w t` does the same from the TUI.
 - `ctrl-g i` opens the inbox: the agents that need you, finished turns, failed panes and check results. `twyx inbox` lists it.

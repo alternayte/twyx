@@ -28,8 +28,8 @@ use twyx_core::agent::AgentKind;
 use twyx_core::pane::PaneId;
 use twyx_core::tuning;
 use twyx_protocol::holder::{
-    AgentRules, ClientAct, CopyAction, ExitState, FromHolder, Hello, MAJOR, MINOR, ScreenMatch,
-    Signal, ToHolder, Welcome,
+    AgentRules, ClientAct, CopyAction, ExitState, FromHolder, Hello, MAJOR, MINOR, ProgramStatus,
+    PromptMark, ScreenMatch, Signal, ToHolder, Welcome,
 };
 use twyx_protocol::input::{InputEvent, KeyKind};
 use twyx_protocol::wire;
@@ -38,6 +38,7 @@ use crate::encode;
 use crate::engine::{Engine, EngineSignal, Sight, View};
 use crate::frame::FrameBuilder;
 use crate::history::History;
+use crate::program::{self, Records};
 use crate::pty::{Master, Pty, Spawn};
 use crate::queue::{InputQueue, QueueWriter};
 use crate::signals::{PaneSignal, Scanner};
@@ -166,6 +167,7 @@ pub fn run(
         woken,
         out: None,
         separate: false,
+        programs: false,
         own: BTreeMap::new(),
         dirty: true,
         last_frame: Instant::now(),
@@ -199,6 +201,9 @@ struct Core<'a> {
     /// The daemon keeps a view for each client. For one before minor 9 the
     /// engine's viewport, selection and copy mode are every client's.
     separate: bool,
+    /// The daemon reads what the pane's program says of itself, since
+    /// minor 10.
+    programs: bool,
     /// The clients that see something else than the live screen.
     own: BTreeMap<u64, Own>,
     /// The screen changed since the last frame.
@@ -240,6 +245,14 @@ impl Own {
 /// process, and the visible screen against the agent kind's rules.
 struct Watch {
     foreground: Option<(u32, String)>,
+    /// The foreground process is a shell at its prompt.
+    at_prompt: bool,
+    /// What the pane's program says of itself, and when it last did.
+    programs: Records,
+    reported: Instant,
+    /// The status last sent, and whether a daemon took it.
+    program: Option<ProgramStatus>,
+    program_told: bool,
     polled: Instant,
     agent: Option<AgentKind>,
     /// The match last reported.
@@ -257,6 +270,11 @@ impl Watch {
             .unwrap_or_else(Instant::now);
         Self {
             foreground: None,
+            at_prompt: false,
+            programs: Records::default(),
+            reported: long_ago,
+            program: None,
+            program_told: true,
             polled: long_ago,
             agent: None,
             screen: None,
@@ -403,6 +421,7 @@ impl Core<'_> {
         }
         self.own.clear();
         self.separate = hello.minor >= 9;
+        self.programs = hello.minor >= 10;
         if self.separate {
             self.engine.release();
             self.engine.mouse_clear();
@@ -574,12 +593,94 @@ impl Core<'_> {
                 self.watch.screen.clone(),
             )));
         }
+        if self.watch.program.is_some() || !self.watch.program_told {
+            self.send_program();
+        }
+    }
+
+    /// Tells the daemon what the pane's program says of itself.
+    fn send_program(&mut self) {
+        if !self.programs || self.out.is_none() {
+            return;
+        }
+        let told = std::mem::replace(&mut self.watch.program_told, true);
+        self.send(FromHolder::Signal(Signal::Program {
+            status: self.watch.program.clone(),
+            told,
+        }));
+    }
+
+    /// The records changed: the daemon hears it when that changes what the
+    /// pane says as a whole.
+    fn program_changed(&mut self) {
+        let status = self.watch.programs.status();
+        if status == self.watch.program.as_ref() {
+            return;
+        }
+        self.watch.program = status.cloned();
+        self.watch.program_told = false;
+        self.send_program();
+    }
+
+    fn program(&mut self, report: program::Report) {
+        match report {
+            program::Report::Query => {
+                self.input.send(program::REPLY.to_vec());
+                return;
+            }
+            program::Report::Set { id, status } => {
+                self.watch.programs.set(id, status);
+                self.watch.reported = Instant::now();
+            }
+            program::Report::Clear { id } => self.watch.programs.clear(&id),
+        }
+        if self.watch.programs.status() == self.watch.program.as_ref() {
+            return;
+        }
+        // The daemon hears which program runs before what it says.
+        if self.watch.polled.elapsed() >= tuning::REPORT_LOOK_GAP {
+            self.look_at_foreground();
+        }
+        self.program_changed();
+    }
+
+    /// The program that reported ended, or the shell shows its prompt.
+    fn program_ended(&mut self) {
+        self.watch.programs.process_ended();
+        self.program_changed();
     }
 
     fn poll_foreground(&mut self) {
         if self.watch.polled.elapsed() < tuning::FOREGROUND_POLL {
             return;
         }
+        let before = self.watch.foreground.as_ref().map(|(pid, _)| *pid);
+        self.look_at_foreground();
+        if !self.watch.programs.runs() {
+            return;
+        }
+        let Some((now, name)) = &self.watch.foreground else {
+            return;
+        };
+        // A shell that runs a program gives it the foreground, so a shell
+        // in the foreground a while after the report waits for a command.
+        // A pane's own command that is not a shell twyx knows has the
+        // foreground again once what it ran ended.
+        let shell_waits =
+            self.watch.at_prompt && self.watch.reported.elapsed() >= tuning::FOREGROUND_POLL;
+        let returned = before != Some(*now)
+            && Some(*now) == self.group
+            && !self
+                .watch
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.processes.contains(name));
+        if shell_waits || returned {
+            self.program_ended();
+        }
+    }
+
+    fn look_at_foreground(&mut self) {
         let wrote = self.watch.output > self.watch.polled;
         self.watch.polled = Instant::now();
         let Some(pid) = self.master.foreground() else {
@@ -595,9 +696,10 @@ impl Core<'_> {
         if seen.is_some() && !wrote {
             return;
         }
-        let Some(name) = crate::process::name(pid) else {
+        let Some((name, at_prompt)) = crate::process::look(pid) else {
             return;
         };
+        self.watch.at_prompt = at_prompt;
         if seen.is_some_and(|(_, known)| *known == name) {
             return;
         }
@@ -659,7 +761,21 @@ impl Core<'_> {
                     title: trim_to(&title, tuning::NOTIFICATION_CHARS),
                     body: trim_to(&body, tuning::NOTIFICATION_CHARS),
                 },
-                PaneSignal::PromptMark(mark) => Signal::PromptMark(mark),
+                PaneSignal::PromptMark(mark) => {
+                    if mark == PromptMark::PromptStart {
+                        self.program_ended();
+                    }
+                    Signal::PromptMark(mark)
+                }
+                PaneSignal::Program(report) => {
+                    self.program(report);
+                    continue;
+                }
+                PaneSignal::Reset => {
+                    self.watch.programs.clear("");
+                    self.program_changed();
+                    continue;
+                }
                 PaneSignal::WorkingDirectory(directory) => Signal::WorkingDirectory(directory),
                 PaneSignal::Link(target) => Signal::Link(target),
             };

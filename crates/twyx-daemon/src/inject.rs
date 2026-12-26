@@ -1,7 +1,7 @@
 //! Text twyx types into an agent for the user, under Invariant 5: one
 //! bracketed paste, only while the pane has bracketed paste on, the agent
-//! waits at its prompt by its integration or a prompt mark, and no approval
-//! rule matches its screen; never with a trailing Enter. The daemon checks
+//! waits at its prompt by its own word, its integration or a prompt mark,
+//! and no approval rule matches its screen; never with a trailing Enter. The daemon checks
 //! the agent state, the holder checks the pane. When either refuses, the
 //! text goes to the client's clipboard and the client says why.
 
@@ -62,7 +62,7 @@ impl Daemon {
             .ok_or("no agent runs in the pane")?;
         if !session.trusted_prompt() {
             return Err(format!(
-                "{} is not waiting at its prompt by its integration or a prompt mark",
+                "{} is not waiting at its prompt by its own word, its integration or a prompt mark",
                 session.kind
             ));
         }

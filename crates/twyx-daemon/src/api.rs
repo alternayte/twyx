@@ -393,8 +393,9 @@ impl Session {
     ) -> Start {
         self.next_token += 1;
         let token = self.next_token;
-        if let ToDaemon::ReadPane { token: asked, .. } | ToDaemon::WaitPane { token: asked, .. } =
-            &mut request
+        if let ToDaemon::ReadPane { token: asked, .. }
+        | ToDaemon::WaitPane { token: asked, .. }
+        | ToDaemon::WaitState { token: asked, .. } = &mut request
         {
             *asked = token;
         }
@@ -594,19 +595,33 @@ impl Session {
                         return Err(format!("lines {lines} is not from 1 to {WAIT_LINES_MAX}"));
                     }
                 };
-                if asked.text.is_empty() {
-                    return Err("pane.wait needs text to wait for".to_owned());
+                let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                match (asked.text, asked.state) {
+                    (text, None) if !text.is_empty() => self.pane_text(
+                        ToDaemon::WaitPane {
+                            token: 0,
+                            pane: asked.pane,
+                            pattern: text,
+                            lines,
+                            timeout_ms,
+                        },
+                        |pane, (line, _)| json_of(api::PaneMatch { pane, line }),
+                    ),
+                    (text, Some(name)) if text.is_empty() => {
+                        let state = twyx_core::agent::AgentState::from_name(&name)
+                            .ok_or_else(|| format!("{name:?} is not an agent state"))?;
+                        self.pane_text(
+                            ToDaemon::WaitState {
+                                token: 0,
+                                pane: asked.pane,
+                                state,
+                                timeout_ms,
+                            },
+                            |pane, (state, _)| json_of(api::PaneReached { pane, state }),
+                        )
+                    }
+                    _ => return Err("pane.wait needs a text or a state to wait for".to_owned()),
                 }
-                self.pane_text(
-                    ToDaemon::WaitPane {
-                        token: 0,
-                        pane: asked.pane,
-                        pattern: asked.text,
-                        lines,
-                        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
-                    },
-                    |pane, (line, _)| json_of(api::PaneMatch { pane, line }),
-                )
             }
             "worktree.new" => {
                 let asked: api::NewWorktree = params(value)?;
