@@ -27,7 +27,7 @@ It runs Neovim, shells and agent CLIs unmodified, locally or over SSH, with no a
 - Storage is SQLite, and only the daemon opens it. No Postgres.
 - twyx ships as local binaries for macOS and Linux. No Kubernetes.
 - Git runs only as the Git CLI in a subprocess, never through a Git library.
-- The licence is MIT. Reading the source of Herdr, muxel, ThinkTerm and Zed is allowed; copying or adapting their code line by line is not, because they are GPL or AGPL.
+- The licence is MIT. Reading the source of Herdr, muxel, ThinkTerm and Zed is allowed; copying or adapting their code line by line is not. muxel, ThinkTerm and Zed are GPL or AGPL. Herdr is Apache-2.0, so copied code would bring its licence and notices into twyx.
 
 ## Domain words
 - daemon: the one per-user twyx process that owns layouts, workspaces, agents, review, checks, the API and the database. Avoid: coordinator, mux server.
@@ -49,3 +49,5 @@ It runs Neovim, shells and agent CLIs unmodified, locally or over SSH, with no a
 - loop: a series of steps of one agent CLI that the daemon runs until the agent reports done, a step is blocked, or the step cap is reached. Avoid: pipeline, chain, run.
 - step: one fresh agent session in a loop, which ends with one outcome from twyx step done. Avoid: iteration, turn.
 - gate check: a check that a loop needs to pass on the current source key before it acts on continue, approve or done. Avoid: gate, verification.
+- landing: getting a worktree's branch into its base branch and then removing the worktree. Avoid: ship, delivery.
+- machine: a computer with its own twyx daemon, which a client reaches locally or over SSH. Avoid: host, server, remote.
