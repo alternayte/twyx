@@ -878,9 +878,12 @@ impl Workspaces {
                     .requests
                     .push(crate::lists::jump(pane, self.overview_on(machine)));
             }
-            InboxKey::Review(worktree) => effect.requests.push(ToDaemon::OpenReview {
-                worktree: Some(worktree),
-            }),
+            InboxKey::Review(worktree) => {
+                effect.close = true;
+                effect.requests.push(ToDaemon::OpenReview {
+                    worktree: Some(worktree),
+                });
+            }
             InboxKey::Landing(worktree) => effect.landing = Some(worktree),
             InboxKey::CleanUp(worktree) => {
                 effect.close = true;
@@ -1701,6 +1704,16 @@ mod tests {
                 plan: 4,
                 delete_branch: true
             }]
+        );
+    }
+
+    #[test]
+    fn a_finished_review_in_the_inbox_closes_the_inbox_over_it() {
+        let effect = workspaces().inbox(&None, InboxKey::Review(1));
+        assert!(effect.close);
+        assert_eq!(
+            effect.requests,
+            vec![ToDaemon::OpenReview { worktree: Some(1) }]
         );
     }
 
