@@ -256,7 +256,7 @@ fn tilde(path: &str, home: &str) -> String {
 }
 
 /// One line per worktree: name, branch with `*` when dirty, ahead and
-/// behind, path and workspace.
+/// behind, path, ports and workspace.
 fn print_worktrees(
     worktrees: &[WorktreeInfo],
     workspaces: &[WorkspaceSummary],
@@ -284,9 +284,13 @@ fn print_worktrees(
             .map(|summary| format!("  {}", counts(summary)))
             .unwrap_or_default();
         say!(
-            "{indent}{:width$}  {branch}  {}{workspace}",
+            "{indent}{:width$}  {branch}  {}{}{workspace}",
             worktree.name,
             tilde(&worktree.path, home),
+            worktree
+                .ports()
+                .map(|ports| format!("  {ports}"))
+                .unwrap_or_default(),
         );
         if let Some(error) = &worktree.error {
             say!("{indent}  {error}");

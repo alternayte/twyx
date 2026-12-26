@@ -123,6 +123,8 @@ const OUTER_IDENTITY: &[&str] = &[
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_CHILD_SESSION",
     "CODEX_THREAD_ID",
+    // The ports of another worktree, when a daemon starts from a pane.
+    "TWYX_PORT",
 ];
 
 /// Prefixes of variables that terminals set for the programs they run, all
@@ -279,6 +281,7 @@ mod tests {
             "WEZTERM_PANE",
             "TMUX",
             "CLAUDECODE",
+            "TWYX_PORT",
         ] {
             assert!(outer_identity(name), "{name} reaches the pane");
         }

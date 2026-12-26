@@ -4,7 +4,9 @@
 
 use twyx_core::keys::{Chord, Key};
 
+use crate::client::{FromDaemon, TaskItem, ToDaemon};
 use crate::field::Field;
+use crate::task::{Below, TaskForm};
 
 /// What a prompt or a confirmation is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,8 @@ pub enum Purpose {
     /// Start a task in this workspace's repository.
     NewTask {
         workspace: u64,
+        /// The issue or pull request it starts from.
+        item: Option<TaskItem>,
     },
     /// Start a loop in this worktree.
     NewLoop {
@@ -134,9 +138,6 @@ impl Purpose {
     /// The line a form shows above its fields.
     pub fn hint(&self) -> Option<&'static str> {
         match self {
-            Purpose::NewTask { .. } => Some(
-                "Each worktree starts from the ref with its agent and the prompt. Agents: kinds or shell, comma separated.",
-            ),
             Purpose::NewLoop { .. } => Some(
                 "Each step is a fresh session with the prompt, until the agent reports done or the cap. Checks: names, comma separated; each step's report waits for them to pass.",
             ),
@@ -153,13 +154,13 @@ impl Purpose {
     /// What enter does in a form.
     pub fn submit(&self) -> &'static str {
         match self {
-            Purpose::NewTask { .. } | Purpose::NewLoop { .. } | Purpose::FixUntilReady { .. } => {
-                "start"
-            }
+            Purpose::NewLoop { .. } | Purpose::FixUntilReady { .. } => "start",
             _ => "create",
         }
     }
 }
+
+const NEW_TASK: &str = "From: a ref, or an issue or pull request by number, URL or from the list. Agents: kinds, comma separated, one worktree each; the last fills the count.";
 
 /// A question that takes every key while it is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +179,8 @@ pub enum Dialog {
         at: usize,
         purpose: Purpose,
     },
+    /// The new task form.
+    Task(Box<TaskForm>),
     /// Lines to read and the keys that answer them; esc declines.
     Confirm {
         title: String,
@@ -193,14 +196,76 @@ impl Dialog {
             Dialog::Prompt { title, .. }
             | Dialog::Form { title, .. }
             | Dialog::Confirm { title, .. } => title,
+            Dialog::Task(_) => "new task",
+        }
+    }
+
+    /// What a form shows; `None` for the other questions.
+    pub fn form(&self) -> Option<FormView> {
+        let shown = |fields: &[(String, Field)]| {
+            fields
+                .iter()
+                .map(|(label, value)| (label.clone(), value.line()))
+                .collect()
+        };
+        match self {
+            Dialog::Form {
+                fields,
+                at,
+                purpose,
+                ..
+            } => Some(FormView {
+                hint: purpose.hint(),
+                fields: shown(fields),
+                at: *at,
+                below: Vec::new(),
+                enter: purpose.submit(),
+            }),
+            Dialog::Task(form) => Some(FormView {
+                hint: Some(NEW_TASK),
+                fields: shown(form.fields()),
+                at: form.at(),
+                below: form.below(),
+                enter: form.enter(),
+            }),
+            Dialog::Prompt { .. } | Dialog::Confirm { .. } => None,
+        }
+    }
+
+    /// Tells the dialog the columns and rows a client has under a form's
+    /// fields.
+    pub fn fit(&mut self, cols: usize, rows: usize) {
+        if let Dialog::Task(form) = self {
+            form.fit(cols, rows);
+        }
+    }
+
+    /// Takes what the daemon answered to an `Answer::Ask`.
+    pub fn hear(&mut self, message: &FromDaemon) {
+        if let Dialog::Task(form) = self {
+            form.hear(message);
         }
     }
 }
 
-/// What one key in a dialog comes to.
+/// What a form shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormView {
+    pub hint: Option<&'static str>,
+    pub fields: Vec<(String, Field)>,
+    /// The field being typed in.
+    pub at: usize,
+    pub below: Vec<Below>,
+    /// What enter does.
+    pub enter: &'static str,
+}
+
+/// What one key in a dialog comes to.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
     Stay,
+    /// Send this and keep the dialog, which hears the answer.
+    Ask(ToDaemon),
     Close,
     Prompted {
         purpose: Purpose,
@@ -246,6 +311,7 @@ impl Dialog {
                     Answer::Stay
                 }
             },
+            Dialog::Task(form) => form.key(chord),
             Dialog::Confirm { keys, purpose, .. } => match (chord.key, typed) {
                 (Key::Escape, _) => Answer::Close,
                 (_, Some(ch)) if keys.iter().any(|(key, _)| *key == ch) => Answer::Confirmed {
@@ -301,6 +367,7 @@ impl Dialog {
                     value.paste(pasted);
                 }
             }
+            Dialog::Task(form) => form.paste(pasted),
             Dialog::Confirm { .. } => {}
         }
     }
@@ -347,7 +414,7 @@ mod tests {
                 ("count".to_owned(), Field::filled("1")),
             ],
             at: 0,
-            purpose: Purpose::NewTask { workspace: 1 },
+            purpose: Purpose::NewLoop { worktree: 1 },
         };
         let typed = |form: &mut Dialog, text: &str| {
             for ch in text.chars() {
@@ -368,7 +435,7 @@ mod tests {
         assert_eq!(
             form.key(Chord::plain(Key::Enter)),
             Answer::Submitted {
-                purpose: Purpose::NewTask { workspace: 1 },
+                purpose: Purpose::NewLoop { worktree: 1 },
                 values: vec!["Fix bug now".to_owned(), "3".to_owned()],
             }
         );

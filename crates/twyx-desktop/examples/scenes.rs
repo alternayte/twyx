@@ -243,6 +243,22 @@ fn landing(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> 
     keys(cx, window, &["escape"])
 }
 
+/// The new task form: the open items, an issue taken, and its whole prompt.
+fn task(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
+    keys(cx, window, &["ctrl-g", "w", "down"])?;
+    shot(cx, window, out, "t0-ports")?;
+    keys(cx, window, &["t", "shift-tab", "shift-tab", "shift-tab"])?;
+    pump(cx, window, Duration::from_secs(1))?;
+    keys(cx, window, &["down", "down"])?;
+    shot(cx, window, out, "t1-items")?;
+    keys(cx, window, &["enter"])?;
+    pump(cx, window, Duration::from_secs(1))?;
+    shot(cx, window, out, "t2-issue")?;
+    keys(cx, window, &["shift-tab", "shift-tab", "pagedown"])?;
+    shot(cx, window, out, "t3-prompt")?;
+    keys(cx, window, &["escape"])
+}
+
 /// The smallest window: every mode's way out, and a key sheet that does not
 /// fit.
 fn smallest(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
@@ -298,6 +314,7 @@ fn main() -> Result<()> {
         Some("names") => return names(cx, window, &out),
         Some("open") => return open(cx, window, &out),
         Some("landing") => return landing(cx, window, &out),
+        Some("task") => return task(cx, window, &out),
         Some("smallest") => return smallest(cx, window, &out),
         _ => {}
     }

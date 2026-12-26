@@ -76,7 +76,8 @@ IDs come from earlier results: `open` and `overview` give workspace, project and
 | `recipe.list` | `workspace` | the recipes |
 | `recipe.run` | `workspace`, `name`, `branch` (a new worktree), `switch` | `workspace`, `tabs`, `client` |
 | `recipe.trust` | `workspace`, `name`, `hash` | `null` |
-| `task.new` | `workspace`, `name`, `start`, `agents` (one kind or `null` per worktree), `prompt`, `loop` (`cap`, `checks`: each agent runs as a loop) | one entry per new worktree |
+| `task.new` | `workspace`, `name`, `start`, `agents` (one kind or `null` per worktree), `prompt`, `loop` (`cap`, `checks`: each agent runs as a loop); since minor 3 `issue` (a number or URL: the task's pull request closes it) or `pull` (a number or URL: the worktree has its branch; no `start`, one agent) | one entry per new worktree |
+| `task.item` | `workspace`, `item` (a number or URL); since minor 3 | the issue or pull request: `kind` (`Issue`, `Pull`), `number`, `title`, `url`, `body`, `branch`, `fork` |
 | `loop.start` | `worktree`, `agent`, `prompt`, `cap`, `checks` (names) | `id`, `pane`, `note`: why its steps run headless, if they do |
 | `loop.report` | `pane`, `report` (`{"Continue": {"next", "note"}}`, `{"Done": {"note"}}`, `{"Blocked": {"question"}}`, `{"Approve": {"question", "next", "target"}}`; `target` is `"Main"`, `{"Path": "..."}` or `null`) | `null`; the loop acts on it when the step ends |
 | `loop.list` | | every loop, newest first |

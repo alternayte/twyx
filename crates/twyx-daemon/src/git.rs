@@ -482,6 +482,12 @@ pub(crate) fn add_worktree(dir: &Path, path: &Path, branch: &str, start: &str) -
     Ok(())
 }
 
+/// Makes a worktree on no branch yet.
+pub(crate) fn add_detached(dir: &Path, path: &Path) -> Result<()> {
+    let path = path.to_string_lossy();
+    run(git(dir, &["worktree", "add", "--detach", &path])).map(|_| ())
+}
+
 /// The paths in a worktree that match the gitignore-style patterns of
 /// `patterns` and that Git ignores, whole directories as one entry.
 pub(crate) fn ignored_matching(worktree: &Path, patterns: &Path) -> Result<Vec<String>> {

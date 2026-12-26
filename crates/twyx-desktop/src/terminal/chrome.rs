@@ -289,7 +289,14 @@ impl Terminal {
                 lease.is_some_and(|holder| holder != shared.client),
                 self.config_error
                     .clone()
-                    .or_else(|| shared.workspaces.message.clone()),
+                    .or_else(|| shared.workspaces.message.clone())
+                    // Where a server of the worktree under the cursor is.
+                    .or_else(|| {
+                        let workspaces = &shared.workspaces;
+                        let row = workspaces.rows.get(workspaces.cursor)?;
+                        (mode == Mode::Workspace && !row.ports.is_empty())
+                            .then(|| row.ports.clone())
+                    }),
                 copy,
                 self.front(&shared),
             )

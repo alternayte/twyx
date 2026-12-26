@@ -80,6 +80,26 @@ pub enum Overlay {
 }
 
 impl Overlay {
+    /// Tells a form the room under its fields on a screen of this size.
+    pub fn fit(&mut self, cols: u16, rows: u16) {
+        if let Overlay::Dialog(dialog) = self {
+            let area = Rect::new(0, 0, cols, rows);
+            let room = DialogBox::room(area);
+            // The rules, the keys, the hint, the fields and the line that
+            // says what is below.
+            let hint = dialog
+                .form()
+                .and_then(|form| Some(form.hint?.len().div_ceil(room.max(1)) + 1))
+                .unwrap_or(0);
+            let fields = dialog.form().map_or(0, |form| form.fields.len());
+            let taken = 4 + 2 + 2 + 2 + hint + fields;
+            dialog.fit(
+                room.saturating_sub(2),
+                usize::from(rows).saturating_sub(taken),
+            );
+        }
+    }
+
     pub fn palette() -> Self {
         Overlay::Picker(Picker::palette())
     }
@@ -140,6 +160,7 @@ impl Overlay {
             }
             Overlay::Dialog(dialog) => match dialog.key(chord) {
                 Answer::Stay => Outcome::Stay,
+                Answer::Ask(request) => Outcome::Send(request),
                 Answer::Close => Outcome::Close,
                 Answer::Prompted { purpose, text } => Outcome::Prompted { purpose, text },
                 Answer::Submitted { purpose, values } => Outcome::Submitted { purpose, values },
@@ -430,39 +451,48 @@ impl Overlay {
                 selected: 0,
             }
             .draw(area, buf),
-            Overlay::Dialog(Dialog::Form {
-                title,
-                fields,
-                at,
-                purpose,
-            }) => {
-                let width = fields
+            Overlay::Dialog(dialog @ (Dialog::Form { .. } | Dialog::Task(_))) => {
+                let form = dialog.form()?;
+                let width = form
+                    .fields
                     .iter()
                     .map(|(label, _)| label.chars().count())
                     .max()
                     .unwrap_or(0);
-                let mut lines: Vec<String> =
-                    purpose.hint().into_iter().map(str::to_owned).collect();
-                let field = fields.get(*at).map(|(_, value)| FieldLine {
-                    line: lines.len() + *at,
+                let mut lines: Vec<String> = form.hint.into_iter().map(str::to_owned).collect();
+                let field = form.fields.get(form.at).map(|(_, value)| FieldLine {
+                    line: lines.len() + form.at,
                     field: value,
                 });
                 // The field being typed in draws itself after its label.
-                lines.extend(fields.iter().enumerate().map(|(number, (label, value))| {
-                    if number == *at {
-                        format!("› {label:width$}  ")
-                    } else {
-                        format!("  {label:width$}  {}", value.as_str())
-                    }
+                lines.extend(
+                    form.fields
+                        .iter()
+                        .enumerate()
+                        .map(|(number, (label, value))| {
+                            if number == form.at {
+                                format!("› {label:width$}  ")
+                            } else {
+                                let line = format!("  {label:width$}  {}", value.as_str());
+                                twyx_core::text::cut(&line, DialogBox::room(area))
+                            }
+                        }),
+                );
+                if !form.below.is_empty() {
+                    lines.push(String::new());
+                }
+                lines.extend(form.below.iter().map(|line| {
+                    let mark = if line.selected { "› " } else { "  " };
+                    format!("{mark}{}", line.text)
                 }));
                 let keys = vec![
                     ("tab".to_owned(), "next".to_owned()),
-                    ("enter".to_owned(), purpose.submit().to_owned()),
+                    ("enter".to_owned(), form.enter.to_owned()),
                     ("esc".to_owned(), "cancel".to_owned()),
                 ];
                 DialogBox {
                     pen: scene.pen,
-                    title,
+                    title: dialog.title(),
                     lines: &lines,
                     keys: &keys,
                     field,

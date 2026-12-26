@@ -202,6 +202,9 @@ const MIGRATIONS: &[&str] = &[
         data TEXT NOT NULL
     );
 ",
+    "
+    ALTER TABLE worktrees ADD COLUMN port INTEGER;
+",
 ];
 
 #[derive(Debug)]
@@ -289,6 +292,8 @@ pub(crate) struct SavedWorktree {
     pub path: String,
     pub admin: String,
     pub branch: Option<String>,
+    /// The first of its ports.
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,7 +415,7 @@ impl Store {
             },
         )?;
         let worktrees = self.rows(
-            "SELECT id, project, path, admin_name, branch FROM worktrees
+            "SELECT id, project, path, admin_name, branch, port FROM worktrees
              WHERE removed_at IS NULL ORDER BY id",
             |row| {
                 Ok(SavedWorktree {
@@ -419,6 +424,7 @@ impl Store {
                     path: row.get(2)?,
                     admin: row.get(3)?,
                     branch: row.get(4)?,
+                    port: row.get(5)?,
                 })
             },
         )?;
@@ -643,6 +649,16 @@ impl Store {
                 Ok(self.db.last_insert_rowid() as u64)
             }
         }
+    }
+
+    pub(crate) fn set_port(&self, worktree: u64, port: u16) -> Result<()> {
+        self.db
+            .execute(
+                "UPDATE worktrees SET port = ?2 WHERE id = ?1",
+                params![worktree, port],
+            )
+            .context("keep a worktree's ports")?;
+        Ok(())
     }
 
     pub(crate) fn set_branch(&self, worktree: u64, branch: Option<&str>) -> Result<()> {

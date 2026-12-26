@@ -7,10 +7,11 @@
 //! the new setup pane.
 
 use twyx_core::pane::PaneId;
-use twyx_protocol::client::{FromDaemon, Launch, LoopSpec, PaneState};
+use twyx_core::task::{Reference, reference};
+use twyx_protocol::client::{FromDaemon, Launch, LoopSpec, PaneState, TaskItem};
 
 use crate::daemon::{Daemon, Pane};
-use crate::worktrees::Then;
+use crate::worktrees::{Done, Then};
 
 #[derive(Debug, Clone)]
 pub(crate) struct Task {
@@ -22,6 +23,8 @@ pub(crate) struct Task {
     pub switch: bool,
     /// Run the agent as a loop with the prompt.
     pub looping: Option<LoopSpec>,
+    /// The issue its pull request closes, such as `#42`.
+    pub closes: Option<String>,
 }
 
 /// A task waiting for its setup pane.
@@ -74,6 +77,7 @@ pub(crate) struct Request {
     pub agents: Vec<Option<String>>,
     pub prompt: Option<String>,
     pub looping: Option<LoopSpec>,
+    pub item: Option<TaskItem>,
 }
 
 impl Daemon {
@@ -84,6 +88,7 @@ impl Daemon {
             agents,
             prompt,
             looping,
+            item,
         } = request;
         self.reload_config();
         let agents = if agents.is_empty() {
@@ -122,6 +127,51 @@ impl Daemon {
                 return;
             }
         }
+        let issue = match item {
+            None => None,
+            Some(TaskItem::Issue(text)) => match reference(&text) {
+                Some(issue) => Some(issue),
+                None => {
+                    self.refuse(
+                        client,
+                        format!("{text:?} is no number and no issue's address"),
+                    );
+                    return;
+                }
+            },
+            Some(TaskItem::Pull(text)) => {
+                let mut agents = agents.into_iter();
+                let (Some(agent), None) = (agents.next(), agents.next()) else {
+                    self.refuse(
+                        client,
+                        "a pull request's branch can be in one worktree; start one agent"
+                            .to_owned(),
+                    );
+                    return;
+                };
+                if start.is_some() {
+                    self.refuse(
+                        client,
+                        "a pull request has its own branch; leave the start ref out".to_owned(),
+                    );
+                    return;
+                }
+                let task = Task {
+                    branch: String::new(),
+                    agent,
+                    prompt,
+                    switch: true,
+                    looping,
+                    closes: None,
+                };
+                self.new_pull_worktree(client, project, text, task);
+                return;
+            }
+        };
+        let name = match (&issue, slug(&name).is_empty()) {
+            (Some(issue), true) => issue.number.to_string(),
+            _ => name,
+        };
         let base = match slug(&name) {
             named if !named.is_empty() => named,
             _ => made_name(prompt.as_deref()),
@@ -138,6 +188,7 @@ impl Daemon {
                 prompt: prompt.clone(),
                 switch: number == 0,
                 looping: looping.clone(),
+                closes: issue.as_ref().map(Reference::closes),
             };
             self.new_worktree(
                 client,
@@ -147,6 +198,35 @@ impl Daemon {
                 Some(Then::Task(task)),
             );
         }
+    }
+
+    /// Reads what a task could start from, in the workspace's project.
+    pub(crate) fn task_items(&mut self, client: u64, workspace: u64) {
+        let dir = self.task_dir(workspace);
+        self.job(move || Done::TaskItems {
+            client,
+            workspace,
+            items: dir
+                .and_then(|dir| crate::github::items(&dir).map_err(|error| format!("{error:#}"))),
+        });
+    }
+
+    pub(crate) fn task_item(&mut self, client: u64, workspace: u64, reference: String) {
+        let dir = self.task_dir(workspace);
+        self.job(move || Done::TaskItem {
+            client,
+            item: dir.and_then(|dir| {
+                crate::github::item(&dir, &reference).map_err(|error| format!("{error:#}"))
+            }),
+            reference,
+        });
+    }
+
+    fn task_dir(&self, workspace: u64) -> Result<std::path::PathBuf, String> {
+        self.workspaces
+            .get(&workspace)
+            .and_then(|entry| self.main_path(entry.project?))
+            .ok_or_else(|| "this workspace is not in a Git repository".to_owned())
     }
 
     /// A task's worktree is set up, or its setup runs in `setup`.

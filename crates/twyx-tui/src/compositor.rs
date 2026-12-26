@@ -482,7 +482,12 @@ impl<'a> Scene<'a> {
         let note = match self.notice {
             Some(notice) => notice,
             None if lease.is_some() && lease != Some(self.client) => "sized by another client",
-            None => "",
+            // Where a server of the worktree under the cursor is.
+            None => self
+                .sidebar
+                .as_ref()
+                .and_then(|sidebar| sidebar.rows.get(sidebar.cursor?))
+                .map_or("", |row| &row.ports),
         };
         StatusBar {
             pen: self.pen,

@@ -54,6 +54,8 @@ A task is new work in its own Git worktree, with an agent and a first prompt:
 
 ```sh
 twyx task new --name fix-login --agent claude --prompt "Fix the login timeout in auth.rs"
+twyx task new --issue 42 --agent claude   # from a GitHub issue: its text is the prompt
+twyx task new --pr 57 --agent claude      # the branch of an open pull request
 ```
 
 Run it inside the repository. twyx makes a branch and a worktree for each agent, runs the worktree's setup, then starts the agent with the prompt. `--agent` takes an agent kind or `shell`; repeat it for several worktrees.

@@ -78,6 +78,8 @@ Every command takes `--help`. Every command except `twyx attach` takes `--json`.
 twyx knows Claude Code, Codex, Cursor CLI, OpenCode and Pi. Claude Code, Codex and Pi tell twyx their state themselves, with no setup, and the inbox shows what they ask. For the others, twyx reads the state from the screen, and from their hooks when you install the integration that twyx offers on the first run. The integration also reports the session to resume. The sidebar, the tabs and the status bar mark each agent: `●` working, `!` needs you, `✓` done, `○` idle, `✗` failed.
 
 - `twyx task new --agent claude --prompt "..."` makes a worktree on a new branch and starts the agent there with the prompt. `ctrl-g w t` does the same from the TUI.
+- `twyx task new --issue 42` starts from a GitHub issue: its title names the branch, its text is the prompt, and the task's pull request closes it. `--pr 57` puts a pull request's branch in a new worktree and watches it. The form takes both in its `from` field, and lists the open ones. They need `gh`.
+- Each worktree has ten ports of its own. `TWYX_PORT` holds the first, so [the servers of parallel tasks do not clash](docs/config.md#ports).
 - `ctrl-g i` opens the inbox: the agents that need you, finished turns, failed panes and check results. `twyx inbox` lists it.
 - twyx notifies you through your terminal when an agent needs you, except for a pane you can see.
 - An agent that a pane's agent starts as a tool, such as `claude -p` or `codex exec`, reports nothing for the pane: the pane keeps its own agent's state and session.

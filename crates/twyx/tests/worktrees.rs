@@ -654,6 +654,7 @@ fn a_task_starts_each_agent_with_the_prompt_once_its_trusted_setup_ends() {
             agents: vec![Some("taskagent".to_owned()), None],
             prompt: Some("hi there".to_owned()),
             looping: None,
+            item: None,
         })
         .unwrap();
     let mut started = Vec::new();
@@ -811,6 +812,7 @@ fn invariant_5_a_prompt_is_pasted_only_at_a_trusted_prompt_with_bracketed_paste_
             agents: vec![Some("pasteagent".to_owned()), Some("plainagent".to_owned())],
             prompt: Some("hi there\n".to_owned()),
             looping: None,
+            item: None,
         })
         .unwrap();
     let mut results = Vec::new();

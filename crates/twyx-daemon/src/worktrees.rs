@@ -10,6 +10,7 @@ use std::time::{Instant, SystemTime};
 
 use twyx_core::landing::Merged;
 use twyx_core::pane::PaneId;
+use twyx_core::task::{Item, Kind};
 use twyx_core::tuning;
 use twyx_protocol::client::{
     CommitInfo, FromDaemon, GitState, Overview, PaneState, ProjectInfo, RemovalPlan, WorktreeInfo,
@@ -36,6 +37,8 @@ pub(crate) struct Worktree {
     pub git: Option<GitState>,
     pub error: Option<String>,
     pub refresh: Refresh,
+    /// The first of its ports.
+    pub port: Option<u16>,
 }
 
 /// One status run at a time per worktree; a request during a run asks for
@@ -133,6 +136,8 @@ pub(crate) enum Done {
         path: PathBuf,
         listed: Result<Vec<WorktreeEntry>, String>,
         then: Option<Then>,
+        /// The pull request the worktree has checked out.
+        pull: Option<twyx_core::landing::PullRequest>,
     },
     Planned {
         client: u64,
@@ -206,6 +211,16 @@ pub(crate) enum Done {
         landed: Result<git::landing::Landed, String>,
         push: Option<String>,
     },
+    TaskItems {
+        client: u64,
+        workspace: u64,
+        items: Result<Vec<Item>, String>,
+    },
+    TaskItem {
+        client: u64,
+        reference: String,
+        item: Result<Item, String>,
+    },
     /// What a loop's step left to push.
     LoopCommitted {
         id: u64,
@@ -278,6 +293,7 @@ impl Daemon {
                 .find(|(_, workspace)| workspace.worktree == Some(id))
                 .map(|(id, _)| *id),
             landing: self.landing_state(id),
+            port: worktree.port,
         })
     }
 
@@ -392,6 +408,7 @@ impl Daemon {
                 path,
                 listed,
                 then,
+                pull,
             } => {
                 let added = listed
                     .and_then(|listed| self.sync(project, &listed).map_err(|e| message(&e)))
@@ -412,6 +429,16 @@ impl Daemon {
                     });
                 match added {
                     Ok((id, _)) => {
+                        if let Some(pull) = pull {
+                            self.watch_started(id, pull);
+                        }
+                        if let Some(Then::Task(crate::tasks::Task {
+                            closes: Some(issue),
+                            ..
+                        })) = &then
+                        {
+                            self.set_closes(id, issue.clone());
+                        }
                         self.request_status(id);
                         self.prepare(id, crate::setup::After::Added { client, then });
                     }
@@ -503,6 +530,22 @@ impl Daemon {
                 landed,
                 push,
             } => self.land_moved(worktree, landing, landed, push),
+            Done::TaskItems {
+                client,
+                workspace,
+                items,
+            } => self.reply(client, FromDaemon::TaskItems { workspace, items }),
+            Done::TaskItem {
+                client,
+                reference,
+                item,
+            } => self.reply(
+                client,
+                FromDaemon::TaskItem {
+                    reference,
+                    item: item.map(Box::new),
+                },
+            ),
             Done::LoopCommitted { id, report, push } => self.loop_committed(id, report, push),
         }
     }
@@ -607,6 +650,7 @@ impl Daemon {
                 git: None,
                 error: None,
                 refresh: Refresh::default(),
+                port: None,
             });
             worktree.project = project;
             worktree.admin = entry.admin.clone();
@@ -645,6 +689,7 @@ impl Daemon {
         for worktree in gone {
             self.forget_worktree(worktree);
         }
+        self.assign_ports();
         Ok(())
     }
 
@@ -898,6 +943,70 @@ impl Daemon {
                 path,
                 listed: added.map_err(|error| message(&error)),
                 then,
+                pull: None,
+            }
+        });
+    }
+
+    /// Makes a worktree with a pull request's branch, and starts the task
+    /// there.
+    pub(crate) fn new_pull_worktree(
+        &mut self,
+        client: u64,
+        project: u64,
+        reference: String,
+        mut task: crate::tasks::Task,
+    ) {
+        let Some(main) = self.main_path(project) else {
+            self.refuse(client, format!("project {project} has no main worktree"));
+            return;
+        };
+        let location = self.config.worktree_location.clone();
+        let lock = std::sync::Arc::clone(
+            self.add_locks
+                .entry(project)
+                .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(()))),
+        );
+        self.job(move || {
+            let mut path = PathBuf::new();
+            let added = (|| {
+                let item = crate::github::item(&main, &reference)?;
+                let Some(head) = item.branch.filter(|_| item.kind == Kind::Pull) else {
+                    anyhow::bail!("#{} is an issue, not a pull request", item.number);
+                };
+                // A branch of another repository can have the name of one
+                // here that is something else.
+                let own = format!("pr-{}", item.number);
+                let name = if item.fork { &own } else { &head };
+                path = worktree_path(location.as_deref(), &main, name)
+                    .map_err(|reason| anyhow::anyhow!(reason))?;
+                let taken = item.fork && git::has_branch(&main, &head);
+                let _one_at_a_time = lock.lock();
+                git::add_detached(&main, &path)?;
+                let checked = crate::github::checkout(&path, &item.url, taken.then_some(&*own))
+                    .and_then(|()| git::ship::branch(&path));
+                match checked {
+                    Ok(branch) => task.branch = branch,
+                    Err(error) => {
+                        // It holds nothing but the base's files.
+                        let _ = git::remove_worktree(&main, &path, true);
+                        return Err(error);
+                    }
+                }
+                let pull = crate::github::view(&path, Some(&item.url))?;
+                anyhow::Ok((git::worktrees(&main)?, pull))
+            })();
+            let (listed, pull) = match added {
+                Ok((listed, pull)) => (Ok(listed), Some(pull)),
+                Err(error) => (Err(message(&error)), None),
+            };
+            Done::Added {
+                client,
+                project,
+                path,
+                listed,
+                then: Some(Then::Task(task)),
+                pull,
             }
         });
     }
@@ -1249,6 +1358,7 @@ impl Daemon {
                     git: None,
                     error: None,
                     refresh: Refresh::default(),
+                    port: worktree.port,
                 },
             );
         }

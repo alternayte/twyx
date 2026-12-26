@@ -359,6 +359,8 @@ impl Client {
             | FromDaemon::LineAt { .. }
             | FromDaemon::ConfirmClose { .. }
             | FromDaemon::PaneText { .. }
+            | FromDaemon::TaskItems { .. }
+            | FromDaemon::TaskItem { .. }
             | FromDaemon::Synced { .. } => {}
         }
     }

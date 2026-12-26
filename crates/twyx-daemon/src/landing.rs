@@ -39,6 +39,8 @@ pub(crate) struct Landing {
     /// What the last landing without a pull request came to.
     local: Option<Local>,
     pub merged: Option<Merged>,
+    /// The issue the branch's pull request closes, such as `#42`.
+    closes: Option<String>,
     /// The state the inbox last got, and the commit it was for.
     told: Option<(State, String)>,
     #[serde(skip)]
@@ -457,6 +459,35 @@ impl Daemon {
         self.landing_changed(worktree);
     }
 
+    /// A task started from this pull request: twyx watches it from now.
+    pub(crate) fn watch_started(&mut self, worktree: u64, pull: PullRequest) {
+        let entry = self.landing_entry(worktree);
+        entry.watching = pull.stage == Stage::Open;
+        entry.head_ms = now_ms();
+        entry.pull = Some(pull);
+        self.landing_changed(worktree);
+    }
+
+    /// The branch's pull request closes `issue`.
+    pub(crate) fn set_closes(&mut self, worktree: u64, issue: String) {
+        self.landing_entry(worktree).closes = Some(issue);
+        self.landing_changed(worktree);
+    }
+
+    /// A pull request's text for the worktree's branch, with the issue it
+    /// closes.
+    pub(crate) fn pull_body(&self, worktree: u64, body: String) -> String {
+        match self
+            .landings
+            .entries
+            .get(&worktree)
+            .and_then(|entry| entry.closes.as_deref())
+        {
+            Some(issue) => twyx_core::task::with_closes(&body, issue),
+            None => body,
+        }
+    }
+
     /// Reads the watched pull requests that are due.
     pub(crate) fn read_pulls(&mut self) {
         let due: Vec<u64> = self
@@ -605,6 +636,7 @@ impl Daemon {
                 *entry = Landing {
                     branch: entry.branch.take(),
                     told: entry.told.take(),
+                    closes: entry.closes.take(),
                     watching: true,
                     ..Landing::default()
                 };

@@ -595,6 +595,9 @@ fn run(
             }
         }
         while let Some(message) = from_daemon.pop_front() {
+            if let Some(Overlay::Dialog(dialog)) = &mut overlay {
+                dialog.hear(&message);
+            }
             // A frame for a pane on a tab not shown changes nothing on
             // screen: its view is kept up to date, but nothing is drawn.
             if !matches!(&message, FromDaemon::Frame { pane, .. } if !follow.shows(*pane)) {
@@ -750,6 +753,8 @@ fn run(
                 | FromDaemon::Landed { .. }
                 | FromDaemon::ConfirmClose { .. }
                 | FromDaemon::Bells { .. }) => apply!(workspaces.answer(&answer)),
+                // The form that asked heard them above.
+                FromDaemon::TaskItems { .. } | FromDaemon::TaskItem { .. } => {}
             }
         }
 
@@ -963,6 +968,9 @@ fn run(
         }
         if dirty && !burst {
             dirty = false;
+            if let Some(open) = &mut overlay {
+                open.fit(size.0, size.1);
+            }
             let grid = scene!().compose();
             screen.emitter.draw(&grid)?;
             let focused_title = follow

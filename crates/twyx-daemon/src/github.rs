@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use twyx_core::landing::{Ci, Job, Mergeable, Method, PullRequest, Review, Stage, Thread};
+use twyx_core::task::{Item, Kind, reference};
 use twyx_core::tuning;
 
 const FIELDS: &str = "number,url,title,state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,mergeCommit";
@@ -204,6 +205,105 @@ pub(crate) fn view(worktree: &Path, url: Option<&str>) -> Result<PullRequest> {
     args.extend(url);
     args.extend(["--json", FIELDS]);
     pull(&gh(worktree, &args, tuning::PULL_READ_LIMIT)?)
+}
+
+/// An issue or a pull request, as `gh` lists and shows both.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawItem {
+    number: u64,
+    title: String,
+    url: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    head_ref_name: Option<String>,
+    #[serde(default)]
+    is_cross_repository: bool,
+}
+
+impl RawItem {
+    fn item(self) -> Item {
+        Item {
+            kind: match self.head_ref_name {
+                Some(_) => Kind::Pull,
+                None => Kind::Issue,
+            },
+            number: self.number,
+            title: self.title,
+            url: self.url,
+            body: self.body,
+            branch: self.head_ref_name,
+            fork: self.is_cross_repository,
+        }
+    }
+}
+
+const PULL_ITEM: &str = "number,title,url,headRefName,isCrossRepository";
+
+/// The open issues and pull requests of the repository, newest first.
+pub(crate) fn items(dir: &Path) -> Result<Vec<Item>> {
+    let limit = tuning::ITEMS_MAX.to_string();
+    let list = |what: &str, fields: &str| -> Result<Vec<Item>> {
+        let json = gh(
+            dir,
+            &[what, "list", "--limit", &limit, "--json", fields],
+            tuning::PULL_READ_LIMIT,
+        )?;
+        let found: Vec<RawItem> = serde_json::from_str(&json).context("read what gh said")?;
+        Ok(found.into_iter().map(RawItem::item).collect())
+    };
+    // A repository can have its issues turned off.
+    let (issues, pulls) = std::thread::scope(|scope| {
+        let issues = scope.spawn(|| list("issue", "number,title,url"));
+        let pulls = list("pr", PULL_ITEM);
+        (issues.join(), pulls)
+    });
+    let mut items = pulls?;
+    if let Ok(Ok(issues)) = issues {
+        items.extend(issues);
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item.number));
+    Ok(items)
+}
+
+/// Reads an issue or a pull request by number or URL.
+pub(crate) fn item(dir: &Path, text: &str) -> Result<Item> {
+    let text = text.trim();
+    let Some(asked) = reference(text) else {
+        bail!("{text:?} is no number and no address of an issue or a pull request");
+    };
+    let named = match asked.repository {
+        Some(_) => text.to_owned(),
+        None => asked.number.to_string(),
+    };
+    let view = |what: &str, fields: &str| -> Result<Item> {
+        let json = gh(
+            dir,
+            &[what, "view", &named, "--json", fields],
+            tuning::PULL_READ_LIMIT,
+        )?;
+        let found: RawItem = serde_json::from_str(&json).context("read what gh said")?;
+        Ok(found.item())
+    };
+    if asked.kind != Some(Kind::Pull) {
+        let found = view("issue", "number,title,url,body")?;
+        // An issue's number can be a pull request's.
+        if reference(&found.url).and_then(|found| found.kind) != Some(Kind::Pull) {
+            return Ok(found);
+        }
+    }
+    view("pr", &format!("{PULL_ITEM},body"))
+}
+
+/// Checks a pull request's branch out in `worktree`, as `branch` when its
+/// own name is taken.
+pub(crate) fn checkout(worktree: &Path, url: &str, branch: Option<&str>) -> Result<()> {
+    let mut args = vec!["pr", "checkout", url];
+    if let Some(branch) = branch {
+        args.extend(["--branch", branch]);
+    }
+    gh(worktree, &args, tuning::PULL_CHECKOUT_LIMIT).map(|_| ())
 }
 
 /// The commits of a pull request, oldest first.

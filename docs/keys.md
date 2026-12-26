@@ -115,6 +115,8 @@ A word is letters and digits, as in readline, so `alt-backspace` takes `rs` from
 
 A value twyx fills in for you, such as the tab's name in rename tab or the agent and the count in new task, starts selected. The first character you type replaces it, and so does a paste. `backspace` or `delete` clears it. Any other key keeps it and works as usual: `end` and then typing adds to it, and `ctrl-w` deletes its last word. The `~/` that open project starts with is not selected: what you type goes on from it.
 
+The `from` field of new task takes a ref, or a GitHub issue or pull request by number or URL. When you enter the field, it lists the open ones. Type to filter the list, choose with `up` and `down`, and take one with `enter` or `tab`. An issue fills the name and the prompt, which you can edit. The whole prompt shows under the fields; `pageup` and `pagedown` scroll it. `enter` starts the task only after the end of the prompt was on screen, and until then scrolls it.
+
 A paste goes in at the cursor as one line: line breaks at its end are left off, a line break inside it and a tab become a space, and other control characters are dropped.
 
 While a field is open, the TUI shows your terminal's cursor in it as a bar, so an input method for Chinese, Japanese or Korean opens its window there. A line longer than the field scrolls to keep the cursor in view.

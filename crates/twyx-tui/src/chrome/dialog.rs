@@ -89,10 +89,16 @@ impl Widget for Dialog<'_> {
 }
 
 impl Dialog<'_> {
+    /// The cells a line of a dialog has on this screen.
+    pub fn room(area: Rect) -> usize {
+        let width = area.width.saturating_sub(4).min(WIDTH);
+        usize::from(width.saturating_sub(2 + 2 * SPACE.pad)).max(1)
+    }
+
     /// Draws the dialog, and says where the cursor of its text field is.
     pub fn draw(self, area: Rect, buf: &mut Buffer) -> Option<Position> {
         let width = area.width.saturating_sub(4).min(WIDTH);
-        let room = usize::from(width.saturating_sub(2 + 2 * SPACE.pad)).max(1);
+        let room = Self::room(area);
         let field_line = self.field.map(|field| field.line);
         // Each row with its line's number; the field's line keeps to one.
         let rows: Vec<(usize, String)> = self

@@ -152,6 +152,7 @@ impl Daemon {
             return;
         }
         let base = self.wanted_base(worktree);
+        let body = self.pull_body(worktree, body);
         self.job(move || Done::ShipReady {
             client,
             worktree,

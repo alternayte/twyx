@@ -85,6 +85,17 @@ impl Field {
         self.cursor
     }
 
+    /// The field as one line shows it: a line break as `⏎`.
+    pub fn line(&self) -> Self {
+        let line = |text: &str| text.replace('\n', "⏎").replace('\t', " ");
+        let before = line(self.before());
+        Self {
+            cursor: before.len(),
+            text: before + &line(self.after()),
+            selected: self.selected,
+        }
+    }
+
     /// Whether the whole text is selected.
     pub fn selected(&self) -> bool {
         self.selected
@@ -180,10 +191,34 @@ impl Field {
     /// as far on as keeps the cursor on the last cell. What is past the
     /// room is cut, never half a character.
     pub fn view(&self, room: usize, width: impl Fn(&str) -> usize) -> FieldView<'_> {
+        let (start, end) = self.span(room, &width);
+        FieldView {
+            shown: &self.text[start..end],
+            cursor: width(&self.text[start..self.cursor]),
+            selected: self.selected,
+        }
+    }
+
+    /// The field cut to what `view` shows.
+    pub fn window(&self, room: usize, width: impl Fn(&str) -> usize) -> Self {
+        let (start, end) = self.span(room, &width);
+        Self {
+            text: self.text[start..end].to_owned(),
+            cursor: self.cursor - start,
+            selected: self.selected,
+        }
+    }
+
+    fn span(&self, room: usize, width: &impl Fn(&str) -> usize) -> (usize, usize) {
         let room = room.max(1);
-        let mut start = 0;
-        while start < self.cursor && width(&self.text[start..self.cursor]) >= room {
-            start = self.next(start);
+        // Back from the cursor: a prompt can be far longer than the room.
+        let mut start = self.cursor;
+        while start > 0 {
+            let before = self.previous(start);
+            if width(&self.text[before..self.cursor]) >= room {
+                break;
+            }
+            start = before;
         }
         let mut end = self.cursor;
         while end < self.text.len() {
@@ -193,11 +228,7 @@ impl Field {
             }
             end = next;
         }
-        FieldView {
-            shown: &self.text[start..end],
-            cursor: width(&self.text[start..self.cursor]),
-            selected: self.selected,
-        }
+        (start, end)
     }
 
     fn move_to(&mut self, at: usize) -> Edit {

@@ -275,6 +275,13 @@ impl Daemon {
         {
             env.push(("SHELL".to_owned(), shell));
         }
+        if let Some(port) = record
+            .spawn_worktree
+            .and_then(|worktree| self.worktrees.get(&worktree))
+            .and_then(|worktree| worktree.port)
+        {
+            env.push(("TWYX_PORT".to_owned(), port.to_string()));
+        }
         let (link, welcome) = holders::start(
             holders::Start {
                 binary: &self.holder_binary,

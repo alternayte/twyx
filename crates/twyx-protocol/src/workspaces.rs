@@ -16,6 +16,7 @@ use crate::field::Field;
 use crate::landing::{self, LandingKey};
 use crate::lists::{CheckKey, InboxKey};
 use crate::sidebar::{self, Kind, Row, Target};
+use crate::task::TaskForm;
 
 /// What a command or an answer asks of the client.
 #[derive(Debug, Default, PartialEq)]
@@ -637,23 +638,10 @@ impl Workspaces {
         let mut effect = Effect::default();
         match shown {
             Some(shown) if shown.worktree.is_some() => {
-                effect.dialog = Some(Dialog::Form {
-                    title: "new task".to_owned(),
-                    fields: vec![
-                        ("name".to_owned(), Field::new()),
-                        ("from".to_owned(), Field::new()),
-                        (
-                            "agents".to_owned(),
-                            Field::filled(default_agent.unwrap_or("shell")),
-                        ),
-                        ("count".to_owned(), Field::filled("1")),
-                        ("prompt".to_owned(), Field::new()),
-                    ],
-                    at: 4,
-                    purpose: Purpose::NewTask {
-                        workspace: shown.workspace,
-                    },
-                });
+                effect.dialog = Some(Dialog::Task(Box::new(TaskForm::new(
+                    shown.workspace,
+                    default_agent,
+                ))));
             }
             _ => self.message = Some("not in a Git repository".to_owned()),
         }
@@ -758,7 +746,7 @@ impl Workspaces {
                 None => self.message = Some(CAP.to_owned()),
             }
         }
-        if let Purpose::NewTask { workspace } = purpose {
+        if let Purpose::NewTask { workspace, item } = &purpose {
             let named: Vec<String> = field(2).split(',').map(str::to_owned).collect();
             let count = field(3).parse().unwrap_or(1);
             let agents = twyx_core::task::per_worktree(&named, count, None);
@@ -768,12 +756,13 @@ impl Workspaces {
                 if agents.len() == 1 { "" } else { "s" }
             ));
             effect.requests.push(ToDaemon::NewTask {
-                workspace,
+                workspace: *workspace,
                 name: field(0),
-                start: Some(field(1)).filter(|start| !start.is_empty()),
+                start: Some(field(1)).filter(|start| !start.is_empty() && item.is_none()),
                 agents,
                 prompt: Some(field(4)).filter(|prompt| !prompt.is_empty()),
                 looping: None,
+                item: item.clone(),
             });
         }
         if let Purpose::NewLoop { worktree } = purpose {
@@ -1162,6 +1151,7 @@ mod tests {
             error: None,
             workspace,
             landing: None,
+            port: None,
         };
         let summary = |id: u64, worktree: Option<u64>, project: Option<u64>| WorkspaceSummary {
             workspace: id,

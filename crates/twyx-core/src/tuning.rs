@@ -138,6 +138,23 @@ pub const PULL_INTERVAL: Duration = Duration::from_secs(300);
 /// takes it that none will start.
 pub const PULL_CI_START: Duration = Duration::from_secs(120);
 
+/// How long a pull request's checkout may take, its fetch included.
+pub const PULL_CHECKOUT_LIMIT: Duration = Duration::from_secs(600);
+
+/// The most open issues, and the most open pull requests, the new task form
+/// lists.
+pub const ITEMS_MAX: usize = 100;
+
+/// The ports worktrees get, below those macOS and Linux give out by
+/// themselves, and how many each one has.
+pub const PORT_FIRST: u16 = 21_000;
+pub const PORT_LAST: u16 = 30_999;
+pub const PORTS: u16 = 10;
+
+/// How long a port of this machine may take to answer, when twyx looks
+/// whether one is in use.
+pub const PORT_WAIT: Duration = Duration::from_millis(100);
+
 /// How long one `gh` read may take.
 pub const PULL_READ_LIMIT: Duration = Duration::from_secs(30);
 

@@ -323,6 +323,22 @@ pub struct NewTask {
     /// Run each agent as a loop with the prompt.
     #[serde(default, rename = "loop")]
     pub looping: Option<LoopSpec>,
+    /// The issue the task is for, by number or URL: its pull request
+    /// closes it. The name and the prompt stay the caller's.
+    #[serde(default)]
+    pub issue: Option<String>,
+    /// The pull request whose branch the task gets, by number or URL. The
+    /// name and the start ref do not apply.
+    #[serde(default)]
+    pub pull: Option<String>,
+}
+
+/// `task.item`: one issue or pull request, by number or URL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskItem {
+    pub workspace: u64,
+    pub item: String,
 }
 
 /// `loop.start`: a loop in a new tab of the worktree's workspace.

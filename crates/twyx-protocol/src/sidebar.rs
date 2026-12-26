@@ -46,6 +46,8 @@ pub struct Row {
     /// an agent session, after its pane's name when the workspace runs more
     /// than one of its kind.
     pub detail: String,
+    /// The ports of its worktree, for the status bar.
+    pub ports: String,
     pub dirty: bool,
     /// The row of the workspace the client shows, or of its focused pane.
     pub current: bool,
@@ -90,6 +92,7 @@ pub fn rows(
                     label: title(pane.pane),
                     word: String::new(),
                     detail: String::new(),
+                    ports: ports(overview, summary.worktree),
                     dirty: false,
                     current: shown == Some(summary.workspace) && focused == Some(pane.leaf),
                     target: Some(Target::Pane(pane.leaf)),
@@ -126,6 +129,7 @@ pub fn rows(
                 label: project.name.clone(),
                 word: String::new(),
                 detail: String::new(),
+                ports: String::new(),
                 dirty: false,
                 current: summary.is_some_and(|summary| shown == Some(summary.workspace)),
                 target: summary.map(|summary| Target::Workspace(summary.workspace)),
@@ -149,6 +153,7 @@ pub fn rows(
             label: project.name.clone(),
             word: String::new(),
             detail: String::new(),
+            ports: String::new(),
             dirty: false,
             current: false,
             target: main.map(target).or_else(|| own.map(Target::Workspace)),
@@ -173,6 +178,7 @@ pub fn rows(
                     .map_or("", twyx_core::landing::State::word)
                     .to_owned(),
                 detail: branch(worktree),
+                ports: worktree.ports().unwrap_or_default(),
                 dirty: worktree.git.as_ref().is_some_and(|git| git.changed > 0),
                 current: worktree.workspace.is_some() && worktree.workspace == shown,
                 target: Some(target(worktree)),
@@ -200,6 +206,7 @@ pub fn rows(
             label: summary.name.clone(),
             word: String::new(),
             detail: String::new(),
+            ports: String::new(),
             dirty: false,
             current: shown == Some(summary.workspace),
             target: Some(Target::Workspace(summary.workspace)),
@@ -226,6 +233,7 @@ fn heading(label: &str) -> Row {
         label: label.to_owned(),
         word: String::new(),
         detail: String::new(),
+        ports: String::new(),
         dirty: false,
         current: false,
         target: None,
@@ -285,6 +293,7 @@ fn agents(
                 } else {
                     format!("{} · {}", title(pane.pane), summary.name)
                 },
+                ports: ports(overview, summary.worktree),
                 dirty: false,
                 current: shown == Some(summary.workspace) && focused == Some(pane.leaf),
                 target: Some(Target::Pane(pane.leaf)),
@@ -361,6 +370,16 @@ fn target(worktree: &WorktreeInfo) -> Target {
     }
 }
 
+fn ports(overview: &Overview, worktree: Option<u64>) -> String {
+    overview
+        .projects
+        .iter()
+        .flat_map(|project| &project.worktrees)
+        .find(|entry| Some(entry.worktree) == worktree)
+        .and_then(WorktreeInfo::ports)
+        .unwrap_or_default()
+}
+
 fn branch(worktree: &WorktreeInfo) -> String {
     worktree
         .git
@@ -392,6 +411,7 @@ mod tests {
             error: None,
             workspace,
             landing: None,
+            port: None,
         }
     }
 

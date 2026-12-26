@@ -736,7 +736,7 @@ impl Terminal {
                 return;
             };
             let answer = dialog.key(chord);
-            if answer != Answer::Stay {
+            if !matches!(answer, Answer::Stay | Answer::Ask(_)) {
                 shared.dialog = None;
             }
             answer
@@ -746,6 +746,11 @@ impl Terminal {
             let workspaces = &mut shared.workspaces;
             match answer {
                 Answer::Stay | Answer::Close => return,
+                Answer::Ask(request) => {
+                    drop(shared);
+                    self.request(request);
+                    return;
+                }
                 Answer::Prompted { purpose, text } => workspaces.prompted(purpose, text),
                 Answer::Submitted { purpose, values } => workspaces.submitted(purpose, values),
                 Answer::Confirmed {
@@ -2176,6 +2181,9 @@ impl Terminal {
 /// Takes one message from the daemon into the shared state; an answer to a
 /// workspace action can ask for more.
 fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
+    if let Some(dialog) = &mut state.dialog {
+        dialog.hear(&message);
+    }
     match message {
         FromDaemon::Workspace(workspace) => {
             let id = workspace.workspace;
@@ -2245,6 +2253,8 @@ fn receive(state: &mut Shared, message: FromDaemon) -> Option<Effect> {
         | FromDaemon::Landed { .. }
         | FromDaemon::ConfirmClose { .. }
         | FromDaemon::Bells { .. }) => return Some(state.workspaces.answer(&answer)),
+        // The form that asked heard them above.
+        FromDaemon::TaskItems { .. } | FromDaemon::TaskItem { .. } => {}
         FromDaemon::Found(found) => state.found.push(found),
         FromDaemon::Notify {
             title,
@@ -2465,6 +2475,9 @@ impl Render for Terminal {
         let list = self
             .list
             .map(|list| self.list_sheet(list, tones, reduced, window, cx));
+        if let Some(dialog) = &mut self.shared().dialog {
+            dialog::fit(dialog, window);
+        }
         let dialog = self
             .shared()
             .dialog

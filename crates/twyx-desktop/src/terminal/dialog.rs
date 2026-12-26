@@ -3,8 +3,9 @@
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Div, FontWeight, Window, div, px};
+use twyx_core::text;
 use twyx_core::theme::DESKTOP;
-use twyx_protocol::dialog::Dialog;
+use twyx_protocol::dialog::{Dialog, FormView};
 use twyx_protocol::field::Field;
 
 use super::Terminal;
@@ -60,22 +61,24 @@ impl Terminal {
                     ("enter".to_owned(), "ok".to_owned()),
                     ("esc".to_owned(), "cancel".to_owned()),
                 ])),
-            Dialog::Form {
-                title,
-                fields,
-                at,
-                purpose,
-            } => {
+            Dialog::Form { .. } | Dialog::Task(_) => {
+                let shown = dialog.form().unwrap_or_else(|| FormView {
+                    hint: None,
+                    fields: Vec::new(),
+                    at: 0,
+                    below: Vec::new(),
+                    enter: "ok",
+                });
                 let mut form = div()
                     .flex()
                     .flex_col()
                     .gap(px(DESKTOP.gap))
-                    .child(caption(title.clone()));
-                if let Some(hint) = purpose.hint() {
+                    .child(caption(dialog.title().to_owned()));
+                if let Some(hint) = shown.hint {
                     form = form.child(caption(hint.to_owned()));
                 }
-                for (number, (label, value)) in fields.iter().enumerate() {
-                    let active = number == *at;
+                for (number, (label, value)) in shown.fields.iter().enumerate() {
+                    let active = number == shown.at;
                     form = form.child(
                         div()
                             .relative()
@@ -102,12 +105,35 @@ impl Terminal {
                                     .text_color(tones.graphite)
                                     .child(label.clone()),
                             )
-                            .child(field(value, tones, active)),
+                            .child(field(
+                                &match active {
+                                    true => value.window(FIELD_CELLS, text::width),
+                                    false => Field::with(text::cut(value.as_str(), FIELD_CELLS)),
+                                },
+                                tones,
+                                active,
+                            )),
+                    );
+                }
+                if !shown.below.is_empty() {
+                    form = form.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .pt(px(DESKTOP.gap))
+                            .text_size(px(DESKTOP.size.caption))
+                            .children(shown.below.into_iter().map(|line| {
+                                div()
+                                    .min_h(px(DESKTOP.size.caption * LINE))
+                                    .px(px(DESKTOP.pad))
+                                    .when(line.selected, |row| row.bg(tones.selection))
+                                    .child(line.text)
+                            })),
                     );
                 }
                 form.child(keys(vec![
                     ("tab".to_owned(), "next".to_owned()),
-                    ("enter".to_owned(), purpose.submit().to_owned()),
+                    ("enter".to_owned(), shown.enter.to_owned()),
                     ("esc".to_owned(), "cancel".to_owned()),
                 ]))
             }
@@ -151,6 +177,33 @@ impl Terminal {
             .into_any_element()
     }
 }
+
+/// The cells of a dialog's line of `size`, in its monospaced font.
+const fn cells(width: f32, size: f32) -> usize {
+    (width / (size * 0.62)) as usize
+}
+
+/// The cells of a form's field, after its label.
+const FIELD_CELLS: usize = cells(
+    DESKTOP.palette_width - DESKTOP.pad * 5.0 - DESKTOP.gap - DESKTOP.unit * 18.0,
+    DESKTOP.size.body,
+);
+
+/// Tells a form the room under its fields in this window.
+pub(super) fn fit(dialog: &mut Dialog, window: &Window) {
+    let rows = (f32::from(window.viewport_size().height) - DESKTOP.unit * 110.0)
+        / (DESKTOP.size.caption * LINE);
+    dialog.fit(
+        cells(
+            DESKTOP.palette_width - DESKTOP.pad * 6.0,
+            DESKTOP.size.caption,
+        ),
+        rows.max(0.0) as usize,
+    );
+}
+
+/// The height of a line under a form's fields, in its text size.
+const LINE: f32 = 1.4;
 
 /// A text field: its text, with the caret at its cursor while it is the
 /// one being typed in. A value filled in for the user shows selected while

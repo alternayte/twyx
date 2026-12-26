@@ -188,6 +188,7 @@ mod tests {
 
     fn row(kind: Kind, depth: u8, label: &str, detail: &str, dirty: bool) -> Row {
         Row {
+            ports: String::new(),
             kind,
             depth,
             label: label.to_owned(),

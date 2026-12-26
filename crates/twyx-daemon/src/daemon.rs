@@ -349,6 +349,7 @@ pub fn run(paths: Paths) -> Result<()> {
         }
         Err(error) => eprintln!("twyx daemon: {error:#}"),
     }
+    daemon.assign_ports();
     daemon.restore_landings();
     daemon.restore_loops();
     daemon.reconcile();
@@ -975,6 +976,11 @@ impl Daemon {
                 head,
                 pull,
             } => self.land(id, worktree, head, pull),
+            ToDaemon::TaskItems { workspace } => self.task_items(id, workspace),
+            ToDaemon::TaskItem {
+                workspace,
+                reference,
+            } => self.task_item(id, workspace, reference),
             ToDaemon::PushBase { worktree } => self.push_base(id, worktree),
             ToDaemon::FixUntilReady { worktree, fix } => self.fix_until_ready(id, worktree, fix),
             ToDaemon::SendText { pane, text } => self.inject(
@@ -995,6 +1001,7 @@ impl Daemon {
                 agents,
                 prompt,
                 looping,
+                item,
             } => {
                 let project = self
                     .workspaces
@@ -1009,6 +1016,7 @@ impl Daemon {
                             agents,
                             prompt,
                             looping,
+                            item,
                         };
                         self.new_task(id, project, request);
                     }

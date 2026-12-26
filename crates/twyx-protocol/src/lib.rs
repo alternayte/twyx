@@ -22,6 +22,7 @@ pub mod position;
 pub mod recent;
 pub mod review;
 pub mod sidebar;
+pub mod task;
 pub mod view;
 pub mod wheel;
 pub mod wire;

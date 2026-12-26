@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use twyx_protocol::api::{self, Event as ApiEvent, Line, Reply, Request};
 use twyx_protocol::client::{
-    ClientHello, FromDaemon, Launch, MAJOR, MINOR, PaneInfo, ServerHello, ToDaemon,
+    ClientHello, FromDaemon, Launch, MAJOR, MINOR, PaneInfo, ServerHello, TaskItem, ToDaemon,
 };
 use twyx_protocol::input::{InputEvent, KeyCode, KeyEvent, Modifiers};
 
@@ -758,6 +758,14 @@ impl Session {
             }
             "task.new" => {
                 let asked: api::NewTask = params(value)?;
+                let item = match (asked.issue, asked.pull) {
+                    (Some(_), Some(_)) => {
+                        return Err("a task starts from an issue or a pull request".into());
+                    }
+                    (Some(issue), None) => Some(TaskItem::Issue(issue)),
+                    (None, Some(pull)) => Some(TaskItem::Pull(pull)),
+                    (None, None) => None,
+                };
                 let mut left = asked.agents.len().max(1);
                 let mut added = Vec::new();
                 Start::Send(
@@ -768,6 +776,7 @@ impl Session {
                         agents: asked.agents,
                         prompt: asked.prompt,
                         looping: asked.looping,
+                        item,
                     }],
                     Box::new(move |message| {
                         let FromDaemon::WorktreeAdded {
@@ -785,6 +794,22 @@ impl Session {
                         }));
                         left -= 1;
                         (left == 0).then(|| Ok(Value::Array(std::mem::take(&mut added))))
+                    }),
+                )
+            }
+            "task.item" => {
+                let asked: api::TaskItem = params(value)?;
+                Start::Send(
+                    vec![ToDaemon::TaskItem {
+                        workspace: asked.workspace,
+                        reference: asked.item,
+                    }],
+                    Box::new(|message| match message {
+                        FromDaemon::TaskItem { item, .. } => Some(match item {
+                            Ok(item) => Ok(json!(item)),
+                            Err(reason) => Err(reason.clone()),
+                        }),
+                        _ => None,
                     }),
                 )
             }

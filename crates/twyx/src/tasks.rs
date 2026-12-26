@@ -1,9 +1,10 @@
 //! `twyx task new`: a worktree per agent from one start ref, then each agent
 //! with the prompt.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::Subcommand;
 use twyx_core::paths::Paths;
+use twyx_core::task::{Item, Kind};
 use twyx_protocol::api;
 
 use crate::projects::{connect, print_json};
@@ -20,6 +21,15 @@ pub(crate) enum TaskCommand {
         /// branch when left out.
         #[arg(long = "from")]
         start: Option<String>,
+        /// Start from a GitHub issue, by number or URL: it names the
+        /// branch, its text follows --prompt, and the task's pull request
+        /// closes it.
+        #[arg(long, conflicts_with = "pr")]
+        issue: Option<String>,
+        /// Start from a pull request, by number or URL: the worktree has
+        /// its branch, and twyx watches it.
+        #[arg(long, conflicts_with_all = ["start", "name"])]
+        pr: Option<String>,
         /// The agent kind, or `shell`. Give it once per worktree to run
         /// different agents; the last one fills the rest of `--count`.
         #[arg(long = "agent")]
@@ -49,11 +59,13 @@ pub(crate) enum TaskCommand {
 
 pub(crate) fn task(command: TaskCommand) -> Result<()> {
     let TaskCommand::New {
-        name,
+        mut name,
         start,
+        issue,
+        pr,
         agents,
         count,
-        prompt,
+        mut prompt,
         looping,
         cap,
         checks,
@@ -64,6 +76,23 @@ pub(crate) fn task(command: TaskCommand) -> Result<()> {
     let agents = twyx_core::task::per_worktree(&agents, count, default);
     let mut connection = connect(&paths)?;
     let workspace = crate::recipes::here(&mut connection)?;
+    if let Some(reference) = &issue {
+        let item: Item = connection.call(
+            "task.item",
+            &api::TaskItem {
+                workspace,
+                item: reference.clone(),
+            },
+        )?;
+        if item.kind == Kind::Pull {
+            bail!("#{} is a pull request: use --pr", item.number);
+        }
+        name.get_or_insert_with(|| item.name());
+        let whole = item.prompt(prompt.as_deref().unwrap_or_default());
+        // The text can come from a stranger, so the user sees all of it.
+        eprintln!("the prompt:\n\n{whole}\n");
+        prompt = Some(whole);
+    }
     let added: Vec<serde_json::Value> = connection.call(
         "task.new",
         &api::NewTask {
@@ -76,6 +105,8 @@ pub(crate) fn task(command: TaskCommand) -> Result<()> {
                 cap: cap.unwrap_or_default(),
                 checks,
             }),
+            issue,
+            pull: pr,
         },
     )?;
     if json {

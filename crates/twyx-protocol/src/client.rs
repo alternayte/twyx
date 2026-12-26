@@ -9,6 +9,7 @@ use twyx_core::keys::Command;
 use twyx_core::landing;
 use twyx_core::layout::{Axis, Content, Drop, Fractions, Layout, Leaf, LeafId, Side};
 use twyx_core::runs::{Run, RunDir, RunPlace};
+use twyx_core::task::Item;
 use twyx_core::theme::AgentState as Mark;
 
 use crate::holder::{CopyAction, SelectAction};
@@ -20,7 +21,7 @@ use crate::input::InputEvent;
 pub const MAJOR: u16 = 4;
 /// New messages and new last variants need a new minor, which goes on
 /// counting when the major changes.
-pub const MINOR: u16 = 24;
+pub const MINOR: u16 = 25;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
@@ -170,6 +171,28 @@ pub struct WorktreeInfo {
     pub workspace: Option<u64>,
     /// Where its landing is, when twyx has a word for it.
     pub landing: Option<landing::State>,
+    /// The first of its ten ports, `TWYX_PORT` in its panes.
+    pub port: Option<u16>,
+}
+
+impl WorktreeInfo {
+    /// Its ports, as the user reads them.
+    pub fn ports(&self) -> Option<String> {
+        let first = self.port?;
+        Some(format!(
+            "ports {first}-{}",
+            first + twyx_core::tuning::PORTS - 1
+        ))
+    }
+}
+
+/// The GitHub item a task starts from: a number or a URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskItem {
+    /// The task's pull request closes this issue.
+    Issue(String),
+    /// The task gets this pull request's branch, and twyx watches it.
+    Pull(String),
 }
 
 /// What a frame, a tab and the palette call a leaf: its pane's name, or what
@@ -884,6 +907,8 @@ pub enum ToDaemon {
         prompt: Option<String>,
         /// Run each agent as a loop with the prompt. Since minor 17.
         looping: Option<LoopSpec>,
+        /// Since minor 25.
+        item: Option<TaskItem>,
     },
     /// Sends the worktree's `Review`. Since minor 6.
     Review {
@@ -1215,6 +1240,17 @@ pub enum ToDaemon {
         pane: u64,
         text: String,
     },
+    /// Reads the open issues and pull requests of the workspace's project.
+    /// Answered with `TaskItems`. Since minor 25.
+    TaskItems {
+        workspace: u64,
+    },
+    /// Reads one issue or pull request, by number or URL. Answered with
+    /// `TaskItem`. Since minor 25.
+    TaskItem {
+        workspace: u64,
+        reference: String,
+    },
 }
 
 /// What a `Close` closes. Since minor 21.
@@ -1444,6 +1480,17 @@ pub enum FromDaemon {
         base: String,
         commit: String,
         push: Option<String>,
+    },
+    /// The open issues and pull requests of a workspace's project, newest
+    /// first. Since minor 25.
+    TaskItems {
+        workspace: u64,
+        items: Result<Vec<Item>, String>,
+    },
+    /// One issue or pull request, with its text. Since minor 25.
+    TaskItem {
+        reference: String,
+        item: Result<Box<Item>, String>,
     },
 }
 

@@ -60,6 +60,8 @@ setup = ["npm ci", "make env"] # run in order; the first failure stops them
 - `setup`: the commands that make a fresh worktree ready, such as installing dependencies.
 - `.worktreeinclude`: one gitignored path per line, copied into each new worktree, such as `.env`.
 
+- Ports: twyx gives each worktree ten ports of its own and puts the first in `TWYX_PORT`, in its panes, setup commands and checks. Find where the project sets the port of its dev server, its test server and its containers. Propose a change that reads `TWYX_PORT`, then `TWYX_PORT + 1` and so on, and keeps the old port when the variable is not set. Then two worktrees run their servers at once. For example, in a Vite config: `server: { port: Number(process.env.TWYX_PORT ?? 5173) }`. When the port comes from a `.env` file, a setup command can write it: `setup = ["echo PORT=$TWYX_PORT >> .env.local"]`.
+
 The user trusts the setup file with `twyx worktree setup`. A task's agent, or its loop, starts only after setup ends with exit 0.
 
 ## 4. Recipes: `.twyx/recipes/<name>.toml`
