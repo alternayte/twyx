@@ -42,8 +42,9 @@ fn sandbox(name: &str) -> (Sandbox, PathBuf) {
     let root = sandbox.root.clone();
     let agents = root.join("config/twyx/agents");
     std::fs::create_dir_all(&agents).unwrap();
+    // On Linux, nc waits for the daemon to hang up, which it never does.
     let ask = format!(
-        "#!/bin/sh\n{{ echo '{{\"id\":0,\"method\":\"hello\",\"params\":{{\"version\":{}}}}}'; echo \"$1\"; sleep 1; }} | nc -U '{}'\n",
+        "#!/bin/sh\n{{ echo '{{\"id\":0,\"method\":\"hello\",\"params\":{{\"version\":{}}}}}'; echo \"$1\"; sleep 1; }} | nc -U '{}' &\nsleep 2\nkill $! 2>/dev/null\n",
         api::VERSION,
         sandbox.socket().display()
     );
