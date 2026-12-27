@@ -303,21 +303,36 @@ impl Terminal {
             .flex_col()
             .child(
                 div()
-                    .h(px(DESKTOP.unit * 8.0))
+                    .min_h(px(DESKTOP.unit * 8.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(DESKTOP.gap * 2.0))
                     .px(px(DESKTOP.pad * 2.0))
+                    .py(px(DESKTOP.gap))
                     .border_b(px(DESKTOP.rule))
                     .border_color(tones.rule)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().flex_1())
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap_x(px(DESKTOP.gap * 2.0))
                             .text_size(px(DESKTOP.size.caption))
                             .text_color(tones.graphite)
-                            .child(hint),
+                            .children(
+                                hint.split("  ")
+                                    .map(|key| div().flex_shrink_0().child(key.to_owned())),
+                            ),
                     ),
             )
             .child(rows)
