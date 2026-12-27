@@ -288,6 +288,9 @@ starlight-tabs [role="tab"][aria-selected="true"] {
   height: auto;
   border: 1px solid var(--rule);
 }
+body.starlight-image-zoom-opened dialog.starlight-image-zoom-dialog {
+  background: var(--paper);
+}
 .shot figcaption {
   max-width: 74ch;
   margin-top: 0.6rem;
