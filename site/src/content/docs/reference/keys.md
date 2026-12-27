@@ -3,6 +3,7 @@ title: "Keys"
 description: "Each default key by mode, the mouse, text fields, and the exact rules of how twyx reads a key."
 sidebar:
   order: 2
+filter: "split, copy, focus-left"
 ---
 
 This page is the full reference. To learn the keys, read [the prefix and the modes](/terminal/keys/) and [change the keys](/terminal/change-keys/). The [rules of how twyx reads a key](#how-keys-work) come after the tables.

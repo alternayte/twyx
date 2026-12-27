@@ -1400,7 +1400,7 @@ fn worktree_path(location: Option<&str>, main: &Path, branch: &str) -> Result<Pa
         .parent()
         .map(|parent| parent.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let template = location.unwrap_or("{parent}/{repo}.worktrees/{branch}");
+    let template = location.unwrap_or(twyx_core::config::WORKTREE_LOCATION);
     let filled = template
         .replace("{parent}", &parent)
         .replace("{repo}", &repo)

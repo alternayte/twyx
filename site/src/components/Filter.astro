@@ -1,0 +1,138 @@
+---
+// Filters the tables of a reference page. A section whose heading matches stays whole; in any other,
+// only the rows that match stay. The address keeps the filter, so a filtered page can be shared.
+interface Props {
+  example: string;
+}
+const { example } = Astro.props;
+---
+
+<search class="filter not-content" data-pagefind-ignore hidden>
+  <label for="page-filter">Filter this page</label>
+  <input id="page-filter" type="search" placeholder={example} autocomplete="off" spellcheck="false" />
+  <output for="page-filter"></output>
+</search>
+
+<script>
+  const box = document.querySelector<HTMLElement>(".filter");
+  const input = box?.querySelector("input");
+  const count = box?.querySelector("output");
+  const content = document.querySelector<HTMLElement>(".sl-markdown-content");
+
+  if (box && input && count && content) {
+    interface Section {
+      level: number;
+      heading: HTMLElement;
+      words: string;
+      rows: { row: HTMLElement; words: string }[];
+      body: HTMLElement[];
+    }
+    const intro: HTMLElement[] = [];
+    const sections: Section[] = [];
+    for (const element of content.children as HTMLCollectionOf<HTMLElement>) {
+      const title = element.matches("h2, h3, h4") ? element : element.querySelector<HTMLElement>(":scope > :is(h2, h3, h4)");
+      const last = sections.at(-1);
+      if (title) sections.push({ level: Number(title.tagName[1]), heading: element, words: title.textContent!.toLowerCase(), rows: [], body: [] });
+      else if (!last) intro.push(element);
+      else {
+        last.body.push(element);
+        for (const row of element.querySelectorAll<HTMLElement>("tbody tr")) last.rows.push({ row, words: row.textContent!.toLowerCase() });
+      }
+    }
+    const total = sections.reduce((sum, { rows }) => sum + rows.length, 0);
+
+    const apply = (): void => {
+      const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+      const matches = (text: string): boolean => words.every((word) => text.includes(word));
+      const on = words.length > 0;
+      for (const element of intro) element.hidden = on;
+      let shown = 0;
+      const open: Section[] = [];
+      for (const section of sections) {
+        while (open.length > 0 && open.at(-1)!.level >= section.level) open.pop();
+        open.push(section);
+        const whole = !on || matches(section.words);
+        let hits = 0;
+        for (const { row, words: text } of section.rows) {
+          // The heading counts too, so "theme dark" finds a row of [theme].
+          const hit = whole || matches(`${section.words} ${text}`);
+          row.hidden = !hit;
+          if (hit) hits++;
+        }
+        shown += hits;
+        for (const element of section.body) element.hidden = !whole && element.querySelector("tbody tr:not([hidden])") === null;
+        section.heading.hidden = !whole && hits === 0;
+        if (whole || hits > 0) for (const parent of open) parent.heading.hidden = false;
+      }
+      const any = sections.some(({ heading }) => !heading.hidden);
+      count.textContent = !on ? `${total} rows` : any ? `${shown} of ${total} rows` : "Nothing matches. Try the search at the top of the page.";
+    };
+
+    const url = new URL(location.href);
+    input.value = url.searchParams.get("filter") ?? "";
+    input.addEventListener("input", () => {
+      apply();
+      const next = new URL(location.href);
+      next.hash = "";
+      if (input.value.trim() === "") next.searchParams.delete("filter");
+      else next.searchParams.set("filter", input.value.trim());
+      history.replaceState(history.state, "", next);
+    });
+    // A link inside the page can lead to a part that the filter hides.
+    document.addEventListener("click", (event) => {
+      const link = (event.target as Element).closest<HTMLAnchorElement>("a[href*='#']");
+      if (!link || link.pathname !== location.pathname || input.value === "") return;
+      const target = document.getElementById(decodeURIComponent(link.hash.slice(1)));
+      if (target?.checkVisibility()) return;
+      input.value = "";
+      apply();
+    });
+    apply();
+    box.hidden = false;
+  }
+</script>
+
+<style>
+  .filter:not([hidden]) {
+    position: sticky;
+    top: calc(var(--sl-nav-height) + var(--sl-mobile-toc-height, 0rem));
+    z-index: 2;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem 1rem;
+    margin-bottom: 1.5rem;
+    padding-block: 0.65rem;
+    border-bottom: 1px solid var(--rule);
+    background: var(--paper);
+    font-size: var(--sl-text-sm);
+  }
+  label {
+    color: var(--ink);
+    font-family: var(--sl-font-mono);
+    font-weight: 600;
+  }
+  input {
+    flex: 1 1 14rem;
+    min-width: 0;
+    height: 2.5rem;
+    padding-inline: 0.75rem;
+    border: 1px solid var(--rule);
+    border-radius: 0;
+    background: var(--sheet);
+    color: var(--ink);
+    font-family: var(--sl-font-mono);
+    font-size: 1rem;
+  }
+  input::placeholder {
+    color: var(--graphite);
+  }
+  input:focus-visible {
+    outline: 2px solid var(--pencil);
+    outline-offset: -1px;
+  }
+  output {
+    color: var(--graphite);
+    font-variant-numeric: tabular-nums;
+  }
+</style>

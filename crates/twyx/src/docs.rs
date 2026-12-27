@@ -137,7 +137,7 @@ fn describe(command: &clap::Command, path: &str, out: &mut String) {
 fn cli_reference() -> String {
     let mut out = String::from(
         "---\ntitle: \"Command line\"\ndescription: \"Each twyx command with its arguments and \
-         options, from the program itself.\"\nsidebar:\n  order: 1\n---\n\n\
+         options, from the program itself.\"\nsidebar:\n  order: 1\nfilter: \"worktree, --json, wait\"\n---\n\n\
          This page comes from the definitions behind `twyx --help`. A test compares the two.\n\n\
          - `twyx` with no command attaches this terminal. In a Git repository it shows its \
          workspace, elsewhere the one you used last.\n\
@@ -276,4 +276,69 @@ fn every_toml_sample_in_the_docs_reads() {
     }
     std::fs::remove_dir_all(&scratch).unwrap();
     assert!(checked > 30, "only {checked} samples found");
+}
+
+/// The names in backquotes that serde lists in "unknown field `zz`,
+/// expected one of `a`, `b`".
+fn expected_fields(sample: &str) -> Vec<String> {
+    let error = config::parse(Path::new("config.toml"), sample).unwrap_err();
+    let (_, expected) = error.reason.split_once(", expected ").unwrap();
+    expected
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_config_page_has_every_key_and_its_default() {
+    let page = std::fs::read_to_string(pages_dir().join("reference/config.md")).unwrap();
+    let tables = expected_fields("zz = 1");
+    assert!(tables.len() > 10, "{tables:?}");
+    for table in tables {
+        let header = match table.as_str() {
+            "check" | "machine" => format!("[[{table}]]"),
+            _ => format!("[{table}]"),
+        };
+        let section = page
+            .split("\n## ")
+            .find(|section| section.starts_with(&format!("`{header}`\n")))
+            .unwrap_or_else(|| panic!("no section for {header}"));
+        let rows: Vec<Vec<&str>> = section
+            .lines()
+            .skip_while(|line| !line.starts_with("| Key | Type | Default |"))
+            .skip(2)
+            .take_while(|line| line.starts_with('|'))
+            .map(|line| line.split('|').map(str::trim).collect())
+            .collect();
+        let mut documented: Vec<String> = rows
+            .iter()
+            .map(|row| row[1].trim_matches('`').to_owned())
+            .collect();
+        let mut known = expected_fields(&format!("{header}\nzz = 1"));
+        documented.sort();
+        known.sort();
+        assert_eq!(documented, known, "{header}");
+        for row in rows {
+            let (key, default) = (row[1].trim_matches('`'), row[3]);
+            let Some(value) = default
+                .strip_prefix('`')
+                .and_then(|value| value.strip_suffix('`'))
+                .filter(|_| !header.starts_with("[["))
+            else {
+                continue;
+            };
+            let set = config::parse(
+                Path::new("config.toml"),
+                &format!("{header}\n{key} = {value}"),
+            )
+            .unwrap();
+            let mut unset = config::Config::default();
+            if key == "location" {
+                unset.worktree_location = Some(config::WORKTREE_LOCATION.to_owned());
+            }
+            assert_eq!(set, unset, "the default of {header} {key}");
+        }
+    }
 }

@@ -1,13 +1,19 @@
 ---
-// The picture zoom, and the rank of the page in the search: a guide comes before a reference page that
-// has the same word in a table.
+// The picture zoom, the filter of a reference page, and the rank of the page in the search: a guide
+// comes before a reference page that has the same word in a table.
 import Default from "@astrojs/starlight/components/MarkdownContent.astro";
 import ImageZoom from "starlight-image-zoom/components/ImageZoom.astro";
+import Filter from "./Filter.astro";
+import { linkRows } from "../lib/rows";
 
-const reference = /^(reference|automate\/api)/.test(Astro.locals.starlightRoute.id);
+const { entry, id } = Astro.locals.starlightRoute;
+const reference = /^(reference|automate\/api)/.test(id);
+const { filter } = entry.data;
+const html = filter === undefined ? undefined : linkRows(await Astro.slots.render("default"));
 ---
 
 <ImageZoom />
+{filter !== undefined && <Filter example={filter} />}
 <div data-pagefind-weight={reference ? "0.3" : "1"}>
-  <Default><slot /></Default>
+  <Default>{html === undefined ? <slot /> : <Fragment set:html={html} />}</Default>
 </div>

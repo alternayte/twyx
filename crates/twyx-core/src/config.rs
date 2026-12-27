@@ -58,6 +58,9 @@ pub struct Config {
     pub warnings: Vec<ConfigError>,
 }
 
+/// Where a new worktree goes without `[worktrees] location`.
+pub const WORKTREE_LOCATION: &str = "{parent}/{repo}.worktrees/{branch}";
+
 /// The lines one notch of the wheel scrolls by default, as in most
 /// terminals.
 pub const SCROLL_LINES: u16 = 3;

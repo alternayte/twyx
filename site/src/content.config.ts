@@ -12,6 +12,8 @@ export const collections = {
         since: z.string().regex(/^\d+\.\d+\.\d+$/).optional(),
         // The keys that open the feature, for the title block.
         keys: z.string().optional(),
+        // Shows a box that filters the tables of the page. The text is the example in the box.
+        filter: z.string().optional(),
         // The clients that have the feature. Both, when left out of a feature page.
         clients: z.enum(["TUI and desktop", "TUI", "desktop", "shell"]).optional(),
       }),

@@ -3,6 +3,7 @@ title: "Command line"
 description: "Each twyx command with its arguments and options, from the program itself."
 sidebar:
   order: 1
+filter: "worktree, --json, wait"
 ---
 
 This page comes from the definitions behind `twyx --help`. A test compares the two.

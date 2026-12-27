@@ -3,6 +3,7 @@ title: "Config file"
 description: "Each table and key of config.toml, with its values and its default."
 sidebar:
   order: 3
+filter: "scrollback, sound, clipboard"
 ---
 
 twyx reads `~/.config/twyx/config.toml`, or `$XDG_CONFIG_HOME/twyx/config.toml` when that is set. A missing file means the defaults.
@@ -51,16 +52,45 @@ method = "squash"
 
 ## `[keys]`
 
-The prefix and the bindings of each mode. `[keys.normal]` binds keys that work without the prefix; it is empty by default, because `alt` and `ctrl` chords are keys that shells and Neovim use. A binding can run a program in a new pane, as `g = { run = "lazygit", place = "float" }`. See [keys](/reference/keys/#change-a-key).
+The prefix and the bindings of each mode.
+
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `prefix` | key | `"ctrl-g"` | the one key that twyx takes from a pane. It opens command mode. |
+| `normal` | bindings | none | keys that work without the prefix. Each needs `ctrl` or `alt`, or is `f1` to `f35`. |
+| `command` | bindings | [the keys](/reference/keys/#command) | the keys after the prefix |
+| `pane` | bindings | [the keys](/reference/keys/#pane) | pane mode |
+| `tab` | bindings | [the keys](/reference/keys/#tab) | tab mode |
+| `resize` | bindings | [the keys](/reference/keys/#resize) | resize mode |
+| `move` | bindings | [the keys](/reference/keys/#move) | move mode |
+| `floating` | bindings | [the keys](/reference/keys/#floating) | floating mode |
+| `workspace` | bindings | [the keys](/reference/keys/#workspace) | workspace mode |
+| `copy` | bindings | [the keys](/reference/keys/#copy) | copy mode. It takes only the commands that start with `copy-`. |
+
+Each mode is a table of its own, such as `[keys.pane]`. In it, a key has the name of a [command](/reference/keys/#default-bindings), `"none"`, or a program to run in a new pane. `[keys.normal]` is empty by default, because shells and Neovim use `alt` and `ctrl` chords.
+
+```toml
+[keys]
+prefix = "ctrl-a"
+
+[keys.command]
+g = { run = "lazygit", place = "float" }
+
+[keys.pane]
+v = "split-right"
+s = "none"
+```
+
+[Change a key](/reference/keys/#change-a-key) has the names of keys and the rules.
 
 ## `[theme]`
 
 The TUI draws its chrome on your terminal's own background and text colours. It mixes its greys from them. The desktop app uses its own light and dark paper.
 
-| Key | Values | Default |
-|---|---|---|
-| `variant` | `auto`, `light`, `dark` | `auto`: the TUI reads your terminal's background; the desktop app follows the system appearance |
-| `accent` | a colour as `#rrggbb` | the variant's blue |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `variant` | `"auto"`, `"light"` or `"dark"` | `"auto"` | light or dark colours. With `"auto"`, the TUI reads the background of your terminal, and the desktop app follows the system. |
+| `accent` | colour, `"#rrggbb"` | the blue of the variant | the colour of the focus, the selection and the links |
 
 The variant sets the accent and the colours of agent states. `auto` asks the terminal for its background colour. A terminal that does not answer gets `dark`.
 
@@ -78,9 +108,9 @@ Each pane keeps its screen and scrollback on disk, so they survive a crash, a po
 
 A pane appends its output as it comes and rewrites its whole scrollback now and then: every ten seconds when the scrollback is small, and up to every five minutes when it is several megabytes, so a busy agent pane does not keep rewriting megabytes to disk.
 
-| Key | Values | Default |
-|---|---|---|
-| `enabled` | `true`, `false` | `true` |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `enabled` | boolean | `true` | keep the screen and the scrollback of each pane on disk |
 
 `twyx pane new --no-history` turns history off for one pane.
 
@@ -88,10 +118,10 @@ A pane appends its output as it comes and rewrites its whole scrollback now and 
 
 `twyx worktree new <branch>` puts the new worktree next to the repository: `<repo parent>/<repo name>.worktrees/<branch>`.
 
-| Key | Values | Default |
-|---|---|---|
-| `location` | a path with `{parent}`, `{repo}` and `{branch}` | `{parent}/{repo}.worktrees/{branch}` |
-| `branch-prefix` | text that each new task's branch starts with, such as `me/` | none |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `location` | path | `"{parent}/{repo}.worktrees/{branch}"` | where a new worktree goes |
+| `branch-prefix` | string | none | text that the branch of each new task starts with, such as `"me/"` |
 
 The path starts with `/`, `~/` or `{parent}`, and must contain `{branch}`. `{parent}` is the directory that holds the main worktree. `{repo}` is the main worktree's directory name.
 
@@ -102,10 +132,10 @@ location = "~/worktrees/{repo}/{branch}"
 
 ## `[agents]`
 
-| Key | Values | Default |
-|---|---|---|
-| `default` | `claude`, `pi`, `opencode`, `codex`, `cursor`, or the name of a [rule file](/reference/agent-rules/) | none: an agent pane runs your shell |
-| `resume-after-restart` | `true`, `false` | `false` |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `default` | agent kind | none | the agent that an agent pane starts: `"claude"`, `"pi"`, `"opencode"`, `"codex"`, `"cursor"`, or the name of a [rule file](/reference/agent-rules/). Without it, an agent pane runs your shell. |
+| `resume-after-restart` | boolean | `false` | after a restart of the computer, resume the agent sessions without a question |
 
 A recipe pane with `agent = true` starts the default agent.
 
@@ -125,18 +155,18 @@ A [rule file](/reference/agent-rules/) in `~/.config/twyx/agents/<kind>.toml` ad
 
 Each kind of inbox item can be `off` (no inbox item), `inbox` (an inbox item only), `notify` (an inbox item and a notification) or `sound` (a notification with a sound).
 
-| Key | Values | Default |
-|---|---|---|
-| `needs-approval` | `off`, `inbox`, `notify`, `sound` | `sound` |
-| `turn-finished` | `off`, `inbox`, `notify`, `sound` | `notify` |
-| `failed` | `off`, `inbox`, `notify`, `sound` | `notify` |
-| `check-ended` | `off`, `inbox`, `notify`, `sound` | `notify` |
-| `loop` | `inbox`, `notify`, `sound` | `notify` |
-| `landing` | `off`, `inbox`, `notify`, `sound` | `notify` |
-| `review` | `off`, `inbox`, `notify`, `sound` | `notify` |
-| `sound` | a path to a sound file for the desktop client | its own sound |
-| `command` | a shell command that runs while you are away, see below | none |
-| `away-after` | minutes without input after which you are away | `5` |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `needs-approval` | `"off"`, `"inbox"`, `"notify"` or `"sound"` | `"sound"` | an agent waits for your approval |
+| `turn-finished` | `"off"`, `"inbox"`, `"notify"` or `"sound"` | `"notify"` | an agent finished its turn |
+| `failed` | `"off"`, `"inbox"`, `"notify"` or `"sound"` | `"notify"` | an agent stopped with an error |
+| `check-ended` | `"off"`, `"inbox"`, `"notify"` or `"sound"` | `"notify"` | a check ended |
+| `loop` | `"inbox"`, `"notify"` or `"sound"` | `"notify"` | a loop stopped. It cannot be off. |
+| `landing` | `"off"`, `"inbox"`, `"notify"` or `"sound"` | `"notify"` | the state of a landing changed |
+| `review` | `"off"`, `"inbox"`, `"notify"` or `"sound"` | `"notify"` | a review by an agent ended |
+| `sound` | path | the sound of twyx | the sound file that the desktop app plays |
+| `command` | shell command | none | runs [while you are away](#while-you-are-away) |
+| `away-after` | integer, minutes | `5` | how long after your last input you count as away. `0`: always. |
 
 No notification fires for a pane you can see in a focused client. When several clients are attached, the focused one notifies; when none is focused, the one you used last does. The TUI sends OSC 9 to Ghostty, iTerm2, WezTerm and kitty, and OSC 777 to foot and urxvt. Inside tmux it wraps OSC 9 in tmux's passthrough, which reaches your terminal only with `set -g allow-passthrough on`. With `sound`, the TUI also rings the bell.
 
@@ -178,9 +208,9 @@ A bell from a pane with no agent session, as `printf '\a'` rings it, rings throu
 
 A bell or a notification from a pane you cannot see marks the pane with `♪` until you see it: its tab in the tab bar, and its row and the rows of its workspace, worktree and project in the sidebar. A pane counts as seen once it is in view in a focused client. An agent session's bell and notifications are the agent's: they move its state and its inbox item instead.
 
-| Key | Values | Default |
-|---|---|---|
-| `audible` | `true`, `false` | `true`: a pane's bell rings, in your terminal or with the system's bell in the desktop app |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `audible` | boolean | `true` | the bell of a pane rings, in your terminal or with the system bell in the desktop app |
 
 With `false`, a bell still marks the pane.
 
@@ -193,11 +223,10 @@ audible = false
 
 A program in a pane can set your clipboard with the OSC 52 escape sequence. No pane can read it.
 
-| `osc52` | Effect |
-|---|---|
-| `focused` | Only the pane that has the focus in a client can set the clipboard. This is the default. |
-| `allow` | Any pane can. |
-| `deny` | No pane can. |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `osc52` | `"focused"`, `"allow"` or `"deny"` | `"focused"` | which panes can set the clipboard: the one with the focus, any, or none |
+| `native` | boolean | `true` | a TUI on this machine also copies with the tool of the system |
 
 ```toml
 [clipboard]
@@ -206,10 +235,7 @@ osc52 = "deny"
 
 The TUI puts what you copy, a mouse selection, a copy-mode yank or a pane's OSC 52 request, on the clipboard through your terminal with OSC 52, which works over SSH. Some terminals ignore OSC 52, such as Terminal.app and those built on VTE, such as GNOME Terminal. So when the TUI runs on your own machine, with no `SSH_CONNECTION` or `SSH_TTY` in its environment, it also hands the text to the system's own tool: `pbcopy` on macOS, `wl-copy` when `WAYLAND_DISPLAY` is set, else `xclip` or `xsel` when `DISPLAY` is set. A tool that is not installed is skipped. The desktop app always uses the system clipboard.
 
-| `native` | Effect |
-|---|---|
-| `true` | A TUI on this machine also copies with the system's tool. This is the default. |
-| `false` | Only OSC 52. |
+With `native = false`, the TUI copies with OSC 52 only.
 
 ```toml
 [clipboard]
@@ -220,9 +246,9 @@ native = false
 
 The wheel scrolls the pane under the pointer. See [keys](/reference/keys/#the-mouse).
 
-| Key | Values | Default |
-|---|---|---|
-| `scroll-lines` | the lines one notch of the wheel scrolls, from 1 to 100; a trackpad in the desktop app follows your fingers instead | `3` |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `scroll-lines` | integer, 1 to 100 | `3` | the lines that one notch of the wheel scrolls. A trackpad in the desktop app follows your fingers instead. |
 
 A program on the alternate screen gets that many arrow keys a notch. A program that asked for the mouse gets the wheel itself, a notch at a time.
 
@@ -235,10 +261,10 @@ scroll-lines = 5
 
 Settings for new panes. A change applies to the next pane that starts, a pane that runs again included; a pane that runs keeps what it started with.
 
-| Key | Values | Default |
-|---|---|---|
-| `scrollback-lines` | the lines of history a pane keeps above its screen, from 0 to 100000 | `10000` |
-| `shell` | the shell a shell pane runs: a path, or a name on `PATH`, without arguments | `$SHELL` of the daemon |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `scrollback-lines` | integer, 0 to 100000 | `10000` | the lines of history that a pane keeps above its screen |
+| `shell` | program | `$SHELL` of the daemon | the shell that a shell pane runs: a path, or a name on `PATH`, without arguments |
 
 A pane needs about a kilobyte of memory for each line of scrollback, and up to two kilobytes at 250 columns. 100000 lines take from 120 to 200 MiB a pane. A pane wider than about 250 columns keeps fewer lines than `scrollback-lines`, within the same memory. All panes together keep at most 2 GiB: a new pane that does not fit under that gets half of what is left. On macOS the shell starts as a login shell, the configured one too. A configured shell is the pane's `SHELL` as well.
 
@@ -280,12 +306,12 @@ On Linux with a systemd user manager, the daemon runs as a systemd unit, which s
 
 A check is a command whose result twyx ties to the source it ran on. Your checks in `config.toml` apply to every worktree. A repository can add its own in `.twyx/checks.toml`, with the same table. Repository checks run only after you trust that file as it is; a change to the file asks again. A repository check with the name of one of yours does not show.
 
-| Key | Value |
-|---|---|
-| `name` | the name you run it by |
-| `command` | a command for `/bin/sh -c`, run in the worktree's directory |
-| `timeout` | seconds; optional |
-| `land` | `true`: a [landing](#landing) needs this check to pass; `false` when left out |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `name` | string | required | the name you run it by |
+| `command` | shell command | required | what `/bin/sh -c` runs in the directory of the worktree |
+| `timeout` | integer, seconds | none | twyx stops the check after this time |
+| `land` | boolean | `false` | a [landing](#landing) needs this check to pass |
 
 ```toml
 [[check]]
@@ -310,10 +336,10 @@ A pass or a fail shows as `stale` once the source changes after it. A result kee
 
 A machine that you reach over SSH and that runs twyx too. The clients on this machine show its workspaces, agents and inbox beside their own. See [Over SSH](/remote/machines/).
 
-| Key | Values | Default |
-|---|---|---|
-| `host` | a host as `ssh` takes it: a name from `~/.ssh/config`, a hostname, or `user@hostname` | none; required |
-| `name` | what twyx calls the machine: one word without a `:` | none; required |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `host` | string | required | a host as `ssh` takes it: a name from `~/.ssh/config`, a hostname, or `user@hostname` |
+| `name` | string | required | what twyx calls the machine: one word without a `:` |
 
 ```toml
 [[machine]]
@@ -327,9 +353,9 @@ host = "me@workbox.example.com"
 
 Landing gets a worktree's branch into its base branch. `ctrl-g L` opens the landing view. It shows what stops the merge: uncommitted changes, unreviewed hunks, checks, conflicts, and the CI, reviews and comments of a watched pull request. The sidebar shows the state as a word: `ci running`, `ci failed`, `conflict`, `changes asked`, `ready` or `merged`.
 
-| Key | Values | Default |
-|---|---|---|
-| `method` | `squash`: one commit; `merge`: a merge commit; `rebase`: each commit again on the base | `squash` |
+| Key | Type | Default | What it does |
+|---|---|---|---|
+| `method` | `"squash"`, `"merge"` or `"rebase"` | `"squash"` | how the branch gets into the base: one commit, a merge commit, or each commit again on the base |
 
 ```toml
 [landing]

@@ -214,6 +214,27 @@ site-search button {
 .sl-markdown-content td:first-child code {
   overflow-wrap: normal;
 }
+/* A row of a reference page is a link to itself. */
+.sl-markdown-content a.row-link {
+  text-decoration: none;
+}
+.sl-markdown-content a.row-link > code {
+  color: var(--ink) !important;
+  white-space: nowrap;
+}
+.sl-markdown-content a.row-link:is(:hover, :focus-visible) > code {
+  border-color: var(--pencil);
+  color: var(--pencil) !important;
+}
+.sl-markdown-content tr {
+  scroll-margin-top: calc(var(--sl-nav-height) + var(--sl-mobile-toc-height, 0rem) + 5.5rem);
+}
+.sl-markdown-content tr:target {
+  background: var(--selection);
+}
+.sl-markdown-content [hidden] {
+  display: none !important;
+}
 @media (max-width: 45rem) {
   .sl-markdown-content table {
     display: block;
