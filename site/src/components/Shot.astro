@@ -43,3 +43,13 @@ const attrs = (image: ImageMetadata) => ({
   }
   {caption && <figcaption>{caption}</figcaption>}
 </figure>
+
+<script>
+  // On a phone, a picture is wider than the page. Its edge fades until the reader is at the end.
+  for (const frame of document.querySelectorAll<HTMLElement>(".shot starlight-image-zoom-zoomable")) {
+    const mark = (): void => void frame.toggleAttribute("data-end", frame.scrollLeft + frame.clientWidth >= frame.scrollWidth - 2);
+    frame.addEventListener("scroll", mark, { passive: true });
+    new ResizeObserver(mark).observe(frame);
+    mark();
+  }
+</script>

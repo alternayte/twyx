@@ -21,6 +21,7 @@ pub(crate) enum CheckCommand {
     /// Run a check and wait for its result. Exits non-zero unless it
     /// passes.
     Run {
+        /// The check's name, as `twyx check list` shows it.
         name: String,
         /// Print the run's pane and return at once.
         #[arg(long)]
@@ -30,6 +31,7 @@ pub(crate) enum CheckCommand {
     },
     /// Show the last result of each check, or one check's with its output.
     Status {
+        /// The check's name; every check when left out.
         name: Option<String>,
         #[arg(long)]
         json: bool,

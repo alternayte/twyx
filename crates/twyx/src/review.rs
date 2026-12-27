@@ -26,6 +26,7 @@ pub(crate) enum ReviewCommand {
     },
     /// Stage files on the main index; every change without paths.
     Stage {
+        /// The files, from the worktree's root as `twyx review status` prints them.
         paths: Vec<String>,
         /// Stage the files whose changes are all reviewed.
         #[arg(long, conflicts_with = "paths")]
@@ -35,12 +36,14 @@ pub(crate) enum ReviewCommand {
     },
     /// Unstage files; every change without paths.
     Unstage {
+        /// The files, from the worktree's root as `twyx review status` prints them.
         paths: Vec<String>,
         #[arg(long)]
         json: bool,
     },
     /// Commit the staged changes. The hooks run in a pane you can watch.
     Commit {
+        /// The commit message.
         #[arg(short, long)]
         message: String,
         #[arg(long)]
@@ -58,8 +61,10 @@ pub(crate) enum ReviewCommand {
     },
     /// Open a pull request for the branch with gh.
     Pr {
+        /// The pull request's title.
         #[arg(long)]
         title: String,
+        /// The pull request's text; empty when left out.
         #[arg(long, default_value = "")]
         body: String,
         #[arg(long)]
@@ -78,6 +83,7 @@ pub(crate) enum NoteCommand {
         /// The lines in the file as it is now, from 1: `12`, or `10-14`.
         #[arg(long, value_parser = lines)]
         lines: (u32, u32),
+        /// The note's text.
         #[arg(long)]
         text: String,
         #[arg(long)]

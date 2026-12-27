@@ -27,6 +27,7 @@ pub(crate) enum IntegrationCommand {
     /// Show the change that removes the integration, and write it after you
     /// confirm.
     Remove {
+        /// The agent kinds, such as claude, pi, opencode, codex or cursor.
         #[arg(required = true)]
         agents: Vec<String>,
         /// Write without asking.

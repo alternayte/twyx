@@ -308,6 +308,7 @@ enum TabCommand {
     },
     /// Show a tab in the client that last had input.
     Select {
+        /// The tab's id, as `twyx tab list` shows it.
         tab: u64,
         #[arg(long)]
         json: bool,
@@ -391,6 +392,7 @@ enum PaneCommand {
     },
     /// Show a pane in the client that last had input.
     Focus {
+        /// The pane's id, as `twyx pane list` shows it.
         pane: u64,
         #[arg(long)]
         json: bool,
@@ -398,6 +400,7 @@ enum PaneCommand {
     /// Type text and keys into a pane, through the same queue as a client's
     /// keys.
     Send {
+        /// The pane's id, as `twyx pane list` shows it.
         pane: u64,
         /// Text to type.
         #[arg(long)]

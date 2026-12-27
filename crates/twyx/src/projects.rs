@@ -53,6 +53,7 @@ pub enum WorktreeCommand {
         /// Where a new branch starts; the base branch when left out.
         #[arg(long)]
         from: Option<String>,
+        /// A project name or id; the project of the current directory when left out.
         #[arg(long)]
         project: Option<String>,
         /// A recipe to open in the new worktree's workspace.
@@ -65,6 +66,7 @@ pub enum WorktreeCommand {
     Rm {
         /// A worktree name, branch, path or id.
         worktree: String,
+        /// A project name or id; needed when more than one project has the worktree.
         #[arg(long)]
         project: Option<String>,
         /// Remove without asking.
@@ -82,6 +84,7 @@ pub enum WorktreeCommand {
     Setup {
         /// A worktree name, branch, path or id.
         worktree: String,
+        /// A project name or id; needed when more than one project has the worktree.
         #[arg(long)]
         project: Option<String>,
         /// Trust without asking.

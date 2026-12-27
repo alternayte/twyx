@@ -140,7 +140,7 @@ twyx pane focus [OPTIONS] <PANE>
 
 | Argument | Meaning |
 |---|---|
-| `<PANE>` |  |
+| `<PANE>` | The pane's id, as `twyx pane list` shows it. |
 | `--json` | Print the result as JSON. |
 
 ### twyx pane send
@@ -153,7 +153,7 @@ twyx pane send [OPTIONS] <PANE>
 
 | Argument | Meaning |
 |---|---|
-| `<PANE>` |  |
+| `<PANE>` | The pane's id, as `twyx pane list` shows it. |
 | `--text <TEXT>` | Text to type. |
 | `--paste` | Send the text as one paste instead of typing it. |
 | `--key <KEYS>` | A key to press after the text, such as enter or ctrl-c. Repeat it for more keys. |
@@ -216,7 +216,7 @@ twyx tab select [OPTIONS] <TAB>
 
 | Argument | Meaning |
 |---|---|
-| `<TAB>` |  |
+| `<TAB>` | The tab's id, as `twyx tab list` shows it. |
 | `--json` | Print the result as JSON. |
 
 ## twyx events
@@ -342,7 +342,7 @@ twyx worktree new [OPTIONS] <BRANCH>
 |---|---|
 | `<BRANCH>` | The branch: checked out when it exists, else made from --from. |
 | `--from <FROM>` | Where a new branch starts; the base branch when left out. |
-| `--project <PROJECT>` |  |
+| `--project <PROJECT>` | A project name or id; the project of the current directory when left out. |
 | `--recipe <RECIPE>` | A recipe to open in the new worktree's workspace. |
 | `--json` | Print the result as JSON. |
 
@@ -357,7 +357,7 @@ twyx worktree rm [OPTIONS] <WORKTREE>
 | Argument | Meaning |
 |---|---|
 | `<WORKTREE>` | A worktree name, branch, path or id. |
-| `--project <PROJECT>` |  |
+| `--project <PROJECT>` | A project name or id; needed when more than one project has the worktree. |
 | `--yes` | Remove without asking. |
 | `--delete-branch` | Delete the worktree's branch too: with git branch -d, or -D when the prompt listed its unmerged commits. |
 | `--json` | Print the result as JSON. |
@@ -373,7 +373,7 @@ twyx worktree setup [OPTIONS] <WORKTREE>
 | Argument | Meaning |
 |---|---|
 | `<WORKTREE>` | A worktree name, branch, path or id. |
-| `--project <PROJECT>` |  |
+| `--project <PROJECT>` | A project name or id; needed when more than one project has the worktree. |
 | `--yes` | Trust without asking. |
 
 ## twyx recipe
@@ -400,7 +400,7 @@ twyx recipe run [OPTIONS] <NAME>
 
 | Argument | Meaning |
 |---|---|
-| `<NAME>` |  |
+| `<NAME>` | The recipe's name, as `twyx recipe list` shows it. |
 | `--branch <BRANCH>` | Open it in a new worktree on this branch. |
 | `--no-switch` | Switch no client. |
 | `--json` | Print the result as JSON. |
@@ -415,7 +415,7 @@ twyx recipe trust [OPTIONS] <NAME>
 
 | Argument | Meaning |
 |---|---|
-| `<NAME>` |  |
+| `<NAME>` | The recipe's name, as `twyx recipe list` shows it. |
 | `--yes` | Trust without asking. |
 
 ## twyx history
@@ -491,7 +491,7 @@ twyx review stage [OPTIONS] [PATHS]...
 
 | Argument | Meaning |
 |---|---|
-| `<PATHS>` |  |
+| `<PATHS>` | The files, from the worktree's root as `twyx review status` prints them. |
 | `--reviewed` | Stage the files whose changes are all reviewed. |
 | `--json` | Print the result as JSON. |
 
@@ -505,7 +505,7 @@ twyx review unstage [OPTIONS] [PATHS]...
 
 | Argument | Meaning |
 |---|---|
-| `<PATHS>` |  |
+| `<PATHS>` | The files, from the worktree's root as `twyx review status` prints them. |
 | `--json` | Print the result as JSON. |
 
 ### twyx review commit
@@ -518,7 +518,7 @@ twyx review commit [OPTIONS] --message <MESSAGE>
 
 | Argument | Meaning |
 |---|---|
-| `-m, --message <MESSAGE>` |  |
+| `-m, --message <MESSAGE>` | The commit message. |
 | `--json` | Print the result as JSON. |
 
 ### twyx review push
@@ -547,7 +547,7 @@ twyx review note add [OPTIONS] --lines <LINES> --text <TEXT> <PATH>
 |---|---|
 | `<PATH>` | The file, from the worktree's root as `twyx review status` prints it. |
 | `--lines <LINES>` | The lines in the file as it is now, from 1: `12`, or `10-14`. |
-| `--text <TEXT>` |  |
+| `--text <TEXT>` | The note's text. |
 | `--json` | Print the result as JSON. |
 
 ### twyx review note list
@@ -570,8 +570,8 @@ twyx review pr [OPTIONS] --title <TITLE>
 
 | Argument | Meaning |
 |---|---|
-| `--title <TITLE>` |  |
-| `--body <BODY>` |  |
+| `--title <TITLE>` | The pull request's title. |
+| `--body <BODY>` | The pull request's text; empty when left out. |
 | `--json` | Print the result as JSON. |
 
 ## twyx check
@@ -598,7 +598,7 @@ twyx check run [OPTIONS] <NAME>
 
 | Argument | Meaning |
 |---|---|
-| `<NAME>` |  |
+| `<NAME>` | The check's name, as `twyx check list` shows it. |
 | `--no-wait` | Print the run's pane and return at once. |
 | `--json` | Print the result as JSON. |
 
@@ -612,7 +612,7 @@ twyx check status [OPTIONS] [NAME]
 
 | Argument | Meaning |
 |---|---|
-| `<NAME>` |  |
+| `<NAME>` | The check's name; every check when left out. |
 | `--json` | Print the result as JSON. |
 
 ### twyx check trust
@@ -693,7 +693,7 @@ twyx loop show [OPTIONS] <ID>
 
 | Argument | Meaning |
 |---|---|
-| `<ID>` |  |
+| `<ID>` | The loop's id, as `twyx loop list` shows it. |
 | `--json` | Print the result as JSON. |
 
 ### twyx loop stop
@@ -706,7 +706,7 @@ twyx loop stop [OPTIONS] <ID>
 
 | Argument | Meaning |
 |---|---|
-| `<ID>` |  |
+| `<ID>` | The loop's id, as `twyx loop list` shows it. |
 | `--now` | End the agent's process too. |
 | `--json` | Print the result as JSON. |
 
@@ -720,7 +720,7 @@ twyx loop continue [OPTIONS] <ID>
 
 | Argument | Meaning |
 |---|---|
-| `<ID>` |  |
+| `<ID>` | The loop's id, as `twyx loop list` shows it. |
 | `--answer <ANSWER>` | Text the next step's prompt starts with. |
 | `--json` | Print the result as JSON. |
 
@@ -779,7 +779,7 @@ twyx integration remove [OPTIONS] <AGENTS>...
 
 | Argument | Meaning |
 |---|---|
-| `<AGENTS>` |  |
+| `<AGENTS>` | The agent kinds, such as claude, pi, opencode, codex or cursor. |
 | `--yes` | Write without asking. |
 
 ## twyx doctor

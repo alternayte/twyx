@@ -42,6 +42,7 @@ pub(crate) enum LoopCommand {
     },
     /// Show a loop's steps: each prompt, report, source key and gate result.
     Show {
+        /// The loop's id, as `twyx loop list` shows it.
         id: u64,
         #[arg(long)]
         json: bool,
@@ -49,6 +50,7 @@ pub(crate) enum LoopCommand {
     /// End a loop after its running step. The agent keeps running in its
     /// pane.
     Stop {
+        /// The loop's id, as `twyx loop list` shows it.
         id: u64,
         /// End the agent's process too.
         #[arg(long)]
@@ -59,6 +61,7 @@ pub(crate) enum LoopCommand {
     /// Move a waiting loop on, as the inbox's continue key does: run the
     /// approved step, or a fresh step after a block or the cap.
     Continue {
+        /// The loop's id, as `twyx loop list` shows it.
         id: u64,
         /// Text the next step's prompt starts with.
         #[arg(long)]

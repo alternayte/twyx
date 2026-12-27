@@ -222,6 +222,9 @@ site-search button {
   .sl-markdown-content :is(th, td) {
     min-width: 9rem;
   }
+  .sl-markdown-content :is(th, td):nth-child(2):last-child {
+    width: 100%;
+  }
 }
 
 /* A note is a remark in the margin of the drawing: one rule, no tint. */
@@ -318,15 +321,32 @@ body.starlight-image-zoom-opened dialog.starlight-image-zoom-dialog {
     min-width: 34rem;
   }
   .shot {
+    position: relative;
+  }
+  .shot starlight-image-zoom-zoomable {
     overflow-x: auto;
+  }
+  .shot starlight-image-zoom-zoomable:not([data-end]) {
+    mask-image: linear-gradient(to left, transparent, #000 3rem);
+  }
+  /* The zoom shows the real size, and the finger moves the picture. */
+  .starlight-image-zoom-opened .starlight-image-zoom-dialog figure {
+    display: flex;
+    overflow: auto;
+  }
+  .starlight-image-zoom-opened .starlight-image-zoom-image {
+    position: static !important;
+    width: auto !important;
+    height: auto !important;
+    max-width: none;
+    margin: auto;
+  }
+  .starlight-image-zoom-opened .starlight-image-zoom-dialog figcaption {
+    display: none;
   }
   .shot img {
     width: 38rem;
     max-width: none;
-  }
-  .shot figcaption {
-    position: sticky;
-    left: 0;
   }
   .sl-markdown-content table,
   .diagram {

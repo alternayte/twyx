@@ -21,6 +21,7 @@ pub enum RecipeCommand {
     /// Open a recipe's tabs in the current directory's workspace, and show
     /// them in the client that last had input.
     Run {
+        /// The recipe's name, as `twyx recipe list` shows it.
         name: String,
         /// Open it in a new worktree on this branch.
         #[arg(long)]
@@ -33,6 +34,7 @@ pub enum RecipeCommand {
     },
     /// Show what a repository recipe runs, and trust it as it is now.
     Trust {
+        /// The recipe's name, as `twyx recipe list` shows it.
         name: String,
         /// Trust without asking.
         #[arg(long)]
