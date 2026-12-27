@@ -16,6 +16,23 @@ sidebar:
 - twyx forwards no ports and copies no files between machines.
 - The TUI has no file tree and no coloured syntax in the review. The desktop app has both.
 
+## What twyx leaves to other programs
+
+| What | What to do |
+|---|---|
+| Change the base branch | twyx has no setting. [Tell Git](/projects/worktrees/#the-base-branch). |
+| A draft pull request | `gh pr create --draft`, then press `w` in the [landing view](/review/landing/) |
+| Discard a change | `git restore`, or your editor |
+| Solve a merge conflict | your editor, or the [agent](/review/landing/#send-a-problem-to-the-agent) |
+| Start something at a set time | `cron` or `launchd` with [`twyx task new`](/agents/tasks/) |
+| Commands before a worktree goes away | run them before you press `x` |
+| Switch the account of an agent | [a rule file for each account](/agents/models-and-accounts/) |
+| Usage and cost of an agent | the agent's own command |
+| Search in old agent sessions | the agent's own list of sessions |
+| Update twyx | [the install command](/start/install/#update) |
+
+twyx also has no chat view, no completions for the shell, and no command that removes a project from the list.
+
 ## Numbers
 
 | What | Limit |

@@ -1,0 +1,15 @@
+#!/bin/sh
+# ask-agent PANE PROMPT: gives an agent a prompt, waits for its answer and prints it.
+pane=$1
+twyx pane send "$pane" --paste --text "$2" --key enter
+twyx pane wait "$pane" --state working --timeout 30 || exit 1
+while sleep 2; do
+  state=$(twyx pane list --json |
+    jq -r --argjson pane "$pane" '.[] | select(.pane == $pane) | .agent.state')
+  case $state in
+    Working) ;;
+    AwaitingPrompt) twyx pane read "$pane" --lines 40; exit 0 ;;
+    AwaitingApproval) echo "pane $pane asks for an approval" >&2; exit 2 ;;
+    *) echo "the agent in pane $pane is $state" >&2; exit 1 ;;
+  esac
+done

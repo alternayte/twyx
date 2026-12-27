@@ -16,6 +16,37 @@ sidebar:
 Ghostty, kitty, WezTerm, foot and recent versions of iTerm2 have the protocol. Some need a setting.
 Through tmux, it is not available.
 
+## `alt` keys type symbols on macOS
+
+macOS uses Option to type characters, such as `˙` for Option and `h`.
+Tell your terminal to send Option as Alt:
+
+| Terminal | Setting |
+|---|---|
+| Ghostty | `macos-option-as-alt = true` in its config |
+| kitty | `macos_option_as_alt yes` in `kitty.conf` |
+| iTerm2 | Settings, Profiles, Keys: set the left Option key to `Esc+` |
+| Terminal.app | Settings, Profiles, Keyboard: Use Option as Meta key |
+
+Then you cannot type characters with that Option key. Ghostty takes `left` or `right` in place of `true`, so the other key still types them.
+
+## A shell in a pane does not find my programs
+
+A pane runs your shell with its startup files, but not always the same files as another terminal.
+
+- On macOS, a pane is a login shell. `~/.zprofile` and `~/.zshrc` both run.
+- On Linux, a pane is not a login shell. `~/.profile` does not run. Put `PATH` in the file for interactive shells, such as `~/.bashrc`.
+- An agent of a task, a check and a recipe pane start without your shell. They have the `PATH` of the daemon. After you change `PATH`, open a new terminal, run `twyx daemon stop`, then `twyx`.
+
+If the wrong shell runs, set it in the config:
+
+```toml
+[terminal]
+shell = "/opt/homebrew/bin/fish"
+```
+
+This applies to new panes.
+
 ## My program needs `ctrl-g`
 
 Press it twice, or [change the prefix](/terminal/change-keys/#change-the-prefix).

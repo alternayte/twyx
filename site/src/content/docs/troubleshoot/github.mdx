@@ -1,0 +1,67 @@
+---
+title: "Problems with GitHub"
+description: "Messages from gh in a task, a review or a landing: what each one means, and the command that fixes it."
+sidebar:
+  order: 4
+  label: "GitHub"
+---
+twyx reads GitHub through [`gh`](https://cli.github.com), with your sign-in.
+A message that starts with `gh:` is from `gh` itself.
+
+First run these two in the repository:
+
+```sh
+gh auth status
+gh repo view
+```
+
+If `gh repo view` shows the right repository, `gh` works in your shell. The daemon can still differ: see [works in my shell](#gh-works-in-my-shell-but-not-in-twyx).
+
+## Messages
+
+| Message | Cause | What to do |
+|---|---|---|
+| `this needs the GitHub CLI` | the daemon finds no `gh` on its `PATH` | Install `gh`. If it is installed, [restart the daemon from a shell](#gh-works-in-my-shell-but-not-in-twyx). |
+| `To get started with GitHub CLI, please run: gh auth login` | `gh` has no sign-in on this machine | `gh auth login` |
+| `HTTP 401: Bad credentials` | an old or wrong token. A `GH_TOKEN` or `GITHUB_TOKEN` in the environment wins over your sign-in. | Remove the variable, then restart the daemon. If there is none, run `gh auth login`. |
+| `Could not resolve to a Repository` | the repository has another name, or your account cannot see it | Look at `git remote -v`, and at the account in `gh auth status`. `gh auth switch` changes the account. |
+| `Could not resolve to an issue or pull request with the number of` | this repository has no such number | In a fork, `gh` can use the parent. `gh repo set-default` chooses the repository. |
+| a message about SAML or SSO | your organization needs a sign-in for this token | Run `gh auth refresh`, and approve the organization in the browser. |
+| a message about a rate limit | too many requests with this account in an hour | Wait. `gh api rate_limit` shows when it ends. |
+| `gh gave no answer in` | the network or GitHub is slow | Try again. |
+
+## `gh` works in my shell, but not in twyx
+
+The daemon runs `gh`, and it has the environment from the time it started.
+A variable that you set later does not reach it.
+If a desktop launcher started the daemon, its `PATH` can also lack `gh`.
+
+Restart it from a shell where `gh` works:
+
+```sh
+twyx daemon stop
+twyx
+```
+
+The panes keep running.
+On Linux with systemd, the daemon keeps [a fixed list of variables](/reference/config/#what-a-pane-does-not-inherit), and a token is not on it. Use `gh auth login` there.
+
+## Another machine
+
+The daemon of each [machine](/remote/machines/) runs its own `gh`.
+Sign in on that machine too.
+
+## The list of issues is empty
+
+- twyx shows open issues and pull requests only.
+- The repository has no remote on GitHub. twyx works with GitHub only.
+
+## The state of CI is old
+
+twyx reads a watched pull request once a minute while CI runs, and each five minutes after that.
+It does not read a pull request that you do not watch. Press `w` in the [landing view](/review/landing/).
+
+## The merge does not work
+
+GitHub's rules decide: a review that is necessary, a check that is necessary, or a branch that is behind.
+The pane of the merge shows the message.

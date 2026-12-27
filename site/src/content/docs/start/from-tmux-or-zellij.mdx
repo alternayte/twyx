@@ -87,6 +87,9 @@ This set comes close:
 `alt-[` needs a terminal with the kitty keyboard protocol. In another terminal, choose another key.
 
 No program in a pane gets these keys after that.
+`ctrl-alt-h` and other keys with both modifiers clash with fewer programs.
+
+On macOS, the terminal must send Option as Alt. [How to set that](/troubleshoot/terminal/#alt-keys-type-symbols-on-macos)
 
 ## What works differently
 
@@ -96,6 +99,18 @@ No program in a pane gets these keys after that.
 - **A shell survives a reboot.** Its history is on disk, and it starts again in its last directory. No plugin is necessary.
 - **Closing asks first when a program runs.** `y` closes it.
 - **There are no plugins.** A key can [run a program](/terminal/change-keys/#run-a-program-with-a-key) in a new pane, and scripts use the [CLI](/automate/scripts/) or the [API](/automate/api/).
+
+## If your shell starts tmux by itself
+
+Some startup files start tmux in each new shell when `TMUX` is not set.
+A twyx pane does not have `TMUX`, so tmux starts in each pane, and twyx cannot see the agents in it.
+Add a test for `TWYX_SOCKET`, which each twyx pane has:
+
+```sh
+if [ -z "$TMUX" ] && [ -z "$TWYX_SOCKET" ]; then
+  exec tmux new-session -A -s main
+fi
+```
 
 ## Use both
 

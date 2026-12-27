@@ -35,6 +35,33 @@ created rate-limit at ~/src/harbor.worktrees/rate-limit: workspace 5
 
 To start an agent in the new worktree at the same time, [start a task](/agents/tasks/).
 
+## The base branch
+
+New branches start at the base branch, [review](/review/review/) compares with it, and [landing](/review/landing/) merges into it.
+twyx uses the first of these that exists:
+
+1. the default branch of `origin`, as your clone knows it
+2. the local branch `main`
+3. the local branch `master`
+
+`twyx review status` prints which one it is.
+
+twyx has no setting for it. If your team works on `develop`, tell Git:
+
+```sh
+git remote set-head origin develop
+```
+
+After that, new worktrees start at `origin/develop`, and review compares with it.
+To follow the default branch on the server again, run `git remote set-head origin --auto`.
+
+twyx does not run `git fetch`. To start from the newest commits, fetch first:
+
+```sh
+git fetch
+twyx worktree new rate-limit
+```
+
 ## Where it goes
 
 The new directory is beside the repository: `harbor.worktrees/rate-limit`.

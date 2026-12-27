@@ -1,0 +1,104 @@
+---
+title: "From Conductor or Orca"
+description: "Bring your worktrees, setup scripts, copied files and ports from another worktree tool to twyx."
+sidebar:
+  order: 6
+---
+
+import Shot from "../../../components/Shot.astro";
+
+Conductor and Orca give each task a Git worktree, and so does twyx.
+Your worktrees are plain Git, so nothing needs an export.
+
+## Open what you have
+
+1. Find the checkout that the other tool uses. Run this in one of its worktrees:
+
+   ```sh
+   git worktree list
+   ```
+
+   The first line is the main worktree.
+
+2. Open that directory:
+
+   ```sh
+   cd ~/src/harbor
+   twyx
+   ```
+
+3. Press `ctrl-g w`. The list has all worktrees of the repository, with the ones that the other tool made.
+
+<Shot name="adopt-worktrees" alt="Workspace mode lists the repository with three worktrees that another tool made" />
+
+Go to one and press `enter` to open its workspace.
+twyx does not move a worktree. New ones go [beside the repository](/projects/worktrees/#where-it-goes).
+
+Do not archive or delete a worktree in the other tool while you use it in twyx. That deletes the directory.
+
+## Move the setup
+
+| What | Conductor | Orca | twyx |
+|---|---|---|---|
+| Commands for a new worktree | `scripts.setup` in `conductor.json` | `scripts.setup` in `orca.yaml` | `setup` in [`.twyx/worktree.toml`](/projects/setup/#run-commands) |
+| Ignored files to copy | `.worktreeinclude` | `.worktreeinclude` | [`.worktreeinclude`](/projects/setup/#copy-ignored-files), the same file |
+| Directories to share | with the setup script | `worktree.sharedDirectories` in `orca.yaml` | `shared` in `.twyx/worktree.toml` |
+| A port for each worktree | `CONDUCTOR_PORT` | none | [`TWYX_PORT`](/projects/ports/), the first of ten |
+| Commands to start servers | the Run script | Quick Commands | a [recipe](/projects/recipes/), or [a key that runs a program](/terminal/change-keys/#run-a-program-with-a-key) |
+| Commands before the removal | `scripts.archive` | `scripts.archive` | none. Run them yourself before you press `x`. |
+
+For example, this `conductor.json`:
+
+```json
+{ "scripts": { "setup": "npm ci && npm run build:types", "run": "npm run dev -- --port $CONDUCTOR_PORT" } }
+```
+
+becomes this `.twyx/worktree.toml`:
+
+```toml
+setup = ["npm ci", "npm run build:types"]
+```
+
+and this `.twyx/recipes/dev.toml`:
+
+```toml
+name = "dev"
+
+[[tab]]
+name = "server"
+layout = "server"
+
+[panes.server]
+command = "npm run dev -- --port $TWYX_PORT"
+```
+
+Trust the recipe once with `twyx recipe trust dev`. After that, `twyx recipe run dev` opens it.
+
+### The path of the main worktree
+
+The other tools have a variable for it, such as `CONDUCTOR_ROOT_PATH`. In twyx, ask Git:
+
+```sh
+root=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+```
+
+twyx asks you to [trust](/projects/setup/#trust-it) the setup file before it runs a command from it.
+
+## The same things in twyx
+
+| In the other tool | In twyx |
+|---|---|
+| New workspace or worktree with an agent | [`ctrl-g w t`](/agents/tasks/) |
+| Diff viewer and comments to the agent | [`ctrl-g v`](/review/review/) |
+| Checks, pull request and merge | [`ctrl-g L`](/review/landing/) |
+| List of what needs you | [`ctrl-g i`](/agents/inbox/) |
+| Archive or delete | [`ctrl-g w`, then `x`](/projects/worktrees/#remove-it) |
+
+## What twyx does not have
+
+- A chat view. You use the agent's own screen in a pane.
+- Mobile apps. You can use a [phone over SSH](/remote/phone/).
+- Tasks from Linear, Jira or GitLab.
+
+[Compare twyx with other tools](/start/compare/) has the full list.
+The facts about Conductor and Orca come from [the documentation of Conductor](https://www.conductor.build/docs) and [of Orca](https://orca.dev/docs) in December 2026.

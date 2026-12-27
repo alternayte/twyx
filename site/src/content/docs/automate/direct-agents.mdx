@@ -1,0 +1,79 @@
+---
+title: "Let one agent direct another"
+description: "A complete script that gives an agent a prompt, waits for its answer, and stops when it needs an approval."
+clients: "shell"
+sidebar:
+  order: 4
+  label: "One agent directs another"
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+An agent in a pane can run `twyx` commands, as you can.
+So it can open a second agent, give it a question, and read the answer.
+You see both in their panes, and you can type into each one.
+
+## The script
+
+Put this in a file named `ask-agent` in a directory on your `PATH`, and make it executable.
+It needs [`jq`](https://jqlang.org).
+
+```sh
+#!/bin/sh
+# ask-agent PANE PROMPT: gives an agent a prompt, waits for its answer and prints it.
+pane=$1
+twyx pane send "$pane" --paste --text "$2" --key enter
+twyx pane wait "$pane" --state working --timeout 30 || exit 1
+while sleep 2; do
+  state=$(twyx pane list --json |
+    jq -r --argjson pane "$pane" '.[] | select(.pane == $pane) | .agent.state')
+  case $state in
+    Working) ;;
+    AwaitingPrompt) twyx pane read "$pane" --lines 40; exit 0 ;;
+    AwaitingApproval) echo "pane $pane asks for an approval" >&2; exit 2 ;;
+    *) echo "the agent in pane $pane is $state" >&2; exit 1 ;;
+  esac
+done
+```
+
+- It waits for `working` first. Without that, it reads the state from before the prompt.
+- It exits with `0` after an answer, with `2` when the agent needs an approval, and with `1` for all else.
+- It never approves something. You do that in the pane.
+
+## Use it
+
+```sh
+pane=$(twyx pane new --json -- codex | jq .pane)
+twyx pane wait "$pane" --state awaiting-prompt --timeout 60
+ask-agent "$pane" "Which tests in this repository are slow, and why?"
+twyx pane kill "$pane"
+```
+
+<Shot name="direct-agents" alt="The left pane runs ask-agent and prints the answer; the right pane shows the second agent, which gave it" />
+
+The picture shows a stand-in for the agent. A real agent prints more.
+
+## Tell your agent about it
+
+Put a few lines in the `AGENTS.md` or `CLAUDE.md` of the repository:
+
+```text
+To ask a second agent, open it with `twyx pane new --json -- codex` and use
+`ask-agent <pane> "<question>"`. If it exits with 2, stop and tell me.
+Close the pane when you have the answer.
+```
+
+The [twyx skill](/automate/skills/) teaches an agent all the other commands.
+
+## When not to use it
+
+| You want | Use |
+|---|---|
+| A second look at your changes | [a review by an agent](/review/agent-review/). Its findings land on the lines. |
+| The same task from several agents | [`twyx task new --agent claude --agent codex`](/agents/tasks/#several-agents-one-prompt) |
+| Many steps with a fresh session each | [a loop](/agents/loops/) |
+
+<Aside type="caution" title="Two agents in one worktree">
+Two agents that write in the same worktree overwrite each other. Let the second one only read, or give it [its own worktree](/projects/worktrees/).
+</Aside>

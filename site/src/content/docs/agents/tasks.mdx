@@ -55,6 +55,20 @@ twyx task new --pr 57 --agent codex
 The new worktree has the branch of the pull request, from a fork too.
 twyx watches its CI state. [Landing](/review/landing/)
 
+## From another branch
+
+A task starts at the [base branch](/projects/worktrees/#the-base-branch).
+To build on work that is not merged yet, name its branch:
+
+```sh
+twyx task new --name rate-limit-ui --from rate-limit --agent claude --prompt "Show the limit in the form."
+```
+
+In the form, type the branch in the `from` field.
+
+- `--from` also takes a commit, a tag or a remote branch. It does not go together with `--pr`.
+- Review still compares with the base branch, so it also shows the commits of `rate-limit` until that branch lands.
+
 ## Several agents, one prompt
 
 ```sh
@@ -68,6 +82,10 @@ Each agent gets its own branch and worktree.
 ## Without an agent
 
 `--agent shell` gives you the worktree and a shell.
+
+## With another model or account
+
+`--agent` takes the name of a rule file. [Use another model, option or account](/agents/models-and-accounts/)
 
 ## As a loop
 

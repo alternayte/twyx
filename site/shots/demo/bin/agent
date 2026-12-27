@@ -18,6 +18,17 @@ wait_here() { while IFS= read -r typed; do answer "$typed"; done; exit 0; }
 ready() { say "${1:-done}"; printf '\n\033[90m›\033[0m '; }
 answer() {
   say working
+  case "$1" in
+  *slow*)
+    printf '\n'
+    tool Bash "node --test --test-reporter=tap"
+    sleep 3
+    printf '\n'
+    line "None is slow. The slowest is \"refuses a wrong"
+    line "password\", with 3 ms: it hashes the password."
+    ready done
+    return ;;
+  esac
   printf '\n'
   tool Read package.json
   line "The tests need a clock that they can set."

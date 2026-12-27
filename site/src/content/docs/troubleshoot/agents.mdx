@@ -10,6 +10,7 @@ sidebar:
 `twyx pane list` shows if a pane has an agent session.
 
 - twyx finds an agent by the name of its process. A wrapper with another name hides it.
+- tmux in the pane hides it. [If your shell starts tmux by itself](/start/from-tmux-or-zellij/#if-your-shell-starts-tmux-by-itself)
 - For an agent that twyx does not know, [add a rule file](/agents/custom-agent/).
 
 ## The state is wrong
@@ -40,9 +41,8 @@ Run `twyx worktree setup <branch>`.
 
 ## Issues and pull requests do not show
 
-twyx uses `gh`.
-Run `gh auth status` in the repository.
-twyx works with GitHub only.
+twyx uses `gh`, and works with GitHub only.
+[Problems with GitHub](/troubleshoot/github/) has each message and its fix.
 
 ## My notes went to the clipboard, not to the agent
 

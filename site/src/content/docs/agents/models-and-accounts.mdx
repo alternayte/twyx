@@ -1,0 +1,99 @@
+---
+title: "Use another model, option or account"
+description: "Start an agent with your own flags each time, and keep a work account beside a private one."
+clients: "TUI and desktop"
+sidebar:
+  order: 9
+  label: "Models and accounts"
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+twyx starts each agent with its plain command, such as `claude`.
+A [rule file](/reference/agent-rules/) changes that command.
+Then each task, loop and agent pane uses it.
+
+For one session, you need no file. Type the command in a pane, such as `claude --model opus`. twyx sees the agent in the same way.
+
+## Always use the same options
+
+Put a file with the name of the agent in `~/.config/twyx/agents/`.
+It replaces the built-in kind, so it must be complete.
+
+This is `~/.config/twyx/agents/codex.toml`. It starts Codex with a model each time. Put the name of the model in place of `your-model`:
+
+```toml
+title = "Codex"
+processes = ["codex"]
+command = ["codex", "--model", "your-model"]
+launch_with_prompt = ["codex", "--model", "your-model", "{prompt}"]
+resume = ["codex", "resume", "{session}"]
+headless = ["codex", "exec", "--model", "your-model", "{prompt}"]
+integration = "codex"
+reports_state = true
+```
+
+1. Copy the [built-in file](https://github.com/alternayte/twyx/tree/main/crates/twyx-core/agents) of the agent, so that you keep its `[[screen]]` rules.
+2. Add your options to each command: `command`, `launch_with_prompt`, `resume` and `headless`.
+3. Save the file. The next agent that twyx starts uses it. An agent that runs keeps its options.
+
+If the agent has a config file of its own for the model, that is simpler. twyx does not change it.
+
+## A second account
+
+Most agents keep their sign-in in a directory, and a variable moves that directory.
+
+| Agent | Variable |
+|---|---|
+| Claude Code | `CLAUDE_CONFIG_DIR` |
+| Codex | `CODEX_HOME` |
+| Pi | `PI_CODING_AGENT_DIR` |
+
+A rule file has no field for variables. Use `env` as the program.
+This is `~/.config/twyx/agents/claude-work.toml`:
+
+```toml
+title = "Claude Code, work"
+processes = ["claude"]
+command = ["env", "CLAUDE_CONFIG_DIR=/Users/sam/.claude-work", "claude"]
+launch_with_prompt = ["env", "CLAUDE_CONFIG_DIR=/Users/sam/.claude-work", "claude", "{prompt}"]
+headless = ["env", "CLAUDE_CONFIG_DIR=/Users/sam/.claude-work", "claude", "-p", "{prompt}"]
+integration = "claude-code"
+reports_state = true
+```
+
+Write the whole path. No shell reads these commands, so `~` and `$HOME` stay as they are.
+
+1. Sign in once, in a pane:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=~/.claude-work claude
+   ```
+
+2. Connect the [integration](/agents/integrations/) for that directory too:
+
+   ```sh
+   CLAUDE_CONFIG_DIR=~/.claude-work twyx integration install claude
+   ```
+
+3. Start a task with that account:
+
+   ```sh
+   twyx task new --name invoice --agent claude-work --prompt "Add a due date to the invoice."
+   ```
+
+<Aside type="caution" title="Resume a second account by hand">
+twyx knows an agent by the name of its process. Both accounts run `claude`, so both show as `claude`, and twyx resumes a session with the first account. After a restart of the computer, start the second account yourself: `CLAUDE_CONFIG_DIR=~/.claude-work claude --resume`.
+</Aside>
+
+## An account for one project
+
+If all work in a project uses the second account, set the variable in the shell for that directory, for example with [direnv](https://direnv.net).
+This works for an agent that you type in a shell pane.
+A task starts its agent without a shell, so use the rule file there.
+
+## A model on your own computer
+
+twyx does not talk to models. An agent that can use a local model does so in twyx too.
+Set it up in the agent's own config, and start it in a pane.
+If twyx does not know the agent, [add it](/agents/custom-agent/).

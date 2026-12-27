@@ -496,4 +496,29 @@ const parallel: Scene = async (stage) => {
   await stage.keys("Escape");
 };
 
-export const SCENES: Record<string, Scene> = { quick, firstTask, parallel, workspace, desktop, basics, scroll, spaces, inbox, task, review, checks, landing, loop, recipe, machines, phone, files, first };
+/** A script in one pane that asks the agent in the other. */
+const direct: Scene = async (stage) => {
+  await plain(stage, 118, 18);
+  await stage.keys("text:pane=$(twyx pane new --json -- codex | jq .pane)", "Enter");
+  await stage.see(/codex, a sample agent/);
+  await Bun.sleep(1500);
+  await stage.keys("C-g", "h", 'text:ask-agent $pane "Which tests are slow?"', "Enter");
+  await stage.see(/sent to pane[\s\S]*hashes the password[\s\S]*hashes the password|hashes the password.*hashes the password/, 25);
+  await stage.shot("direct-agents");
+};
+
+/** Worktrees that another tool made, in the list of workspaces. */
+const adopt: Scene = async (stage) => {
+  const harbor = stage.project("harbor");
+  for (const name of ["lisbon", "osaka", "quito"]) stage.run(["git", "worktree", "add", "-q", "-b", `sam/${name}`, join(stage.home, "conductor/workspaces/harbor", name)], harbor);
+  stage.twyxIn(harbor, "check", "trust", "--yes");
+  stage.open(104, 18, harbor);
+  await stage.see(/harbor ❯/);
+  await stage.keys("C-g", "w");
+  await stage.see(/osaka/);
+  await stage.keys("j", "j");
+  await stage.shot("adopt-worktrees");
+  await stage.keys("Escape");
+};
+
+export const SCENES: Record<string, Scene> = { direct, adopt, quick, firstTask, parallel, workspace, desktop, basics, scroll, spaces, inbox, task, review, checks, landing, loop, recipe, machines, phone, files, first };

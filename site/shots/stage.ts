@@ -51,7 +51,7 @@ export class Stage {
     const twyx = process.env.TWYX_BINARY ?? Bun.which("twyx");
     if (!twyx) throw new Error("twyx is not on PATH; set TWYX_BINARY");
     symlinkSync(twyx, join(this.root, "bin/twyx"));
-    for (const tool of ["nvim", "node", "npm", "git"]) {
+    for (const tool of ["nvim", "node", "npm", "git", "jq"]) {
       const at = Bun.which(tool);
       if (!at) throw new Error(`${tool} is not on PATH`);
       symlinkSync(at, join(this.root, "bin", tool));
