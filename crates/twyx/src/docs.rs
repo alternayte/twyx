@@ -62,6 +62,28 @@ fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
 }
 
+/// Help text with each `--option` as code, so that the page does not turn
+/// its two dashes into one long dash.
+fn options_as_code(text: &str) -> String {
+    let mut code = false;
+    text.split(' ')
+        .map(|word| {
+            let quoted = code || word.starts_with('`');
+            if word.matches('`').count() % 2 == 1 {
+                code = !code;
+            }
+            let end = word
+                .rfind(|ch: char| ch.is_ascii_alphanumeric())
+                .map_or(0, |at| at + 1);
+            if quoted || !word.starts_with("--") || end == 0 {
+                return word.to_owned();
+            }
+            format!("`{}`{}", &word[..end], &word[end..])
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn describe(command: &clap::Command, path: &str, out: &mut String) {
     let level = if path.matches(' ').count() < 2 {
         "##"
@@ -70,7 +92,10 @@ fn describe(command: &clap::Command, path: &str, out: &mut String) {
     };
     out.push_str(&format!("{level} {path}\n\n"));
     let about = command.get_about().map(ToString::to_string);
-    out.push_str(&format!("{}.\n\n", about.unwrap_or_default()));
+    out.push_str(&format!(
+        "{}.\n\n",
+        options_as_code(&about.unwrap_or_default())
+    ));
     let commands: Vec<&clap::Command> = command
         .get_subcommands()
         .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
@@ -103,7 +128,7 @@ fn describe(command: &clap::Command, path: &str, out: &mut String) {
                 name = format!("{name} {value}");
             }
             let mut meaning = match arg.get_help().map(ToString::to_string) {
-                Some(help) => format!("{help}."),
+                Some(help) => format!("{}.", options_as_code(&help)),
                 None if arg.get_id() == "json" => "Print the result as JSON.".to_owned(),
                 None => String::new(),
             };
@@ -143,6 +168,10 @@ fn cli_reference() -> String {
          workspace, elsewhere the one you used last.\n\
          - Each command that needs the daemon starts it when none runs.\n\
          - `-h` and `--help` work on each command.\n\
+         - A command exits with `0` when it worked, with `1` when it failed, and with `2` for a \
+         wrong option. The reason is on the standard error output.\n\
+         - `--json` prints the result of the API method behind the command. [The JSON API]\
+         (/automate/api/#methods) lists the fields of each one.\n\
          - `twyx --version` prints the version.\n\
          - `twyx --nested` attaches even in a twyx pane.\n\n",
     );

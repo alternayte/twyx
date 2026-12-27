@@ -50,7 +50,12 @@ Do not archive or delete a worktree in the other tool while you use it in twyx. 
 For example, this `conductor.json`:
 
 ```json
-{ "scripts": { "setup": "npm ci && npm run build:types", "run": "npm run dev -- --port $CONDUCTOR_PORT" } }
+{
+  "scripts": {
+    "setup": "npm ci && npm run build:types",
+    "run": "npm run dev -- --port $CONDUCTOR_PORT"
+  }
+}
 ```
 
 becomes this `.twyx/worktree.toml`:

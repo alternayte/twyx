@@ -210,7 +210,7 @@ A bell or a notification from a pane you cannot see marks the pane with `♪` un
 
 | Key | Type | Default | What it does |
 |---|---|---|---|
-| `audible` | boolean | `true` | the bell of a pane rings, in your terminal or with the system bell in the desktop app |
+| `audible` | boolean | `true` | the bell of a pane makes a sound, in your terminal or with the system bell in the desktop app |
 
 With `false`, a bell still marks the pane.
 

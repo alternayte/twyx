@@ -11,6 +11,8 @@ This page comes from the definitions behind `twyx --help`. A test compares the t
 - `twyx` with no command attaches this terminal. In a Git repository it shows its workspace, elsewhere the one you used last.
 - Each command that needs the daemon starts it when none runs.
 - `-h` and `--help` work on each command.
+- A command exits with `0` when it worked, with `1` when it failed, and with `2` for a wrong option. The reason is on the standard error output.
+- `--json` prints the result of the API method behind the command. [The JSON API](/automate/api/#methods) lists the fields of each one.
 - `twyx --version` prints the version.
 - `twyx --nested` attaches even in a twyx pane.
 
@@ -341,7 +343,7 @@ twyx worktree new [OPTIONS] <BRANCH>
 
 | Argument | Meaning |
 |---|---|
-| `<BRANCH>` | The branch: checked out when it exists, else made from --from. |
+| `<BRANCH>` | The branch: checked out when it exists, else made from `--from`. |
 | `--from <FROM>` | Where a new branch starts; the base branch when left out. |
 | `--project <PROJECT>` | A project name or id; the project of the current directory when left out. |
 | `--recipe <RECIPE>` | A recipe to open in the new worktree's workspace. |
@@ -644,14 +646,14 @@ twyx task new [OPTIONS]
 |---|---|
 | `--name <NAME>` | The task name; the branch is its slug. Made from the prompt when left out. |
 | `--from <START>` | The start ref: a branch, a commit or a remote branch. The base branch when left out. |
-| `--issue <ISSUE>` | Start from a GitHub issue, by number or URL: it names the branch, its text follows --prompt, and the task's pull request closes it. |
+| `--issue <ISSUE>` | Start from a GitHub issue, by number or URL: it names the branch, its text follows `--prompt`, and the task's pull request closes it. |
 | `--pr <PR>` | Start from a pull request, by number or URL: the worktree has its branch, and twyx watches it. |
 | `--agent <AGENTS>` | The agent kind, or `shell`. Give it once per worktree to run different agents; the last one fills the rest of `--count`. |
 | `--count <COUNT>` | How many worktrees, each with the same prompt. Default: `1`. |
-| `--prompt <PROMPT>` | The first message for the agent; with --loop, what each step does. |
+| `--prompt <PROMPT>` | The first message for the agent; with `--loop`, what each step does. |
 | `--loop` | Run each agent as a loop with the prompt, after setup. |
-| `--cap <CAP>` | With --loop: the most steps each loop runs before it waits for you. |
-| `--check <CHECKS>` | With --loop: a check that must pass before a loop acts on a step's report. Repeat it for more checks. |
+| `--cap <CAP>` | With `--loop`: the most steps each loop runs before it waits for you. |
+| `--check <CHECKS>` | With `--loop`: a check that must pass before a loop acts on a step's report. Repeat it for more checks. |
 | `--json` | Print the result as JSON. |
 
 ## twyx loop

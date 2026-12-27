@@ -82,6 +82,16 @@ const prompt = encodeURIComponent(`Read ${mdURL} and answer my questions about i
 
 <script>
   import "../lib/mermaid";
+
+  // A page that opens from a link or a search can be far down in the sidebar.
+  const current = document.querySelector<HTMLElement>('#starlight__sidebar a[aria-current="page"]');
+  const sidebar = document.getElementById("starlight__sidebar");
+  if (current && sidebar && matchMedia("(min-width: 50em)").matches) {
+    current.closest("details")?.setAttribute("open", "");
+    const at = current.getBoundingClientRect();
+    const frame = sidebar.getBoundingClientRect();
+    if (at.top < frame.top || at.bottom > frame.bottom) sidebar.scrollTop += at.top - frame.top - frame.height / 3;
+  }
   for (const button of document.querySelectorAll<HTMLButtonElement>("[data-copy-md]")) {
     button.addEventListener("click", async () => {
       const label = button.closest("details")?.querySelector(".label");
