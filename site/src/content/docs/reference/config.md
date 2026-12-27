@@ -90,7 +90,7 @@ The TUI draws its chrome on your terminal's own background and text colours. It 
 | Key | Type | Default | What it does |
 |---|---|---|---|
 | `variant` | `"auto"`, `"light"` or `"dark"` | `"auto"` | light or dark colours. With `"auto"`, the TUI reads the background of your terminal, and the desktop app follows the system. |
-| `accent` | colour, `"#rrggbb"` | the blue of the variant | the colour of the focus, the selection and the links |
+| `accent` | colour, `"#rrggbb"` | the blue of the variant | the colour of the focused frame, the selection, the mode and the text that a search matches |
 
 The variant sets the accent and the colours of agent states. `auto` asks the terminal for its background colour. A terminal that does not answer gets `dark`.
 
