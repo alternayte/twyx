@@ -1,0 +1,55 @@
+---
+title: "The prefix and the modes"
+description: "How one key opens every command, how modes stay open, and how to find a key you do not know."
+keys: "ctrl-g"
+clients: "TUI and desktop"
+sidebar:
+  order: 3
+---
+
+import Shot from "../../../components/Shot.astro";
+
+twyx takes one key from your programs: the prefix, `ctrl-g`.
+Everything else goes to the pane.
+
+## One command
+
+Press `ctrl-g`, then a key.
+This is command mode. It lasts for one key.
+
+<Shot name="command-mode" alt="Command mode: the bottom row lists the keys that can follow the prefix" />
+
+For example, `ctrl-g z` zooms, and `ctrl-g i` opens the inbox.
+
+## A mode that stays open
+
+Some keys open a mode: `p` pane, `t` tab, `r` resize, `m` move, `f` floating, `c` copy, `w` workspace.
+A mode stays open while you move or resize.
+So `ctrl-g r l l l` makes the pane wider three times.
+
+- `esc` leaves the mode.
+- A key that makes, closes or names something also leaves it. What you type next goes to the new pane.
+- The bottom of the screen lists the keys of the mode, the way out first. In a narrow terminal, some do not fit.
+
+## Find a key
+
+`ctrl-g ?` shows every key, by mode, with your own changes.
+
+<Shot name="key-sheet" alt="The key sheet lists all keys in columns, grouped by mode" />
+
+`ctrl-g :` opens the palette.
+Type a part of a name to find a command, a tab, a pane, an agent or a workspace.
+The palette shows the key of each command.
+
+<Shot name="palette" alt="The palette with a typed query and a list of commands, each with its key on the right" />
+
+## Send the prefix to a program
+
+Press `ctrl-g` twice.
+The program in the pane gets one `ctrl-g`.
+
+If a program needs `ctrl-g` often, [change the prefix](/terminal/change-keys/#change-the-prefix).
+
+## All keys
+
+[The key reference](/reference/keys/) lists each default key.

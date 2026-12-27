@@ -1,0 +1,61 @@
+---
+title: "Environment variables"
+description: "The variables twyx sets in a pane, the ones it reads, and the ones a pane does not inherit."
+sidebar:
+  order: 4
+---
+## In each pane
+
+| Variable | Value |
+|---|---|
+| `TWYX_PANE_ID` | the ID of the pane |
+| `TWYX_SOCKET` | the socket of the daemon |
+| `TWYX_PORT` | the first of the ten [ports](/projects/ports/) of the worktree. A pane outside a worktree has none. |
+| `TWYX_LOOP` | set in a step of a [loop](/agents/loops/) |
+| `TERM` | `xterm-256color` |
+| `COLORTERM` | `truecolor` |
+| `TERM_PROGRAM` | `twyx` |
+| `TERM_PROGRAM_VERSION` | the version of twyx |
+
+Setup commands and checks get `TWYX_PORT` too.
+
+A script can find out that it runs in twyx:
+
+```sh
+if [ -n "$TWYX_SOCKET" ]; then
+  twyx pane new -- npm run dev
+fi
+```
+
+## In the command for notifications
+
+| Variable | Value |
+|---|---|
+| `TWYX_ITEM_KIND` | the kind of the inbox item |
+| `TWYX_ITEM_PROJECT` | the project, or the workspace |
+| `TWYX_ITEM_WORKTREE` | the worktree |
+| `TWYX_ITEM_AGENT` | the agent |
+| `TWYX_ITEM_MESSAGE` | the message. It is text from the pane. |
+
+[Notifications](/agents/notifications/#while-you-are-away) has an example.
+
+## That twyx reads
+
+| Variable | Use |
+|---|---|
+| `XDG_CONFIG_HOME` | the directory of the config: `$XDG_CONFIG_HOME/twyx` |
+| `XDG_STATE_HOME` | the directory of the data: `$XDG_STATE_HOME/twyx` |
+| `XDG_RUNTIME_DIR` | the directory of the sockets: `$XDG_RUNTIME_DIR/twyx` |
+| `SHELL` | the shell of a pane, unless `[terminal] shell` names one |
+| `SSH_CONNECTION`, `SSH_TTY` | twyx runs over SSH, so it copies a URL and does not open it |
+| `WAYLAND_DISPLAY`, `DISPLAY` | which clipboard tool to use on Linux |
+
+| `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR` | where the config of the agent is, for the [integrations](/agents/integrations/) |
+
+The install script reads `TWYX_INSTALL_DIR` and `TWYX_VERSION`. [Install](/start/install/#install-a-release)
+
+## What a pane does not inherit
+
+A pane gets the environment of the daemon, without the variables that name another terminal, multiplexer or agent, such as `TMUX`, `TERM_SESSION_ID` and `CLAUDECODE`.
+On Linux with systemd, the daemon keeps a fixed list.
+[The config reference](/reference/config/#a-panes-environment) has both lists.

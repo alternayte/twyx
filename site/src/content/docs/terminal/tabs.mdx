@@ -1,0 +1,44 @@
+---
+title: "Tabs"
+description: "Open, name, order and find the tabs of a workspace."
+keys: "ctrl-g t"
+clients: "TUI and desktop"
+sidebar:
+  order: 2
+---
+Each workspace has its own tabs.
+The tab bar is the top row.
+
+| Keys | What they do |
+|---|---|
+| `ctrl-g t n` | open a tab |
+| `ctrl-g t r` | rename the tab |
+| `ctrl-g t x` | close the tab |
+| `ctrl-g 1` to `ctrl-g 9` | go to a tab by its number |
+| `ctrl-g tab` | go to the tab you were in before |
+| `ctrl-g t h`, `ctrl-g t l` | go to the previous or the next tab |
+| `ctrl-g t H`, `ctrl-g t L` | move the tab left or right |
+
+With the mouse:
+
+- Click a tab to show it.
+- Turn the wheel over the tab bar to go through the tabs.
+- Drag a tab to move it.
+- When the tabs do not fit, the bar shows a number such as `+3` at its end. Click it to go to the nearest hidden tab.
+
+## Marks on a tab
+
+| Mark | Meaning |
+|---|---|
+| `●` `!` `✓` `○` `✗` | the most urgent [agent state](/learn/agent-states/) in the tab |
+| `Z` | a pane is zoomed |
+| `♪` | a program rang the bell, and you did not look yet |
+
+## From a shell
+
+```sh
+twyx tab list
+twyx tab select 3
+```
+
+`twyx tab select` takes the ID that `twyx tab list` prints.

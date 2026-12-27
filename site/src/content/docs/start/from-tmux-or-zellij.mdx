@@ -1,0 +1,111 @@
+---
+title: "From tmux or Zellij"
+description: "How the ideas and the keys of tmux and Zellij map to twyx, and what works differently."
+sidebar:
+  order: 5
+---
+
+import Shot from "../../../components/Shot.astro";
+
+twyx keeps panes alive after you detach, as tmux and Zellij do.
+Its modes work like Zellij's.
+The largest difference is what groups your tabs: a Git worktree, not a session you name.
+
+<Shot name="splits" alt="Three panes in one tab: a shell, Neovim with a source file, and a dev server" />
+
+## The same ideas
+
+| tmux | Zellij | twyx |
+|---|---|---|
+| server | server | daemon, with one holder process for each pane |
+| session | session | workspace: the tabs of one worktree or one directory |
+| window | tab | tab |
+| pane | pane | pane |
+| prefix `ctrl-b` | modes, or `ctrl-g` to unlock | prefix `ctrl-g`, then a key or a mode |
+| copy mode `prefix [` | scroll and search modes | the wheel, or copy mode `ctrl-g c` |
+| `tmux attach -t api` | `zellij attach api` | `twyx attach api` |
+| `tmux ls` | `zellij ls` | `twyx ls` |
+| layout strings, tmuxinator | KDL layouts | [recipes](/projects/recipes/) in TOML |
+| `send-keys`, `capture-pane` | `zellij action` | `twyx pane send`, `twyx pane read`, `twyx pane wait` |
+
+## The same keys
+
+| What | tmux | twyx |
+|---|---|---|
+| Split side by side | `prefix %` | `ctrl-g n` |
+| Split one above the other | `prefix "` | `ctrl-g p d` |
+| Move | `prefix` and an arrow | `ctrl-g` and an arrow, or `h` `j` `k` `l` |
+| Zoom | `prefix z` | `ctrl-g z` |
+| Floating pane: open, hide or show all | `display-popup` | `ctrl-g f n`, `ctrl-g f f` |
+| Close the pane | `prefix x` | `ctrl-g x` |
+| New window or tab | `prefix c` | `ctrl-g t n` |
+| Go to tab 3 | `prefix 3` | `ctrl-g 3` |
+| Last pane, last tab | `prefix ;`, `prefix l` | `ctrl-g ;`, `ctrl-g tab` |
+| Rename the tab | `prefix ,` | `ctrl-g t r` |
+| Copy mode | `prefix [` | `ctrl-g c` |
+| Choose a session | `prefix s` | `ctrl-g s` |
+| Detach | `prefix d` | `ctrl-g d` |
+
+## Make it feel like tmux
+
+Put this in `~/.config/twyx/config.toml`.
+It takes effect when you save it.
+
+```toml
+[keys]
+prefix = "ctrl-b"
+
+[keys.command]
+"%" = "split-right"
+'"' = "split-down"
+"," = "rename-tab"
+c = "new-tab"
+"[" = "mode-copy"
+```
+
+`c` opened copy mode before this change, and `[` opens it now.
+
+## Make it feel like Zellij
+
+Zellij has `alt` keys that work without a mode.
+twyx has none by default, because shells and Neovim use the same keys.
+This set comes close:
+
+```toml
+[keys.normal]
+"alt-h" = "focus-left"
+"alt-j" = "focus-down"
+"alt-k" = "focus-up"
+"alt-l" = "focus-right"
+"alt-n" = "split-right"
+"alt-f" = "toggle-floating"
+"alt-z" = "toggle-zoom"
+"alt-[" = "previous-tab"
+"alt-]" = "next-tab"
+```
+
+`alt-[` needs a terminal with the kitty keyboard protocol. In another terminal, choose another key.
+
+No program in a pane gets these keys after that.
+
+## What works differently
+
+- **You do not name sessions.** Run `twyx` in a repository, and you are in its workspace. Use `ctrl-g s` to go to another one.
+- **The wheel scrolls without a mode.** The pane's frame shows how far back you are, and a key you type goes back to the bottom. [Copy and search](/terminal/copy-and-search/)
+- **Each client has its own scroll position.** Two terminals on one pane do not move each other.
+- **A shell survives a reboot.** Its history is on disk, and it starts again in its last directory. No plugin is necessary.
+- **Closing asks first when a program runs.** `y` closes it.
+- **There are no plugins.** A key can [run a program](/terminal/change-keys/#run-a-program-with-a-key) in a new pane, and scripts use the [CLI](/automate/scripts/) or the [API](/automate/api/).
+
+## Use both
+
+You can run twyx inside tmux, and tmux inside twyx.
+Inside tmux, set these two options. The first one is for copying, the second one for notifications:
+
+```sh
+tmux set -g set-clipboard on
+tmux set -g allow-passthrough on
+```
+
+Many keys arrive in a simpler form through tmux.
+For example, a program in a pane cannot tell `ctrl-i` from `tab` there.

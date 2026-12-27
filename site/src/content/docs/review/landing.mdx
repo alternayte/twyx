@@ -1,0 +1,116 @@
+---
+title: "Land a branch"
+description: "See what stands between a branch and its base, let an agent fix it, and merge with or without a pull request."
+keys: "ctrl-g L"
+clients: "TUI and desktop"
+since: "0.5.0"
+sidebar:
+  order: 5
+  label: "Landing"
+---
+
+import Shot from "../../../components/Shot.astro";
+
+Landing gets the branch of a worktree into its base branch. After that, you remove the worktree.
+`ctrl-g L` shows what is still open.
+
+<Shot
+  name="landing-open"
+  eager
+  alt="The landing view lists uncommitted changes, unreviewed hunks, checks and conflicts for a branch"
+/>
+
+## What it looks at
+
+- changes that are not committed
+- hunks that you did not review
+- the [checks](/review/checks/) with `land = true`
+- conflicts with the base
+- for a pull request that you watch: its CI, reviews and open comments
+
+The sidebar shows the state as a word: `ci running`, `ci failed`, `conflict`, `changes asked`, `ready` or `merged`.
+
+## Merge
+
+Press `m`.
+twyx lists what is not in order, and asks you.
+Only you merge: twyx has no command and no API method for it.
+
+You can merge with hunks that you did not review.
+Without a pull request, twyx does not merge with one of these:
+
+- changes that are not committed
+- a conflict
+- a base that is behind its remote
+- a check with `land = true` that fails, or that you do not trust
+
+<Shot name="landing-merge" alt="The merge dialog says what the merge does, that everything is in order, and asks to confirm" />
+
+### Without a pull request
+
+1. twyx merges the base into the branch. A conflict stops here, and the base does not move.
+2. It runs the checks with `land = true` on the merged files. A failure stops here too.
+3. It moves the base to exactly these files.
+4. It offers to push the base, if there is a remote.
+
+So the base only gets files that your checks passed on.
+If no check has `land = true`, nothing tests the result. The dialog says so before you confirm.
+This needs no GitHub and no remote.
+One branch of a project lands at a time.
+
+### With a pull request
+
+`gh pr merge` runs in a pane, and the rules of GitHub decide.
+It merges the commit that you saw.
+If somebody pushed after that, the merge stops.
+
+### One commit or many
+
+The merge makes one commit. You can choose another way:
+
+```toml
+[landing]
+method = "merge"
+```
+
+The values are `squash`, `merge` and `rebase`.
+
+## Watch a pull request
+
+twyx watches a pull request that you open from twyx.
+For another one, press `w`.
+
+<Shot name="landing-ci" alt="The landing view of a watched pull request with a failed CI job" />
+
+It asks GitHub once a minute while CI runs, and each five minutes after that.
+It stops when the pull request is merged or closed.
+
+## Send a problem to the agent
+
+| Key | What goes into the agent's prompt |
+|---|---|
+| `f` | the failed CI jobs with their links, a failed check with its last lines, or the files in conflict |
+| `c` | all open review comments |
+| `enter` | the comment under the cursor |
+
+With `c` and `enter`, you see the text first. `f` pastes it at once when the worktree has one agent.
+twyx never presses `enter` in the agent's pane.
+Read the text there, then send it: anyone can comment on a public pull request.
+
+## Let an agent fix it
+
+`u` starts a [loop](/agents/loops/) that works until the branch is ready.
+It fixes failed CI jobs, failed checks with `land = true`, and conflicts. It does not answer review comments.
+You set the most steps it can take.
+
+- Each failure starts a fresh step.
+- With a watched pull request, twyx pushes the branch after a step whose checks pass. It never forces a push.
+- While CI runs, the loop waits as `waiting for ci`.
+- When the branch is ready, the loop ends and the inbox tells you. You merge.
+
+## After the merge
+
+Press `x`. Then `d` removes the worktree and its branch, and `y` keeps the branch.
+twyx knows that a squashed branch is merged, so it does not list its commits as lost.
+
+<Shot name="landing-merged" alt="The landing view of a merged branch: it names the commit on main and offers to remove the worktree" />

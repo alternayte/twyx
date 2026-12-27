@@ -1,0 +1,79 @@
+---
+title: "Worktrees"
+description: "Give each branch its own directory, tabs and ports, and remove it without losing work."
+keys: "ctrl-g w n"
+clients: "TUI and desktop"
+sidebar:
+  order: 2
+---
+
+import Shot from "../../../components/Shot.astro";
+
+A Git worktree is a second directory of the same repository, with another branch checked out.
+Two agents in two worktrees cannot change each other's files.
+In twyx, each worktree also has its own workspace and ten ports.
+
+## Make one
+
+Press `ctrl-g w`, then `n`, and type the branch.
+
+<Shot name="new-worktree" alt="A prompt asks for the branch of the new worktree" />
+
+From a shell:
+
+```sh
+twyx worktree new rate-limit
+```
+
+```
+created rate-limit at ~/src/harbor.worktrees/rate-limit: workspace 5
+```
+
+- If the branch exists, the worktree checks it out.
+- If not, twyx makes the branch from the base branch. `--from <ref>` starts it somewhere else.
+- `--recipe <name>` opens a [recipe](/projects/recipes/) in it. It does not go together with `--from`.
+
+To start an agent in the new worktree at the same time, [start a task](/agents/tasks/).
+
+## Where it goes
+
+The new directory is beside the repository: `harbor.worktrees/rate-limit`.
+You can change that:
+
+```toml
+[worktrees]
+location = "~/worktrees/{repo}/{branch}"
+branch-prefix = "me/"
+```
+
+`branch-prefix` goes before the branch of each new task.
+
+twyx also shows the worktrees that you made with `git worktree add`.
+
+## Prepare it
+
+A new worktree has the tracked files only.
+It does not have your `.env` file or your installed packages.
+[Worktree setup](/projects/setup/) copies, links and installs what it needs.
+
+## Remove it
+
+Press `ctrl-g w`, go to the worktree, and press `x`.
+twyx shows what you would lose, before it removes anything:
+
+<Shot name="remove-worktree" alt="A dialog lists the changed files, the commits and the panes that go away with the worktree" />
+
+- the files with changes that are not committed
+- the commits that are on no remote, and the ones that are not in the base branch
+- the panes that end
+
+`y` removes the worktree and keeps the branch. `d` also deletes the branch, with its commits.
+
+From a shell:
+
+```sh
+twyx worktree rm rate-limit
+twyx worktree rm rate-limit --delete-branch
+```
+
+A branch that landed as one squashed commit counts as merged. [Landing](/review/landing/)

@@ -1,0 +1,63 @@
+---
+title: "Set a repository up for twyx"
+description: "The four files a repository can have, and how to let an agent write them."
+sidebar:
+  order: 4
+  label: "Set up a repository"
+---
+
+import { FileTree } from "@astrojs/starlight/components";
+
+A repository works in twyx with no files.
+These four make it better for each person and each agent who uses it.
+
+<FileTree>
+
+- harbor
+  - .worktreeinclude ignored files to copy into each new worktree
+  - .twyx
+    - checks.toml the commands that prove a change
+    - worktree.toml how to prepare a new worktree
+    - recipes
+      - default.toml the tabs and panes to open
+
+</FileTree>
+
+| File | Page |
+|---|---|
+| `.twyx/checks.toml` | [Checks](/review/checks/) |
+| `.twyx/worktree.toml`, `.worktreeinclude` | [Prepare a new worktree](/projects/setup/) |
+| `.twyx/recipes/*.toml` | [Recipes](/projects/recipes/) |
+
+Commit them.
+Each person trusts the files in `.twyx` once, and again after each change. `.worktreeinclude` needs no trust.
+
+## Let an agent write them
+
+The agent reads the repository and asks you what it cannot find out.
+
+```sh
+twyx integration install claude
+```
+
+Then ask the agent: "Set this repository up for twyx."
+Without the integration, give it the output of `twyx skill setup`.
+
+Read the files before you trust them:
+
+```sh
+twyx check trust
+twyx worktree setup main
+```
+
+The second command also runs the setup, in the worktree that you name.
+
+## Start with this
+
+1. **One check** with `land = true`: the command that you already use before a merge.
+2. **The ignored files** that the project needs to run, such as `.env`.
+3. **The install command** in `setup`, such as `npm ci`.
+4. **The port.** Let the server read [`TWYX_PORT`](/projects/ports/).
+
+Add a recipe when you notice that you open the same panes again and again.
+A recipe with the name `default` and an agent pane is where a [task](/agents/tasks/) starts its agent.

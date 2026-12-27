@@ -1,0 +1,43 @@
+---
+title: "Problems with SSH and other machines"
+description: "A machine that stays offline, panes that end at logout, and a push that fails after you connect again."
+sidebar:
+  order: 4
+  label: "SSH and machines"
+---
+## `twyx machine add` fails
+
+Test the connection first:
+
+```sh
+ssh workbox true
+```
+
+- **It asks for a password:** type it. `twyx machine add` waits for you too. Set up a key, so that twyx does not need to ask later.
+- **twyx is not found there:** it must be on the `PATH` of a shell that is not a login shell, or in `~/.local/bin` or `~/.cargo/bin`.
+- **It hangs:** the problem is in your SSH config or the network.
+
+## The heading says `sign in`
+
+SSH needs an answer from you: a password, a passphrase or a new host key.
+Press `enter` on a row of the machine. A pane opens that runs `ssh`. Answer there.
+
+## The heading says `twyx too old` or `twyx too new`
+
+Install the same version on both sides.
+After an update on the host, run `twyx daemon stop` there.
+
+## The panes end when I log out
+
+systemd ends the programs of a user at the last logout.
+[Turn on lingering](/remote/ssh/#keep-panes-after-you-log-out).
+
+## `git push` fails after I connect again
+
+The panes point to the SSH agent of an old connection.
+[Give the agent a fixed path](/remote/ssh/#keep-the-ssh-agent).
+
+## A file that I drop is refused
+
+The pane is on another machine, and the path is not there.
+Copy the file with `scp`, then type its path.

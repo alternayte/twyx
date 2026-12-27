@@ -1,0 +1,73 @@
+---
+title: "Prepare a new worktree"
+description: "Copy the files Git ignores, link shared directories, and run install commands in each new worktree."
+sidebar:
+  order: 3
+  label: "Worktree setup"
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+Two files in the repository tell twyx how to make a fresh worktree ready.
+Commit both, so that they work for everyone.
+
+## Copy ignored files
+
+`.worktreeinclude` has one path or pattern for each line, as `.gitignore` does.
+twyx copies each match from the main worktree.
+Only files that Git ignores count, because Git brings the others.
+
+```
+.env
+.env.*
+config/local.toml
+```
+
+Each person needs these files in their own main worktree first. twyx copies them from there.
+
+This file needs no trust, because it only copies.
+[More about keys and variables](/projects/secrets/)
+
+## Run commands
+
+`.twyx/worktree.toml` links directories and runs commands.
+
+```toml
+shared = [".cache/models"]
+setup = ["npm ci", "npm run build:types"]
+```
+
+| Key | What it does |
+|---|---|
+| `shared` | Links each path from the main worktree. All worktrees then see the same files. |
+| `setup` | Runs each command in order, with `/bin/sh`, in one pane. The first failure stops the rest. |
+
+<Aside type="caution" title="Do not share what a worktree changes">
+A shared path is one directory for all worktrees. Do not share `node_modules` or a build directory: two worktrees then overwrite each other.
+</Aside>
+
+## Trust it
+
+The commands come from the repository, so twyx asks you first.
+
+```sh
+twyx worktree setup rate-limit
+```
+
+This shows the file, asks you to trust it as it is now, and sets the worktree up.
+After that, each new worktree of the repository runs it by itself.
+When the file changes, twyx asks again.
+Until you trust it, twyx runs no command and makes no link from it.
+
+A task's agent starts only after the setup ends with exit code 0.
+
+## Set a port in a file
+
+The setup commands get `TWYX_PORT`, the first port of the worktree.
+If your project reads its port from a file, write it there:
+
+```toml
+setup = ["npm ci", "echo PORT=$TWYX_PORT >> .env.local"]
+```
+
+[Ports](/projects/ports/) has the details.

@@ -1,0 +1,67 @@
+---
+title: "Projects and workspaces"
+description: "Open a repository, go from one workspace to another, and see all of them in the sidebar."
+keys: "ctrl-g w"
+clients: "TUI and desktop"
+sidebar:
+  order: 1
+---
+
+import Shot from "../../../components/Shot.astro";
+
+A workspace is the tabs of one Git worktree or one plain directory.
+You open a project once, and twyx keeps it in the sidebar.
+
+## Open a project
+
+From a shell:
+
+```sh
+twyx open ~/src/harbor
+```
+
+- Outside twyx, this attaches the terminal to the workspace of that repository.
+- In a twyx pane, it shows the workspace in the client you used last.
+- `twyx` alone, in a repository, does the same as `twyx open .`
+
+From the TUI, press `ctrl-g w`, then `o`, and type the directory. `tab` completes it.
+The desktop sidebar has an `open project` row.
+
+## Go to another workspace
+
+`ctrl-g s` opens the switcher.
+It lists the workspaces, the worktrees and the agents with their states.
+Type a part of a name, and press `enter`.
+
+<Shot name="switcher" alt="The workspace switcher lists workspaces and agent sessions with their states" />
+
+Other ways:
+
+- `ctrl-g w`, then `tab`: the workspace you were in before.
+- `ctrl-g w`, then `1` to `9`: a workspace by its place in the sidebar.
+- `ctrl-g w`, then `h` or `l`: the previous or the next workspace.
+
+## The sidebar
+
+`ctrl-g b` shows and hides the sidebar.
+`ctrl-g w` opens workspace mode, which puts a cursor in it.
+
+<Shot name="workspace-mode" alt="Workspace mode: a cursor in the sidebar and a bottom row with keys to open, make, remove and set up a worktree" />
+
+| Key in workspace mode | What it does |
+|---|---|
+| `j`, `k` | move the cursor |
+| `enter` | show the row |
+| `n` | [make a worktree](/projects/worktrees/) |
+| `t` | [start a task](/agents/tasks/) |
+| `x` | remove the worktree |
+| `u` | set the worktree up again |
+| `o` | open a project |
+
+## From a shell
+
+```sh
+twyx ls                       # projects, worktrees and workspaces
+twyx attach harbor            # attach this terminal to one
+twyx workspace switch harbor  # show it in the client you used last
+```

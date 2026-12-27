@@ -1,0 +1,65 @@
+---
+title: "Choose where twyx runs"
+description: "On your computer, on a server, on both at once, or from a phone: what you get from each way, and what you need."
+sidebar:
+  order: 4
+  label: "Where it runs"
+---
+
+twyx keeps your programs on the computer on which its daemon runs.
+So the first question is where the work must go on when you close your laptop.
+
+| You want | Do this | What you need |
+|---|---|---|
+| to work on this computer | run `twyx` or `twyx-desktop` | twyx here |
+| to work on a server, in one terminal | `ssh` to it and run `twyx` there | twyx on the server |
+| to see this computer and a server in one client | `twyx machine add <host>` | twyx on both, the same or a near version |
+| to look in from a phone | run `twyx` in an SSH app | twyx on the computer that you connect to |
+
+You can mix them. One daemon takes several clients at once, so all four can show the same panes.
+
+## On this computer
+
+Type `twyx`. [The quick start](/start/quick-start/) goes through it.
+
+- The panes run until you close them or the computer stops.
+- A laptop that sleeps stops its agents until it wakes.
+
+Choose the TUI or the [desktop app](/terminal/desktop/) by taste. They have the same panes and the same keys, and you can change at any time.
+
+## On a server, over SSH
+
+```sh
+ssh workbox
+twyx
+```
+
+- The agents go on when your laptop sleeps or the connection drops.
+- Your own terminal draws everything, so its theme and its font apply.
+- On Linux, let your programs live after you log out. [One command](/remote/ssh/#keep-panes-after-you-log-out)
+
+[Use twyx in an SSH session](/remote/ssh/)
+
+## Both in one client
+
+```sh
+twyx machine add workbox
+```
+
+- One sidebar and one inbox cover all machines.
+- The desktop app can show panes of the server.
+- twyx uses your own `ssh` for the connection. The server opens no port for it.
+
+[Several machines in one client](/remote/machines/)
+
+## From a phone
+
+- One pane fills the screen, and you can tap a row or a key.
+- It is good to answer an agent and to read its last output. A review needs a larger screen.
+
+[Use twyx from a phone](/remote/phone/)
+
+## twyx inside tmux or Zellij
+
+This works. Two programs then have a prefix: the outer one takes its own first.
+It is of use when a server already gives you a tmux session. [From tmux or Zellij](/start/from-tmux-or-zellij/)

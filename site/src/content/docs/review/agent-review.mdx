@@ -1,0 +1,61 @@
+---
+title: "Let an agent review"
+description: "Start a second agent that reads the changes, then keep, edit or dismiss each of its findings."
+keys: "ctrl-g v g"
+clients: "TUI and desktop"
+since: "0.5.0"
+sidebar:
+  order: 2
+  label: "Agent review"
+---
+
+import { Steps } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+A second agent finds other problems than the one that wrote the code.
+You decide which of its findings count.
+
+```mermaid
+sequenceDiagram
+  participant Worker as Working agent
+  participant You
+  participant Reviewer as Reviewing agent
+  You->>Reviewer: g starts it
+  Reviewer->>You: findings on lines
+  Note over You: keep, edit or dismiss
+  You->>Worker: S pastes what you kept
+```
+
+<Steps>
+
+1. Open the review with `ctrl-g v`, and press `g`.
+   Choose the agent. You can add a line to its prompt, such as "Look at the error handling."
+
+   <Shot name="reviewer" alt="A form asks which agent reviews the changes and for a line to add to its prompt" />
+
+2. The agent starts in a new tab. Go on with your work.
+   The inbox tells you when it is finished, and how many findings there are.
+
+   <Shot name="review-inbox" alt="An inbox item says that a review ended, with its number of findings" />
+
+3. Press `enter` on the item. Go through the findings with `]` and `[`.
+
+   <Shot name="review-findings" alt="A proposed note from an agent under a hunk, with keys to keep, edit or dismiss it" />
+
+   - `y` keeps the finding.
+   - `e` edits it and keeps it.
+   - `d` dismisses it. The same finding, on the same lines and with the same words, does not come back.
+
+4. Press `S`, and the number of the working agent. twyx pastes your own notes and the kept findings.
+   Go to its pane and press `enter`.
+
+</Steps>
+
+## What twyx makes sure of
+
+- Each finding has the name of its agent. It never looks like your own note.
+- A finding that you did not keep goes to no agent.
+- The reviewing agent cannot keep its own finding and cannot mark a hunk as reviewed.
+- The prompt tells the agent to change no file. twyx cannot stop it, but the inbox item says when the files changed during the review.
+
+twyx sends nothing to GitHub from here.

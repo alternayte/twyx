@@ -1,0 +1,81 @@
+---
+title: "Several machines in one client"
+description: "Add a machine that you reach over SSH, and see its workspaces, agents and inbox beside your own."
+clients: "TUI and desktop"
+since: "0.5.0"
+sidebar:
+  order: 1
+  label: "Machines"
+---
+
+import Shot from "../../../components/Shot.astro";
+
+```sh
+twyx machine add workbox
+```
+
+`workbox` is a host as `ssh` takes it: a name from your `~/.ssh/config`, a hostname, or `user@hostname`.
+The command tests the connection and adds the machine to your config.
+twyx must be installed on both sides.
+
+<Shot
+  name="machines"
+  eager
+  alt="The sidebar has two groups, one for this machine and one for workbox, each with its projects and agents"
+/>
+
+The sidebar, the switcher, the palette, the inbox and the notifications now cover both machines.
+
+<Shot name="machines-inbox" alt="One inbox with items of this machine and of workbox, which has its name on the row" />
+
+```mermaid
+flowchart LR
+  client["Your client"] --> local["Daemon here"]
+  client -->|ssh| remote["Daemon on workbox"]
+  local --> a["Your panes"]
+  remote --> b["Panes on workbox"]
+```
+
+Each machine keeps its own daemon, panes, agents and config.
+twyx uses your SSH config, your keys and your host checks, and changes none of them.
+twyx forwards no ports to the other machine. If your SSH config has `ForwardAgent yes` for it, programs there can use your SSH keys, as in any SSH session.
+
+## Go to a workspace there
+
+- Choose it in the sidebar or with `ctrl-g s`.
+- Or start on it:
+
+  ```sh
+  twyx attach workbox:api
+  ```
+
+## When a machine is out of reach
+
+Its rows stay, and the heading says why.
+Press `enter` on a row to act.
+
+| Heading | Meaning | What `enter` offers |
+|---|---|---|
+| `offline 40s` | The connection is lost. twyx tries again by itself. | connect again |
+| `sign in` | SSH needs a password, a passphrase or an answer about a host key. | a pane in which you sign in |
+| `no twyx` | twyx is not installed there. | install it |
+| `twyx too old` | Its daemon is too old for this client. | install this version |
+| `twyx too new` | Its daemon is newer than this client. | update twyx here |
+
+twyx installs something only after you confirm it.
+
+## What does not go across
+
+- twyx copies no files and forwards no ports. Use `ssh -L` for a port.
+- A file that you drop on a pane of another machine is refused, because its path does not exist there.
+
+## In the config
+
+```toml
+[[machine]]
+name = "workbox"
+host = "me@workbox.example.com"
+```
+
+`twyx machine add <host> --name <name>` writes this table.
+Delete the table to remove the machine.

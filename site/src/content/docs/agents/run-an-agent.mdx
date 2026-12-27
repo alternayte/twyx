@@ -1,0 +1,59 @@
+---
+title: "Run an agent"
+description: "Start an agent CLI in a pane, see its state, and resume its session after a restart."
+clients: "TUI and desktop"
+sidebar:
+  order: 1
+---
+Type the agent's command in any pane, as in any terminal:
+
+```sh
+claude
+```
+
+twyx recognises the agent by its process.
+It knows [Claude Code, Codex, Cursor CLI, OpenCode and Pi](/agents/known-agents/).
+You sign in to the agent itself, and twyx never sees that.
+
+The sidebar and the tab show its state: `working`, `needs approval`, `done`.
+[How twyx knows](/learn/agent-states/)
+
+## Set your default agent
+
+```toml
+[agents]
+default = "claude"
+```
+
+The values are `claude`, `codex`, `cursor`, `opencode` and `pi`, or [a kind you add](/agents/custom-agent/).
+A recipe pane with `agent = true` starts this agent, and the form for a new task starts with it.
+
+## Give it a worktree
+
+An agent in the main worktree works in the same files as you.
+To keep the two apart, [start a task](/agents/tasks/): twyx makes a branch and a worktree for it.
+
+## Resume after a restart
+
+A restart of the computer ends the agent.
+Its pane then shows the old output and offers to resume the session.
+
+- `ctrl-g p e`, then `y`, resumes it. `a` resumes all agents of the workspace.
+- To resume without a key:
+
+  ```toml
+  [agents]
+  resume-after-restart = true
+  ```
+
+  twyx then resumes two agents at a time when the daemon starts.
+
+[Each case after a restart](/learn/come-back/)
+
+Resume needs the [integration](/agents/integrations/), because only the hooks tell twyx which session it was.
+When a resumed agent ends, a shell takes its place.
+
+## Keep an agent away from your files
+
+twyx does not put an agent in a sandbox.
+Use the agent's own permissions, [a container or a virtual machine](/agents/sandboxes/) for that.

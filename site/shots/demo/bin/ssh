@@ -1,0 +1,7 @@
+#!/bin/sh
+# A stand-in for ssh: it runs the remote command here, as the user of a second
+# sandbox, so that a picture can show two machines without a network.
+for last; do :; done
+exec env HOME="$DEMO/remote" XDG_RUNTIME_DIR="$DEMO/remote-run" \
+  XDG_STATE_HOME="$DEMO/remote/.local/state" XDG_CONFIG_HOME="$DEMO/remote/.config" \
+  ZDOTDIR="$DEMO/remote" TWYX_SOCKET= TWYX_PANE_ID= sh -c "$last"

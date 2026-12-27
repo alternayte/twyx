@@ -1,0 +1,61 @@
+---
+title: "Use twyx in an SSH session"
+description: "Run the TUI on a remote host, keep the panes after you log out, and copy to your own clipboard."
+clients: "TUI"
+sidebar:
+  order: 2
+  label: "In an SSH session"
+---
+twyx is a normal terminal program.
+Install it on the host, connect, and run it:
+
+```sh
+ssh workbox
+twyx
+```
+
+When the connection drops, the panes keep running.
+Connect again and run `twyx`.
+
+To see the host beside your own work, [add it as a machine](/remote/machines/).
+
+## Keep panes after you log out
+
+On Linux with systemd, the system ends your programs when your last session closes.
+Turn that off once:
+
+```sh
+loginctl enable-linger "$USER"
+```
+
+twyx starts its daemon as the user unit `twyx-daemon`, and each pane in a scope of its own.
+Without systemd, the panes stay unless the host ends all your processes at logout.
+
+## Copy to your own clipboard
+
+A copy in twyx goes to your local terminal with OSC 52.
+Your terminal must allow it.
+Ghostty, kitty, WezTerm and iTerm2 do, some after a setting. Terminal.app and GNOME Terminal do not.
+
+In tmux, on either side, put `set -g set-clipboard on` in `~/.tmux.conf`, and run it once in the running tmux: `tmux set -g set-clipboard on`.
+
+## Keep the SSH agent
+
+Each SSH connection has its own path to your SSH agent.
+The daemon, and so each pane, keeps the path of the connection in which the daemon started.
+After you connect again, `git push` fails in old panes and in new ones.
+Give the agent a path that does not change. Put this in `~/.profile` on the host:
+
+```sh
+if [ -S "$SSH_AUTH_SOCK" ] && [ "$SSH_AUTH_SOCK" != "$HOME/.ssh/agent.sock" ]; then
+  ln -sfn "$SSH_AUTH_SOCK" "$HOME/.ssh/agent.sock"
+  export SSH_AUTH_SOCK="$HOME/.ssh/agent.sock"
+fi
+```
+
+Log in again, stop the daemon with `twyx daemon stop`, and start `twyx`.
+New panes then use the fixed path.
+
+## Links
+
+A URL that you `ctrl`-click is copied, because your browser is on another computer.

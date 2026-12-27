@@ -1,0 +1,394 @@
+/* Direction: a draughtsman's drawing sheet, as in the app itself (crates/twyx-core/src/theme.rs):
+   graphite hairlines and a ruled title block on vellum, greys mixed from the ink, one blue pencil
+   mark for where the hand is. Corners are square and nothing casts a shadow. */
+:root {
+  /* DARK of theme.rs: graphite board and chalk-white ink. */
+  --paper: #1a1b1e;
+  --ink: #d9d6cf;
+  --pencil: #6fa3ef;
+  --on-pencil: #1a1b1e;
+  --graphite: color-mix(in srgb, var(--ink) 74%, var(--paper));
+  --rule: color-mix(in srgb, var(--ink) 30%, var(--paper));
+  --rule-light: color-mix(in srgb, var(--ink) 15%, var(--paper));
+  --selection: color-mix(in srgb, var(--pencil) 16%, var(--paper));
+  /* A second sheet on the first: code, tables' heads and diagrams. */
+  --sheet: color-mix(in srgb, var(--ink) 5%, var(--paper));
+  --ok: #8dbf76;
+  --warn: #d9b35b;
+  --bad: #e0675a;
+
+  /* The lettering is JetBrains Mono, the face of the app. Barlow, drawn after road and drawing-office
+     signs, sets the running text. */
+  --sl-font: "Barlow", system-ui, sans-serif;
+  --sl-font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, "DejaVu Sans Mono", monospace;
+  --sl-text-body: 1.0625rem;
+  --sl-text-sm: 0.9375rem;
+  --sl-line-height: 1.65;
+  --sl-content-width: 52rem;
+  --sl-sidebar-width: 17.5rem;
+  --sl-nav-height: 3.5rem;
+
+  --sl-color-accent-low: var(--selection);
+  --sl-color-accent: var(--pencil);
+  --sl-color-accent-high: var(--pencil);
+  --sl-color-white: var(--ink);
+  --sl-color-gray-1: var(--ink);
+  --sl-color-gray-2: var(--ink);
+  --sl-color-gray-3: var(--graphite);
+  --sl-color-gray-4: var(--rule);
+  --sl-color-gray-5: var(--rule);
+  --sl-color-gray-6: var(--sheet);
+  --sl-color-gray-7: var(--sheet);
+  --sl-color-black: var(--paper);
+  --sl-color-text: var(--ink);
+  --sl-color-text-accent: var(--pencil);
+  --sl-color-text-invert: var(--on-pencil);
+  --sl-color-bg: var(--paper);
+  --sl-color-bg-nav: var(--paper);
+  --sl-color-bg-sidebar: var(--paper);
+  --sl-color-bg-inline-code: var(--sheet);
+  --sl-color-hairline: var(--rule-light);
+  --sl-color-hairline-light: var(--rule-light);
+  --sl-color-hairline-shade: var(--rule);
+  --sl-shadow-sm: none;
+  --sl-shadow-md: none;
+  --sl-shadow-lg: none;
+}
+
+:root[data-theme="light"] {
+  /* LIGHT of theme.rs: drafting vellum and graphite. */
+  --paper: #f4f1ea;
+  --ink: #2b2b2b;
+  --pencil: #1f5fd1;
+  --on-pencil: #fffdf8;
+  --ok: #3f7a2e;
+  --warn: #8a6400;
+  --bad: #b3382b;
+  --graphite: color-mix(in srgb, var(--ink) 78%, var(--paper));
+}
+
+::selection {
+  background: var(--pencil);
+  color: var(--on-pencil);
+}
+:focus-visible {
+  outline: 2px solid var(--pencil);
+  outline-offset: 2px;
+}
+
+/* The frame of the sheet. */
+.site-title {
+  color: var(--ink);
+  font-family: var(--sl-font-mono);
+  font-weight: 600;
+  letter-spacing: -0.04em;
+}
+.site-title img {
+  width: 1.4rem;
+  height: 1.4rem;
+}
+site-search button {
+  border-radius: 0 !important;
+}
+
+/* The sidebar: capitals for the groups, as the app's own SPACES and AGENTS; the pencil mark for the page. */
+.sidebar-content .group-label .large {
+  color: var(--graphite);
+  font-family: var(--sl-font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+.sidebar-content .top-level > li + li {
+  margin-top: 1.1rem;
+}
+.sidebar-content a {
+  border-radius: 0;
+  border-inline-start: 2px solid transparent;
+  color: var(--ink);
+  font-size: 0.9375rem;
+  line-height: 1.35;
+}
+.sidebar-content a:hover {
+  border-inline-start-color: var(--rule);
+}
+.sidebar-content a[aria-current="page"],
+.sidebar-content a[aria-current="page"]:is(:hover, :focus) {
+  border-inline-start-color: var(--pencil);
+  background: var(--selection);
+  color: var(--ink);
+  font-weight: 600;
+}
+.right-sidebar a[aria-current="true"] {
+  color: var(--pencil);
+}
+#starlight__on-this-page {
+  color: var(--graphite);
+  font-family: var(--sl-font-mono);
+  font-size: 0.8125rem;
+}
+
+/* The title block has its own rule. */
+.content-panel + .content-panel {
+  border-top: 0;
+  padding-top: 0;
+}
+
+/* A command shows the characters to type. */
+:is(code, pre, .title-block dd) {
+  font-variant-ligatures: none;
+}
+
+/* The text. */
+.sl-markdown-content :is(h2, h3, h4) {
+  color: var(--ink);
+  font-family: var(--sl-font-mono);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+}
+.sl-markdown-content h2 {
+  font-size: 1.35rem;
+}
+.sl-markdown-content .sl-heading-wrapper.level-h2 {
+  margin-top: 3rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--rule-light);
+}
+.sl-markdown-content h3 {
+  font-size: 1.1rem;
+}
+.sl-markdown-content h4 {
+  font-size: 1rem;
+}
+.sl-markdown-content :is(p, ul, ol, dl) {
+  max-width: 74ch;
+}
+.sl-markdown-content .sl-steps {
+  max-width: none;
+}
+.sl-markdown-content a:not(:where(.not-content *)) {
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.18em;
+}
+.sl-markdown-content :not(pre) > code {
+  border: 1px solid var(--rule-light);
+  padding: 0.08em 0.32em;
+  color: var(--ink);
+  font-size: 0.86em;
+  overflow-wrap: anywhere;
+}
+.sl-markdown-content a > code {
+  color: var(--pencil) !important;
+}
+
+/* Tables are ruled like a parts list. */
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+  border-block: 1px solid var(--rule);
+  font-size: 0.9875rem;
+  line-height: 1.5;
+}
+.sl-markdown-content :is(th, td) {
+  border: 0;
+  border-bottom: 1px solid var(--rule-light);
+  padding: 0.55rem 1rem 0.55rem 0;
+  text-align: start;
+  vertical-align: top;
+}
+.sl-markdown-content :is(th, td) + :is(th, td) {
+  padding-inline-start: 1rem;
+  border-inline-start: 1px solid var(--rule-light);
+}
+.sl-markdown-content th {
+  color: var(--graphite);
+  font-family: var(--sl-font-mono);
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+.sl-markdown-content tr:last-child td {
+  border-bottom: 0;
+}
+.sl-markdown-content td:first-child code {
+  overflow-wrap: normal;
+}
+@media (max-width: 45rem) {
+  .sl-markdown-content table {
+    display: block;
+    overflow-x: auto;
+  }
+  .sl-markdown-content :is(th, td) {
+    min-width: 9rem;
+  }
+}
+
+/* A note is a remark in the margin of the drawing: one rule, no tint. */
+.starlight-aside {
+  border: 1px solid var(--rule-light);
+  border-inline-start: 2px solid var(--pencil);
+  background: none;
+  color: var(--ink);
+}
+.starlight-aside__title {
+  color: var(--ink);
+  font-family: var(--sl-font-mono);
+  font-size: 0.9375rem;
+}
+.starlight-aside__icon {
+  display: none;
+}
+.starlight-aside--caution {
+  border-inline-start-color: var(--warn);
+}
+.starlight-aside--danger {
+  border-inline-start-color: var(--bad);
+}
+
+.expressive-code .frame.is-terminal .header {
+  display: none;
+}
+.expressive-code .frame.is-terminal pre {
+  border-top: 1px solid var(--rule) !important;
+}
+
+/* Numbered steps. */
+.sl-steps > li::before {
+  border-radius: 0 !important;
+  background: none !important;
+  box-shadow: inset 0 0 0 1px var(--rule) !important;
+  color: var(--ink);
+  font-family: var(--sl-font-mono);
+}
+
+starlight-tabs [role="tab"] {
+  font-family: var(--sl-font-mono);
+  font-size: 0.875rem;
+}
+starlight-tabs [role="tab"][aria-selected="true"] {
+  border-color: var(--pencil);
+  color: var(--ink);
+}
+
+/* Pictures. The hairline is the edge of the terminal, which has the paper of the page. */
+.shot {
+  margin-block: 1.75rem;
+}
+.shot starlight-image-zoom-zoomable {
+  display: block;
+}
+:root[data-theme="light"] .shot .light\:sl-hidden,
+:root:not([data-theme="light"]) .shot .dark\:sl-hidden {
+  display: none;
+}
+.shot img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--rule);
+}
+.shot figcaption {
+  max-width: 74ch;
+  margin-top: 0.6rem;
+  color: var(--graphite);
+  font-size: var(--sl-text-sm);
+  line-height: 1.5;
+}
+
+.diagram {
+  margin-block: 1.75rem;
+  padding: 1.25rem 1rem;
+  overflow-x: auto;
+  border: 1px solid var(--rule);
+  background: var(--paper);
+}
+.diagram svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
+/* What is wider than a phone scrolls sideways. A shade at the edge shows that there is more. */
+@media (max-width: 50rem) {
+  .diagram svg {
+    min-width: 34rem;
+  }
+  .shot {
+    overflow-x: auto;
+  }
+  .shot img {
+    width: 38rem;
+    max-width: none;
+  }
+  .shot figcaption {
+    position: sticky;
+    left: 0;
+  }
+  .sl-markdown-content table,
+  .diagram {
+    background:
+      linear-gradient(to right, var(--paper) 40%, transparent) left / 2.5rem 100% no-repeat local,
+      linear-gradient(to left, var(--paper) 40%, transparent) right / 2.5rem 100% no-repeat local,
+      linear-gradient(to right, var(--rule), transparent) left / 0.9rem 100% no-repeat scroll,
+      linear-gradient(to left, var(--rule), transparent) right / 0.9rem 100% no-repeat scroll,
+      var(--paper);
+  }
+}
+
+/* A picture in a numbered step has the width of the page. */
+@media (min-width: 50rem) {
+  .sl-steps .shot {
+    position: relative;
+    z-index: 1;
+    margin-inline-start: calc(-1 * (var(--bullet-size) + 1rem));
+  }
+}
+
+/* Links to the next page, and buttons. */
+.pagination-links a,
+.sl-link-card,
+.card {
+  border-radius: 0 !important;
+  border-color: var(--rule) !important;
+  box-shadow: none !important;
+  background: none !important;
+}
+.pagination-links a:hover,
+.sl-link-card:hover {
+  border-color: var(--pencil) !important;
+}
+.pagination-links .link-title {
+  font-family: var(--sl-font-mono);
+  font-size: 1rem;
+  letter-spacing: -0.02em;
+}
+.sl-link-card .title {
+  font-family: var(--sl-font-mono);
+  font-size: 1rem;
+  letter-spacing: -0.02em;
+}
+.sl-link-button {
+  border-radius: 0 !important;
+  font-family: var(--sl-font-mono);
+  font-size: 0.875rem !important;
+}
+.sl-link-button.primary {
+  border-color: var(--pencil) !important;
+  background: var(--pencil) !important;
+  color: var(--on-pencil) !important;
+}
+.sl-link-button.secondary {
+  border-color: var(--rule) !important;
+}
+starlight-menu-button button {
+  border-radius: 0 !important;
+  background: none !important;
+  color: var(--ink) !important;
+  box-shadow: none !important;
+}
+
+/* The front page has no list of headings, so it is wider than a page of text. */
+:root[data-has-sidebar]:not([data-has-toc]) {
+  --sl-content-width: 66rem;
+}

@@ -1,0 +1,224 @@
+---
+// The title block of a drawing sheet: the section, the title and what the page answers, over a ruled
+// row of fields. "Copy page" gives the page as Markdown, from src/pages/[...slug].md.ts.
+import { pages } from "../lib/pages.mjs";
+
+const route = Astro.locals.starlightRoute;
+const id = route.entry.id;
+const { title, description, since, keys, clients } = route.entry.data;
+const isDoc = route.entry.body !== undefined && id !== "404";
+const mdPath = `/${id === "" ? "index" : id}.md`;
+const mdURL = new URL(mdPath, Astro.site ?? Astro.url).href;
+const section = pages().find(({ dir }) => id.startsWith(`${dir}/`));
+const sheet = section ? section.pages.findIndex(({ slug }) => slug === id) + 1 : 0;
+const prompt = encodeURIComponent(`Read ${mdURL} and answer my questions about it.`);
+---
+
+<div class="title-block">
+  <h1 id="_top">{title}</h1>
+  {description && isDoc && <p class="lead">{description}</p>}
+  {
+    isDoc && section && (
+      <div class="fields">
+        <dl>
+          <div>
+            <dt>Section</dt>
+            <dd>{section.label}</dd>
+          </div>
+          <div>
+            <dt>Sheet</dt>
+            <dd>{`${sheet} of ${section.pages.length}`}</dd>
+          </div>
+          {keys && (
+            <div>
+              <dt>Keys</dt>
+              <dd class="keys">{keys}</dd>
+            </div>
+          )}
+          {clients && (
+            <div>
+              <dt>Works in</dt>
+              <dd>{clients}</dd>
+            </div>
+          )}
+          {since && (
+            <div>
+              <dt>Since</dt>
+              <dd>{since}</dd>
+            </div>
+          )}
+        </dl>
+        <details class="copy-page">
+          <summary>
+            <span class="label">Copy page</span>
+          </summary>
+          <div class="menu">
+            <button type="button" data-copy-md={mdPath}>
+              <strong>Copy as Markdown</strong>
+              <span>For a chat or a coding agent</span>
+            </button>
+            <a href={mdPath}>
+              <strong>View as Markdown</strong>
+              <span>The plain text of this page</span>
+            </a>
+            <a href={`https://claude.ai/new?q=${prompt}`} target="_blank" rel="noopener">
+              <strong>Open in Claude</strong>
+              <span>Ask about this page</span>
+            </a>
+            <a href={`https://chatgpt.com/?hints=search&q=${prompt}`} target="_blank" rel="noopener">
+              <strong>Open in ChatGPT</strong>
+              <span>Ask about this page</span>
+            </a>
+            <a href="/llms.txt">
+              <strong>All pages for an agent</strong>
+              <span>llms.txt, the index of these docs</span>
+            </a>
+          </div>
+        </details>
+      </div>
+    )
+  }
+</div>
+
+<script>
+  import "../lib/mermaid";
+  for (const button of document.querySelectorAll<HTMLButtonElement>("[data-copy-md]")) {
+    button.addEventListener("click", async () => {
+      const label = button.closest("details")?.querySelector(".label");
+      try {
+        const page = await fetch(button.dataset.copyMd!);
+        await navigator.clipboard.writeText(await page.text());
+        if (label) label.textContent = "Copied";
+      } catch {
+        if (label) label.textContent = "Copy failed";
+      }
+      button.closest("details")?.removeAttribute("open");
+      setTimeout(() => label && (label.textContent = "Copy page"), 2000);
+    });
+  }
+  const close = (keep?: Node): void => {
+    for (const menu of document.querySelectorAll("details.copy-page[open]")) if (!keep || !menu.contains(keep)) menu.removeAttribute("open");
+  };
+  document.addEventListener("click", (event) => close(event.target as Node));
+  document.addEventListener("keydown", (event) => event.key === "Escape" && close());
+</script>
+
+<style>
+  h1 {
+    margin-top: 1rem;
+    color: var(--ink);
+    font-family: var(--sl-font-mono);
+    font-size: clamp(1.6rem, 1.3rem + 1.2vw, 2.15rem);
+    font-weight: 600;
+    letter-spacing: -0.04em;
+    line-height: 1.15;
+    text-wrap: balance;
+  }
+  .lead {
+    max-width: 62ch;
+    margin-top: 0.85rem;
+    color: var(--graphite);
+    font-size: 1.2rem;
+    line-height: 1.5;
+  }
+  .fields {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 1.5rem;
+    border-block: 1px solid var(--rule);
+  }
+  dl {
+    display: flex;
+    flex-wrap: wrap;
+    margin: 0;
+  }
+  dl > div {
+    padding: 0.45rem 1.1rem 0.5rem 0;
+    margin-inline-end: 1.1rem;
+    border-inline-end: 1px solid var(--rule);
+  }
+  dl > div:last-child {
+    border: 0;
+  }
+  dt {
+    color: var(--graphite);
+    font-size: 0.75rem;
+    line-height: 1.4;
+  }
+  dd {
+    margin: 0;
+    color: var(--ink);
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    line-height: 1.5;
+  }
+  dd.keys {
+    color: var(--pencil);
+    font-weight: 600;
+  }
+  .copy-page {
+    position: relative;
+    flex-shrink: 0;
+    align-self: stretch;
+  }
+  summary {
+    display: flex;
+    align-items: center;
+    height: 100%;
+    min-height: 2.75rem;
+    padding-inline: 1rem;
+    border-inline-start: 1px solid var(--rule);
+    color: var(--ink);
+    font-family: var(--sl-font-mono);
+    font-size: 0.8125rem;
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+  }
+  summary::-webkit-details-marker {
+    display: none;
+  }
+  summary:hover,
+  [open] > summary {
+    color: var(--pencil);
+    box-shadow: inset 0 -2px var(--pencil);
+  }
+  .menu {
+    position: absolute;
+    right: 0;
+    top: 100%;
+    z-index: 10;
+    width: 16.5rem;
+    border: 1px solid var(--rule);
+    background: var(--paper);
+  }
+  .menu :is(a, button) {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    padding: 0.55rem 0.85rem;
+    border: 0;
+    border-inline-start: 2px solid transparent;
+    background: none;
+    color: var(--ink);
+    font: inherit;
+    font-size: var(--sl-text-sm);
+    line-height: 1.4;
+    text-align: start;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .menu > * + * {
+    border-top: 1px solid var(--rule-light) !important;
+  }
+  .menu :is(a, button):is(:hover, :focus-visible) {
+    border-inline-start-color: var(--pencil);
+    background: var(--selection);
+  }
+  .menu strong {
+    font-weight: 600;
+  }
+  .menu span {
+    color: var(--graphite);
+  }
+</style>

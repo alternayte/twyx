@@ -1,0 +1,6 @@
+[agents]
+default = "claude"
+
+[[check]]
+name = "syntax"
+command = "node --check src/session.js"

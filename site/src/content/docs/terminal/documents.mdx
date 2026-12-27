@@ -1,0 +1,41 @@
+---
+title: "Read Markdown documents"
+description: "Show a Markdown file in a tab, follow its links, and see it change as an agent writes it."
+clients: "TUI and desktop"
+sidebar:
+  order: 9
+---
+
+import Shot from "../../../components/Shot.astro";
+
+```sh
+twyx open README.md
+```
+
+A document shows a Markdown file in a tab of its own: headings, lists, tables, code and links.
+It reads the file again when the file changes, so you can read a plan while an agent writes it.
+
+<Shot name="document" alt="A Markdown document in twyx with headings, a code block, a link and a list" />
+
+| Key | What it does |
+|---|---|
+| `j`, `k` | scroll |
+| `space`, `ctrl-u` | the next page, the previous page |
+| `g`, `G` | the top, the end |
+| `tab`, `shift-tab` | choose a link |
+| `enter` | follow the link |
+| `e` | open the file in Neovim |
+| `a` | load the remote images (desktop app) |
+
+## Links
+
+- A link to a Markdown file of the project opens it as a document.
+- A link to another file of the project opens it in Neovim.
+- A link to a web address shows the address first. Press `enter` again to open it. Over SSH, the TUI copies it.
+
+## What a document does not do
+
+- HTML shows as its source. It never runs.
+- Images and links to files outside the project do not open.
+- A remote image loads only after you press `a`.
+- The TUI shows an image as its description.

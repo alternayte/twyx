@@ -1,0 +1,65 @@
+---
+title: "Add another agent"
+description: "Teach twyx an agent CLI it does not know, with one TOML file."
+sidebar:
+  order: 8
+---
+A rule file tells twyx how to recognise an agent, how to start it, and how to read its screen.
+Put it in `~/.config/twyx/agents/<kind>.toml`.
+
+```toml
+title = "My agent"
+processes = ["myagent"]
+command = ["myagent"]
+launch_with_prompt = ["myagent", "{prompt}"]
+resume = ["myagent", "--resume", "{session}"]
+headless = ["myagent", "--print", "{prompt}"]
+
+[[screen]]
+name = "question"
+state = "awaiting-approval"
+rows = 4
+all = ['Allow this command\?']
+
+[[screen]]
+name = "prompt"
+state = "awaiting-prompt"
+rows = 2
+all = ['^> ?$']
+```
+
+`title`, `processes` and `command` are required.
+A process name is the name that `ps -o comm` shows while the agent runs.
+This example is for an invented CLI named `myagent`. Use the options and the texts of your own.
+
+Now `twyx task new --agent myagent` works, and `default = "myagent"` does too.
+
+## How to write the screen rules
+
+1. Run the agent in a pane and bring it to the state, such as a question.
+2. Read what twyx sees:
+
+   ```sh
+   twyx pane read 12
+   ```
+
+3. Write a pattern for text that shows only in that state.
+4. Use `rows` to look only at the last rows, so that old output does not match.
+
+The rules run in order. The first one that matches gives the state.
+If none matches, the screen gives no state, and the pane is often `unknown`. So write a rule for each state.
+Each rule needs `all` or `any`.
+
+## Better than screen rules
+
+If the agent can report its own state with OSC 7501, set `reports_state = true`.
+If the agent has hooks, let them call `twyx notify`:
+
+```sh
+twyx notify working --agent myagent
+twyx notify awaiting-prompt --agent myagent
+```
+
+[The reference](/reference/agent-rules/) has each field.
+
+A file with the name of a built-in kind, such as `claude.toml`, replaces that kind.

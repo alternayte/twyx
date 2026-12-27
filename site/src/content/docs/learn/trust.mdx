@@ -1,0 +1,71 @@
+---
+title: "What twyx does and does not do"
+description: "The network, your keys, the files of a repository, agents and approvals, and what a person with your account can do."
+sidebar:
+  order: 5
+  label: "Trust and privacy"
+---
+
+import Shot from "../../../components/Shot.astro";
+
+## The network
+
+twyx reaches the network only after an action of yours.
+
+| What | When | With |
+|---|---|---|
+| GitHub issues and pull requests | You open the `from` field of a new task, or start a task from an issue or a pull request. | `gh`, with its own sign-in |
+| The state of a pull request | You watch it: you open it from twyx, start a task from it, or press `w` in the landing view. | `gh` |
+| A push or a merge | You press the key and confirm it, or you run `twyx review push`. | `git`, `gh` |
+| Pushes of a fix-until-ready loop | You start the loop. It pushes its branch after a step whose checks pass. | `git` |
+| Another machine | You add it to your config. | `ssh`, with your config and keys |
+| Your away command | You set `[notifications] command`. | the command that you wrote |
+| A remote image in a document | You press `a` in the desktop app. | `curl` |
+
+twyx has no account and no telemetry: it sends no usage data and no crash reports. It does not look for updates.
+The programs that you run in the panes do what they do.
+
+## Agents
+
+- twyx never answers an agent's approval or question.
+- twyx adds no option that skips an agent's permissions.
+- The review and the landing view send text to an agent only when the agent waits for a prompt. If it does not, the text goes to your clipboard. `twyx pane send` types at once, as you would.
+- An agent that reviews code cannot mark a change as reviewed, and it cannot keep its own finding.
+- twyx does not put an agent in a sandbox. An agent can do what your user can do, as in any terminal.
+
+## Files from a repository
+
+A repository can hold commands for twyx: checks, a worktree setup and recipes.
+twyx runs none of them until you trust the file.
+It shows you the file first.
+
+<Shot name="check-trust" alt="A dialog shows each command of the repository's check file and asks if you trust it" />
+
+The trust belongs to the exact text of the file.
+When the file changes, twyx asks again.
+It does not cover the scripts that the commands run. If `npm test` starts to do something else, twyx does not ask.
+
+`.worktreeinclude` needs no trust, because it only copies files.
+
+## Text from a pane
+
+The output of a program is untrusted.
+twyx never makes a shell command from it.
+
+- A program can set your clipboard only while its pane has the focus. No program can read it. [Clipboard rules](/reference/config/#clipboard)
+- In a program that knows bracketed paste, as most shells do, a paste cannot end early and run what follows. In another program, each line end in the paste is an `enter`. Other control characters become spaces.
+- A link in a document shows its address before it opens.
+- The text of an issue or a review comment shows to you in full before it goes to an agent.
+
+## What is on your disk
+
+- The history of each pane is in `~/.local/state/twyx/history`. Only your user can read it. It holds what the programs printed, secrets too. [Turn it off or delete it](/terminal/history/)
+- The database holds layouts, agent sessions, review marks and notes.
+- The review writes Git refs under `refs/twyx`. A normal push does not send them.
+
+## Who can control twyx
+
+The socket is in a directory with mode `0700`, so only your user reaches it.
+Each process of your user that reaches the socket can run commands as you.
+It can read each pane and type into it, so it can also answer an agent's approval.
+An agent sandbox that allows the socket holds nothing back.

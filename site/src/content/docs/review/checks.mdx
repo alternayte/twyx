@@ -1,0 +1,98 @@
+---
+title: "Checks"
+description: "Run your tests as a named check, and know if the result still belongs to the files you have now."
+keys: "ctrl-g e"
+clients: "TUI and desktop"
+sidebar:
+  order: 3
+---
+
+import Shot from "../../../components/Shot.astro";
+
+"The tests passed" is only useful when you know on which files.
+A check is a command whose result belongs to the exact source it ran on.
+When a file changes, the result shows as `stale`.
+
+## Add a check
+
+For a repository, in `.twyx/checks.toml`:
+
+```toml
+[[check]]
+name = "test"
+command = "npm test"
+timeout = 900
+land = true
+```
+
+For all your worktrees, put the same table in `~/.config/twyx/config.toml`.
+
+| Key | Meaning |
+|---|---|
+| `name` | the name you run it by |
+| `command` | a command for `/bin/sh`, run in the directory of the worktree |
+| `timeout` | seconds. Optional. |
+| `land` | `true`: a [landing](/review/landing/) needs this check to pass |
+
+## Trust it
+
+twyx runs a check of a repository only after you trust the file.
+
+```sh
+twyx check trust
+```
+
+<Shot name="check-trust" alt="A dialog shows the commands of the repository's check file and asks for your trust" />
+
+## Run it
+
+`ctrl-g e` lists the checks.
+
+<Shot name="checks" alt="The list of checks with their last results and keys to run, open, cancel and trust" />
+
+| Key | What it does |
+|---|---|
+| `enter` | run the check |
+| `o` | show the pane of its last run |
+| `x` | cancel it |
+| `t` | trust the repository's file |
+
+From a shell, `twyx check run` waits, and exits with an error unless the check passes:
+
+```sh
+twyx check run test && twyx review push
+```
+
+## The results
+
+| Result | Meaning |
+|---|---|
+| `pass` | the command exited with 0, and the files did not change during the run |
+| `fail` | the command exited with another code, and the files did not change during the run |
+| `inconclusive` | the files changed during the run. [What to do](/troubleshoot/agents/#a-check-is-always-inconclusive) |
+| `timed out` | the time limit passed, and twyx ended the command |
+| `cancelled` | you stopped it |
+| `stale` | the files changed after the result |
+
+```sh
+twyx check status
+```
+
+```
+syntax  fail, exit 1
+test    stale (was pass), exit 0
+```
+
+## How twyx knows that files changed
+
+Before and after each run, twyx takes the *source key*: the Git tree ID of the tracked files and the untracked files that Git does not ignore.
+The same files give the same key, in each branch and each worktree.
+A file that Git ignores does not count.
+
+A pass is evidence, not proof. It says that the command exited with 0 on that source.
+
+## Where checks are used
+
+- A [landing](/review/landing/) needs the checks with `land = true`.
+- A [loop](/agents/loops/) runs its checks after each step.
+- An agent can run them itself with `twyx check run`. A loop then uses that result again.

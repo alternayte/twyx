@@ -1,0 +1,77 @@
+---
+title: "Detach, restart and resume"
+description: "What is still there after you detach, lose the connection, update twyx or restart the computer, and how to get an agent back."
+clients: "TUI and desktop"
+sidebar:
+  order: 2
+  label: "Coming back"
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+The panes do not belong to the window that you see them in.
+So most things that close a window change nothing.
+
+| What happened | What to do | What you find |
+|---|---|---|
+| You detached with `ctrl-g d` | run `twyx` | everything as it was |
+| The terminal closed, or the connection dropped | run `twyx` again, on the same computer | everything as it was |
+| You updated twyx | run `twyx` | everything as it was, and the new version |
+| The daemon stopped | run `twyx` | everything as it was. The programs ran on without it. |
+| The computer restarted | run `twyx` | the same tabs and panes, with new shells and the old output above them |
+
+## After a restart of the computer
+
+A restart ends each program, and no tool can change that.
+twyx brings back what it can:
+
+- **A shell** starts again by itself, in its last directory. Its old output is above the prompt.
+- **A pane that ran a command**, such as a dev server, shows its old output. `ctrl-g p a` runs the command again.
+- **An agent** shows its old output. `ctrl-g p e`, then `y`, resumes its session.
+- **Neovim** does not start again. Start it in the shell, or press `ctrl-g p a` if it was the command of the pane.
+
+twyx does not start with the computer. The first `twyx` brings all this back.
+
+## Get an agent's session back
+
+An agent CLI stores its own conversations. twyx stores only which one ran in which pane.
+
+<Steps>
+
+1. **Install the integration once**, before you need it.
+
+   ```sh
+   twyx integration install claude
+   ```
+
+   It tells twyx the session. Sessions that started before this are not known.
+
+2. **After the restart**, go to the pane and press `ctrl-g p e`, then `y`. `a` in place of `y` resumes all agents of the workspace.
+   twyx runs the resume command of the agent, for example `claude --resume <session>`.
+
+3. **To resume all agents without a key**, add this to `~/.config/twyx/config.toml`:
+
+   ```toml
+   [agents]
+   resume-after-restart = true
+   ```
+
+</Steps>
+
+A resumed agent has its conversation, but it does not go on by itself.
+Tell it to continue. A command that it ran at the time of the restart is gone.
+
+Codex and Cursor CLI tell twyx the session when a turn ends, and OpenCode when its first turn starts.
+If the computer restarts before that, twyx does not know it. Use the resume list of the agent then.
+
+## A loop after a restart
+
+The loop stops as `pane lost` and waits in the inbox. `c` starts a fresh step.
+
+## When something is missing
+
+- The tabs are there, but the panes ended after you logged out of a Linux server: [keep panes after you log out](/remote/ssh/#keep-panes-after-you-log-out).
+- The old output is not there: the history is off, or the pane started with `--no-history`. [Pane history](/terminal/history/)
+- twyx shows another workspace: run `twyx` in the directory of the project, or press `ctrl-g s`.
+
+[Why this works](/learn/architecture/)

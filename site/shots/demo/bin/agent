@@ -1,0 +1,152 @@
+#!/bin/sh
+# A stand-in for an agent CLI, linked as claude, codex, opencode and pi. It
+# prints a sample transcript and reports its state on its terminal with
+# OSC 7501, as agent CLIs do. It calls no model.
+kind=${0##*/}
+place=$(basename "$PWD")
+prompt=$1
+case "$prompt" in -*) prompt= ;; esac
+
+say() { printf '\033]7501;state=%s\033\\' "$1"; }
+ask() { printf '\033]7501;state=blocked:kind=%s:msg=%s\033\\' "$1" "$(printf %s "$2" | base64)"; }
+title() { printf '\033]2;%s\033\\' "$1"; }
+user() { printf '\n\033[90m›\033[0m \033[1m%s\033[0m\n\n' "$1"; }
+line() { printf '  %s\n' "$1"; }
+tool() { printf '  \033[34m%s\033[0m %s\n' "$1" "$2"; }
+note() { printf '    \033[90m%s\033[0m\n' "$1"; }
+wait_here() { while IFS= read -r typed; do answer "$typed"; done; exit 0; }
+ready() { say "${1:-done}"; printf '\n\033[90m›\033[0m '; }
+answer() {
+  say working
+  printf '\n'
+  tool Read package.json
+  line "The tests need a clock that they can set."
+  sleep 3
+  printf '\n'
+  tool Bash "npm install --save-dev fake-timers"
+  printf '\n'
+  line "Run this command?"
+  printf '\n'
+  printf '  \033[34m1. Yes\033[0m\n'
+  line "2. No, and say what to do instead"
+  ask permission "Run npm install --save-dev fake-timers?"
+}
+
+# twyx looks for the agent's process twice a second.
+sleep 1
+[ -t 1 ] && printf '\033[90m  %s, a sample agent\033[0m\n' "$kind"
+
+if [ -n "$TWYX_LOOP" ]; then
+  say working
+  title "next item of PLAN.md"
+  user "Do the next open item of PLAN.md."
+  tool Read PLAN.md
+  item=$(grep -n -m1 '^- \[ \]' PLAN.md)
+  line "The next open item: ${item#*\] }"
+  sleep 2
+  number=${item%%:*}
+  sed "${number}s/\[ \]/[x]/" PLAN.md > .plan && cat .plan > PLAN.md && rm .plan
+  tool Edit "PLAN.md, line $number"
+  git commit --quiet --all --message "${item#*\] }"
+  tool Bash "git commit"
+  left=$(grep -c '^- \[ \]' PLAN.md)
+  if [ "$left" = 0 ]; then twyx step done done --note "${item#*\] }"
+  else twyx step done continue --note "${item#*\] }"; fi
+  ready done
+  wait_here
+fi
+
+case "$prompt" in
+*"twyx review note add"*)
+  say working
+  title "review of $place"
+  user "Review the changes of this branch."
+  tool Bash "git diff main"
+  sleep 1
+  twyx review note add src/session.js --lines 14-16 --text "A clock that jumps back makes an old session valid again. Compare with a monotonic time, or store the last use." >/dev/null 2>&1
+  tool Bash "twyx review note add src/session.js --lines 14-16"
+  twyx review note add test/session.test.js --lines 13-15 --text "Nothing tests the second before the end." >/dev/null 2>&1
+  tool Bash "twyx review note add test/session.test.js --lines 13-15"
+  printf '\n'; line "Two findings. I changed no file."
+  ready done
+  wait_here ;;
+esac
+
+case "$kind-$place" in
+claude-fix-session-expiry)
+  say working
+  title "fix session expiry"
+  user "Sessions end after one minute. They must last an hour."
+  tool Read src/session.js
+  [ -n "$prompt" ] && sleep 4
+  line "SESSION_TTL is 60 seconds. The comparison also"
+  line "keeps a session in the second it ends."
+  printf '\n'
+  tool Edit "src/session.js"
+  note "SESSION_TTL = 60 * 60"
+  note "return now >= session.expiresAt"
+  tool Edit "test/session.test.js"
+  note "a session ends on its last second"
+  tool Bash "node --test"
+  note "5 passed, 0 failed"
+  printf '\n'
+  line "A session lasts one hour now, and it ends on"
+  line "its last second."
+  ready done ;;
+codex-rate-limit)
+  say working
+  title "rate limit"
+  user "Refuse a sixth wrong password in a minute."
+  tool Read src/auth.js
+  line "login has no memory of failed tries. I add a counter per user"
+  line "with a window of one minute."
+  printf '\n'
+  tool Edit src/limit.js
+  tool Edit src/auth.js
+  tool Bash "node --test" ;;
+*-login*)
+  say working
+  title "sign-in fails after an hour"
+  user "$prompt"
+  tool Read src/session.js
+  tool Read src/auth.js
+  if [ "$kind" = claude ]; then
+    line "SESSION_TTL is 60 seconds, and a session is valid in the second it ends."
+    printf '\n'
+    tool Edit src/session.js
+    tool Edit test/session.test.js
+    tool Bash "node --test"
+    printf '\n'
+    line "Fixed, with a test for the last second."
+    ready done
+  else
+    line "I look for the place that decides when a session ends."
+    printf '\n'
+    tool Bash "git log -p src/session.js"
+  fi ;;
+claude-harbor-web)
+  title "sign-in form"
+  user "Build the sign-in form."
+  tool Read src/index.html
+  line "The form needs a check of its fields before it sends them."
+  printf '\n'
+  tool Bash "npm install zod"
+  printf '\n'
+  line "Run this command?"
+  printf '\n'
+  printf '  \033[34m1. Yes\033[0m\n'
+  line "2. No, and say what to do instead"
+  ask permission "Run npm install zod?" ;;
+*)
+  if [ -n "$prompt" ]; then
+    say working
+    title "$(printf %s "$prompt" | head -1 | cut -c1-32)"
+    user "$(printf %s "$prompt" | head -1)"
+    tool Read README.md
+    line "I read the sources first."
+  else
+    title "$place"
+    ready idle
+  fi ;;
+esac
+wait_here

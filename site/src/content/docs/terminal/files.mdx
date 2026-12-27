@@ -1,0 +1,49 @@
+---
+title: "Find and open files"
+description: "Open a file by name, search the text of a project, and open both in your own Neovim."
+keys: "ctrl-g o"
+clients: "TUI and desktop"
+sidebar:
+  order: 8
+---
+
+import Shot from "../../../components/Shot.astro";
+
+twyx has no editor.
+It opens files in the Neovim that runs in the workspace.
+When none runs, it starts one in a new pane.
+
+## By name
+
+`ctrl-g o` lists the files of the workspace.
+Type a part of the path, and press `enter`.
+
+<Shot name="open-file" alt="The file list, narrowed by a typed query, over a workspace" />
+
+A Markdown file opens as a [document](/terminal/documents/).
+
+## By text
+
+`ctrl-g /` finds text in the files.
+`enter` opens the line in Neovim.
+
+<Shot name="find-in-files" alt="The find list shows each matching line with its file and line number" />
+
+A query with no capital letter ignores the case.
+
+## By a click
+
+`ctrl`-click on a path in the output of a program opens it at its line. [The mouse](/terminal/mouse/#open-what-is-under-the-pointer)
+
+## Which files are in the list
+
+- In a Git repository: the tracked files, and the untracked files that Git does not ignore.
+- In a plain directory: the files that its ignore files do not hide.
+- In the `default` workspace, at your home directory: none. Open a project first.
+
+## The file tree
+
+The desktop app has a file tree in its sidebar.
+`ctrl-g F` or `cmd-shift-e` shows it.
+
+<Shot name="desktop-files" alt="The desktop app with a file tree in the sidebar" />

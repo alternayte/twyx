@@ -134,4 +134,4 @@ A check from the repository's `.twyx/checks.toml` runs only after the user trust
 
 ## Use the API
 
-Programs can send JSON requests to the daemon socket directly. The twyx documentation describes API v1 in `docs/api.md`.
+Programs can send JSON requests to the daemon socket directly. https://twyx-docs.pages.dev/automate/api.md describes API v1.

@@ -1,0 +1,76 @@
+---
+title: "Scroll, search and copy"
+description: "Read old output with the wheel, find text in the whole history, and copy it to your clipboard."
+keys: "ctrl-g c"
+clients: "TUI and desktop"
+sidebar:
+  order: 6
+---
+
+import Shot from "../../../components/Shot.astro";
+
+## Scroll
+
+Turn the wheel over a pane.
+The frame shows where you are: the lines above the bottom, and the lines of history.
+
+<Shot name="scrolled" alt="A pane scrolled back through a log. Its lower frame shows the position in the history" />
+
+- New output does not move your view. The frame counts it as `12 new`.
+- Click the count to go back to the bottom.
+- When you type or paste, the pane goes to the bottom by itself.
+
+A pane keeps 10,000 lines. [Keep more](/terminal/history/#how-many-lines)
+
+## Search
+
+`ctrl-g c` opens copy mode.
+Press `/`, type the text, and press `enter`.
+
+<Shot name="copy-search" alt="Copy mode with a search: the matches in the log are marked and the bottom row shows the match count" />
+
+| Key | What it does |
+|---|---|
+| `/` | search down, toward new output |
+| `?` | search up, toward old output |
+| `n`, `N` | the next match, and the other way |
+| `esc` | leave copy mode |
+
+Copy mode starts at the bottom, so use `?` to find the newest match first.
+The search covers the whole history and goes on from the other end.
+A query with a capital letter matches the case.
+
+## Select and copy with keys
+
+In copy mode, the cursor moves with the keys of vim.
+Press `v` to start, move, and press `y` to copy.
+
+<Shot name="copy-select" alt="Copy mode with a selection over several lines of a log" />
+
+| Key | What it does |
+|---|---|
+| `v`, `V` | select characters, select whole lines |
+| `y` or `enter` | copy and leave |
+| `w` `b` `e`, `W` `B` `E` | move by words |
+| `0`, `$` | the start and the end of the line |
+| `g`, `G` | the top and the bottom |
+| `ctrl-u` `ctrl-d`, `ctrl-b` `ctrl-f` | half a page, a page |
+| `[`, `]` | the shell prompt above, below |
+
+`[` and `]` need a shell that marks its prompts with OSC 133.
+The shell integration of most modern terminals does that.
+
+## Select and copy with the mouse
+
+Click the pane if it does not have the focus. Then drag over the text.
+The TUI copies it when you let go. In the desktop app, press `cmd-c`, or `ctrl-shift-c` on Linux.
+
+- A long line that wraps copies as one line.
+- Drag past the edge of the pane to select more than one screen.
+- In a program that uses the mouse, hold `shift`.
+
+## Where the copy goes
+
+The TUI sends the copy to your terminal with OSC 52, which also works over SSH.
+On your own computer, it also uses `pbcopy`, `wl-copy`, `xclip` or `xsel`.
+If nothing arrives in your clipboard, read [Copy does not work](/troubleshoot/terminal/#copy-does-not-reach-the-clipboard).

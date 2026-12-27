@@ -1,0 +1,74 @@
+---
+title: "Start a task"
+description: "Make a branch, a worktree and an agent with a prompt in one step, from your words, an issue or a pull request."
+keys: "ctrl-g w t"
+clients: "TUI and desktop"
+sidebar:
+  order: 6
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+A task is new work in its own worktree, with an agent and a first prompt.
+
+```sh
+twyx task new --name rate-limit --agent claude --prompt "Limit the sign-in to five attempts a minute."
+```
+
+twyx makes the branch `rate-limit`, makes its worktree, runs the [setup](/projects/setup/) if you trust it, and starts the agent with the prompt.
+
+In a client, press `ctrl-g w`, then `t`.
+
+<Shot name="new-task" alt="The form for a new task with fields for the name, the start, the agent, the count and the prompt" />
+
+## From a GitHub issue
+
+```sh
+twyx task new --issue 42 --agent claude
+```
+
+The number and the title name the branch, such as `42-sessions-end-early`. The text becomes the prompt.
+When you open a pull request from this task, its text has `Closes #42`.
+
+In the form, go to the `from` field.
+It lists the open issues and pull requests.
+
+<Shot name="task-issues" alt="The from field lists the open issues and pull requests of the repository" />
+
+In the form, you see the whole prompt before the agent starts, and you can edit it.
+
+<Aside type="caution" title="Read the issue first">
+Anyone can write an issue on a public repository, and its text steers your agent. `twyx task new --issue` prints the prompt and starts the agent at once. Use the form for an issue that you did not read.
+</Aside>
+
+<Shot name="task-issue" alt="The form filled from an issue: its title is the name and its text is the prompt" />
+
+This needs [`gh`](https://cli.github.com), signed in.
+
+## From a pull request
+
+```sh
+twyx task new --pr 57 --agent codex
+```
+
+The new worktree has the branch of the pull request, from a fork too.
+twyx watches its CI state. [Landing](/review/landing/)
+
+## Several agents, one prompt
+
+```sh
+twyx task new --name login --agent claude --agent codex --prompt "Fix the login timeout."
+```
+
+Each agent gets its own branch and worktree.
+`--count 3` makes three worktrees with the same agent.
+[Compare agents on one task](/tutorials/parallel-agents/)
+
+## Without an agent
+
+`--agent shell` gives you the worktree and a shell.
+
+## As a loop
+
+`--loop --cap 10` runs the agent as a [loop](/agents/loops/) in the new worktree.

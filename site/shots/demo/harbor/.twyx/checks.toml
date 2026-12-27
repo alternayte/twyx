@@ -1,0 +1,5 @@
+[[check]]
+name = "test"
+command = "node --test"
+timeout = 120
+land = true

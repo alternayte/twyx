@@ -1,0 +1,70 @@
+---
+title: "Connect an agent"
+description: "Install the hooks that give twyx the exact state and the session of an agent CLI."
+sidebar:
+  order: 2
+  label: "Integrations"
+---
+
+import { Aside } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+An integration is a small change to the agent's own config.
+Its hooks call `twyx notify`, so twyx knows the state and the session.
+
+## What you get
+
+- The session to [resume](/agents/run-an-agent/#resume-after-a-restart) after a restart.
+- Exact states for OpenCode and for older versions of the others.
+- The exact end of a turn for Cursor CLI.
+- The twyx skills in the agent's skill directory, so the agent can [use twyx itself](/automate/skills/).
+
+Claude Code, Codex and Pi report their state without it. They need it only for resume and the skills.
+
+## Install one
+
+```sh
+twyx integration install claude
+```
+
+twyx shows the exact change first. It writes nothing until you agree.
+
+<Shot name="integrations" alt="The first start of twyx offers to connect the agent CLIs that are on the PATH" />
+
+| Agent | Name | File that changes |
+|---|---|---|
+| Claude Code | `claude` | `~/.claude/settings.json` |
+| Codex | `codex` | `~/.codex/config.toml` |
+| Cursor CLI | `cursor` | `~/.cursor/hooks.json` |
+| OpenCode | `opencode` | `~/.config/opencode/plugins/twyx.ts` |
+| Pi | `pi` | `~/.pi/agent/extensions/twyx.ts` |
+
+The install also writes two files into the agent's skill directory: `skills/twyx/SKILL.md` and `skills/twyx-setup/SKILL.md`.
+
+Restart the agent after the install.
+
+## Check it
+
+```sh
+twyx integration status
+```
+
+```
+claude  not installed  (~/.claude/settings.json)
+codex  not installed  (~/.codex/config.toml)
+cursor  not installed  (~/.cursor/hooks.json)
+opencode  not installed  (~/.config/opencode/plugins/twyx.ts)
+pi  not installed  (~/.pi/agent/extensions/twyx.ts)
+```
+
+## Remove it
+
+```sh
+twyx integration remove claude
+```
+
+This shows the change too, and asks first.
+
+<Aside title="Cursor CLI">
+The hook that marks the end of a turn does not fire in each version of Cursor CLI. If a loop step with Cursor CLI never ends, remove the integration. The steps then run in its print mode.
+</Aside>

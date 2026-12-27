@@ -1,0 +1,78 @@
+---
+title: "twyx does not start or does not connect"
+description: "The daemon, the desktop app, old panes after an update, and where the logs are."
+sidebar:
+  order: 1
+  label: "Start and connect"
+---
+Begin with these two commands:
+
+```sh
+twyx daemon status
+twyx daemon log --lines 100
+```
+
+The first one says if the daemon runs, and names each error in your config.
+The second one prints the end of its log.
+
+## `twyx: command not found`
+
+The directory of the program is not on your `PATH`.
+Add it, and open a new shell. [Install](/start/install/#install-a-release)
+
+## twyx says that it already runs in a pane
+
+You typed `twyx` in a twyx pane.
+The pane is already in twyx, so press `ctrl-g` for a command.
+To see another project, use `twyx open <path>`.
+
+`twyx --nested` attaches a client in the pane all the same.
+
+## The client says `reconnecting to the daemon…`
+
+The daemon stopped, and the client starts a new one.
+It tries for one minute. The panes keep running.
+`ctrl-g d` leaves.
+
+If it does not connect, read the log.
+
+## A new feature does not work after an update
+
+- The old daemon still runs. Stop it with `twyx daemon stop`, then start `twyx`.
+- An old client is still open. Quit each `twyx` and the desktop app, and start them again.
+- Two versions are installed. `which -a twyx` shows them.
+- The pane is older than the update. A pane keeps its old holder until it ends. Open a new pane.
+
+## Panes show as `lost`
+
+You went back to an older version, or a holder ended.
+The history of the pane is still on disk. `ctrl-g p a` runs the pane again.
+
+`twyx daemon status` lists holders that are too old for the daemon.
+`twyx daemon kill-legacy` ends them **and the programs in them**.
+
+## The desktop app does not start the daemon
+
+The app starts the `twyx` in its own directory.
+Put `twyx` and `twyx-desktop` in the same directory, from the same version.
+
+On Linux, the app also needs a Vulkan driver, fontconfig, libxkbcommon, libxkbcommon-x11 and libwayland-client.
+
+## An error about the runtime directory
+
+twyx refuses a runtime directory that other users can open, or that belongs to another user.
+The message names the directory. Its mode must be `0700`:
+
+```sh
+chmod 700 /tmp/twyx-$(id -u)
+```
+
+## Report a bug
+
+Open an [issue on GitHub](https://github.com/alternayte/twyx/issues) with:
+
+- the output of `twyx --version` and `twyx doctor`
+- the name of your terminal and your system
+- the end of the log
+
+Read the log first. It can hold paths and names from your computer.

@@ -1,0 +1,73 @@
+---
+title: "Work through a plan with a loop"
+description: "Write a plan, let an agent do one item at a time in fresh sessions, with your tests between the steps."
+sidebar:
+  order: 3
+  label: "A loop through a plan"
+---
+
+import { Steps } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+A loop is good for work that you can write as a list: a migration, a set of similar fixes, missing tests.
+
+<Steps>
+
+1. **Write the plan.**
+   Create `PLAN.md` in the repository, and commit it.
+   Each item must be small enough for one session, and must leave the tests green.
+
+   ```text
+   # Move the session code to TypeScript
+
+   - [ ] src/session.js
+   - [ ] src/auth.js
+   - [ ] src/server.js
+
+   Rules: keep the public functions the same. Do not change the tests.
+   ```
+
+2. **Set the agent's permissions.**
+   twyx never approves something for you.
+   If the agent asks before it runs `npm test`, the loop waits in the inbox each time.
+   Allow the commands that you accept in the agent's own config, `twyx step done` too. For Claude Code, that is `permissions` in `.claude/settings.json`.
+
+3. **Start the loop in a new worktree.**
+
+   ```sh
+   twyx task new --name typescript --agent claude --loop --cap 5 --check test \
+     --prompt "Read PLAN.md. Do the first open item only. Mark it done. Run: twyx check run test. Commit. If no item is open, report done."
+   ```
+
+   The plan has three items. A cap of five leaves room for a problem.
+
+4. **Leave it.**
+   The daemon runs the loop. You can close the terminal.
+
+   <Shot name="loop-running" alt="A loop step at work in its pane, with the step count in the sidebar" />
+
+5. **Look at what it did.**
+
+   ```sh
+   twyx loop list
+   twyx loop show 1
+   ```
+
+   Each step has its report, its note and the result of the check.
+
+6. **Answer when it waits.**
+   When a step is blocked or the cap is reached, the inbox has an item.
+   Press `enter` to answer the agent in its pane, or `c` to start a fresh step.
+
+   <Shot name="loop-inbox" alt="The inbox with a loop that reached its cap" />
+
+7. **Review and land it** as any branch: `ctrl-g v`, then `ctrl-g L`.
+
+</Steps>
+
+## Write a good step prompt
+
+- Say *one item only*. If not, the first session tries to do them all.
+- Say when the work is done, so that the last step reports `done`.
+- Name the check to run, as the last thing before the commit. If no file changes after it, the loop uses that result and does not run the check again.
+- Ask for a commit in each step. The next step starts from a clean state.

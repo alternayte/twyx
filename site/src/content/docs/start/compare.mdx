@@ -1,0 +1,60 @@
+---
+title: "Compare twyx with other tools"
+description: "What twyx has that tmux, Zellij, Herdr and Orca do not, what they have that twyx does not, and when to use each."
+sidebar:
+  order: 6
+---
+These tools overlap.
+This page says where each one is the better choice.
+The facts about the others come from their own documentation in December 2026, and each section has the link.
+
+## At a glance
+
+| | twyx | tmux | Zellij | Herdr | Orca |
+|---|---|---|---|---|---|
+| Runs in | a terminal and a native desktop app | a terminal | a terminal | a terminal | a desktop app, with mobile apps |
+| Systems | macOS, Linux | macOS, Linux, BSD | macOS, Linux, Windows | macOS, Linux, Windows | macOS, Linux, Windows |
+| Panes outlive the client | yes | yes | yes | yes | yes |
+| Programs keep running when the server process restarts | yes, one process holds each pane | no | no, it restores the layout | with an experimental option | it restores the layout and the history |
+| Knows agent states | yes | no | no | yes | yes |
+| Worktree for each task | yes | no | no | yes | yes |
+| Review of each hunk in the tool | yes, in both clients | no | no | no page in its docs | yes |
+| Merge that tests the exact result without a pull request | yes, with your own check | no | no | no page in its docs | no page in its docs |
+| Plugins | no | through scripts | WebAssembly | yes | yes |
+| Built-in browser and editor | no | no | no | no | yes |
+| Licence | MIT | ISC | MIT | Apache-2.0 | MIT |
+
+## tmux
+
+[tmux](https://github.com/tmux/tmux/wiki) is on nearly every server, and it is stable.
+Use it when you need a multiplexer that is already there, or years of your own config.
+Use twyx when you want worktrees, agent states, review and checks as part of the workspace.
+You can [use both](/start/from-tmux-or-zellij/#use-both).
+
+## Zellij
+
+[Zellij](https://zellij.dev/documentation/) has a similar model of modes, plus plugins and session sharing.
+Use it when you want plugins, Windows, or a multiplexer with nothing about agents.
+In the one published measurement, twyx had lower latency and a lower memory peak than Zellij 0.44.0. [The numbers](/reference/performance/)
+
+## Herdr
+
+[Herdr](https://herdr.dev) is the closest tool.
+It also keeps agents in panes, shows their state and works over SSH.
+Use Herdr when you need Windows, plugins, images in panes, or more kinds of agents without setup.
+It also had the higher throughput and the lower median latency in the measurement of twyx 0.1.0.
+Use twyx when you want to read, check and land the changes in the same place, or when you want a native desktop app over the same panes.
+
+## Orca
+
+[Orca](https://orca.dev/docs) is a desktop environment for agents.
+It has a browser, an editor, mobile apps and links to Linear and Jira.
+Use Orca when you want all of that in one app.
+Use twyx when you live in a terminal, keep Neovim, and want a workspace that works over plain SSH.
+
+## When twyx is the wrong tool
+
+- You work on Windows. twyx has no Windows build.
+- You need images in panes. twyx does not show them.
+- You use GitLab, Linear or Jira for tasks. twyx reads issues and pull requests from GitHub only. A landing without a pull request works with any Git repository.
+- You want a tool that decides for you. twyx asks before it merges or removes something. It pushes only when you tell it to, or in a loop that you start for that.

@@ -1,0 +1,59 @@
+---
+title: "Appearance"
+description: "Light and dark, the accent colour, the sidebar, and the bell."
+clients: "TUI and desktop"
+sidebar:
+  order: 10
+---
+
+import Shot from "../../../components/Shot.astro";
+
+The TUI draws on the background and with the text colour of your terminal.
+It mixes its greys from them, so it fits your theme with no setup.
+The desktop app has its own light and dark sheet.
+
+<Shot name="desktop" alt="The desktop app with an agent, Neovim and a test pane beside the sidebar" />
+
+## Light and dark
+
+twyx follows your terminal, and the desktop app follows the system.
+The programs in the panes get the new colours too, so Neovim changes with them.
+
+To fix one:
+
+```toml
+[theme]
+variant = "light"
+```
+
+The values are `auto`, `light` and `dark`.
+
+## The accent colour
+
+One colour marks the focus.
+
+```toml
+[theme]
+accent = "#c8401c"
+```
+
+`twyx specimen` shows the colours and the marks on sample panes.
+`twyx specimen --paper light` shows them on a light sheet.
+
+## The sidebar
+
+`ctrl-g b` opens and closes it.
+Until you press it, the TUI opens the sidebar by itself when an agent runs and the terminal has at least 140 columns.
+After that, twyx keeps your choice.
+
+## The bell
+
+A bell in a pane rings your terminal.
+When you cannot see the pane, its tab and its rows in the sidebar show `♪` until you look. A row that shows an agent state keeps that mark.
+
+```toml
+[bell]
+audible = false
+```
+
+With `false`, the mark still shows.

@@ -1,0 +1,34 @@
+---
+title: "Known limits"
+description: "What twyx 0.5.0 does not do, and the numbers it stops at."
+sidebar:
+  order: 8
+---
+## What does not work
+
+- Panes do not show images.
+- twyx does not support Windows. It runs on macOS and Linux only.
+- Tasks and pull requests work with GitHub only. A landing without a pull request works with any Git repository.
+- A program that asks for key releases, with the kitty keyboard protocol, gets presses only.
+- The colour that a program sets for the cursor, with OSC 12, does not reach your terminal.
+- The keys of the number pad reach a program as the plain keys.
+- After you connect again over SSH, new panes get the SSH agent of the old connection. [A way around it](/remote/ssh/#keep-the-ssh-agent)
+- twyx forwards no ports and copies no files between machines.
+- The TUI has no file tree and no coloured syntax in the review. The desktop app has both.
+
+## Numbers
+
+| What | Limit |
+|---|---|
+| Scrollback of a pane | 10,000 lines. You can set up to 100,000. |
+| Scrollback of all panes together | 2 GiB |
+| One paste | 8 MiB. twyx cuts the rest and says so. |
+| Ports for each worktree | 10, between 21000 and 30999 |
+| Tabs and workspaces with a number key | 1 to 9 |
+| Output that a check keeps | the last 20 lines |
+| Time for the away command | 30 seconds |
+| One pane at a time | below 60 columns |
+
+## What is tested
+
+The [conformance list](https://github.com/alternayte/twyx/blob/main/docs/conformance.md) has each terminal feature that a test covers, and how.

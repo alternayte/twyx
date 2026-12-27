@@ -1,0 +1,93 @@
+---
+title: "Quick start"
+description: "Open a project, split a pane, run an agent, detach, and find everything still running when you come back."
+sidebar:
+  order: 3
+---
+
+import { Steps, Aside } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+This page takes you from an empty terminal to an agent that works beside your editor.
+[Install twyx](/start/install/) first.
+
+<Steps>
+
+1. **Start twyx in a repository.**
+
+   ```sh
+   cd ~/src/harbor
+   twyx
+   ```
+
+   twyx starts its daemon and shows the workspace of this repository, with one shell.
+   Outside a repository, it shows the workspace you used last.
+
+   <Shot name="first-screen" alt="twyx with one shell pane, a tab bar at the top, and a status bar that shows the key ctrl-g for commands" />
+
+2. **Offer or skip the integrations.**
+   When an agent CLI is on `PATH`, the first start offers to connect it.
+   The dialog lists each file that it changes. `twyx integration install` shows the changes in full.
+   Press `esc` to skip it. [You can install it later](/agents/integrations/).
+
+3. **Learn one key.**
+   The prefix is `ctrl-g`.
+   Every other key goes to the program in the pane.
+   Press `ctrl-g` and look at the bottom row: it lists what you can press next. `ctrl-g ?` lists all.
+
+   <Shot name="command-mode" alt="The bottom row of twyx in command mode lists the next keys, such as pane, tab, resize and copy" />
+
+4. **Split the pane and move.**
+   Press `ctrl-g`, then `n`. A second shell opens beside the first, in the same directory.
+   Press `ctrl-g`, then `h` or `l` to move between the two.
+
+   <Shot name="quick-split" alt="Two shells side by side in one tab. The right one has the focus and a blue frame" />
+
+5. **Run an agent.**
+   Type its command in a pane, for example `claude`.
+   twyx sees the agent and shows its state in the sidebar.
+   Press `ctrl-g`, then `b` to open and close the sidebar.
+
+   <Shot name="quick-agent" alt="A shell and an agent side by side. The sidebar lists the agent as idle" />
+
+   Type a prompt, as you always do.
+
+6. **Do something else.**
+   Press `ctrl-g`, then `t`, then `n` for a new tab.
+   When the agent needs you, twyx notifies you, and the item is in the inbox.
+   Press `ctrl-g`, then `i` to open it. Press `enter` on the item to go to the agent.
+
+   <Shot name="quick-inbox" alt="The inbox over the second tab has one item: the agent needs an approval to run npm install" />
+
+7. **Leave, and come back.**
+   Press `ctrl-g`, then `d` to detach. The panes keep running.
+   Close the terminal, too. Then open a new one and type `twyx`.
+   The panes are as you left them.
+
+</Steps>
+
+## The keys to remember
+
+| Keys | What they do |
+|---|---|
+| `ctrl-g ?` | show every key |
+| `ctrl-g :` | find any command or pane by name |
+| `ctrl-g n` | split |
+| `ctrl-g h` `j` `k` `l` | move to another pane |
+| `ctrl-g x` | close the pane |
+| `ctrl-g t n` | open a new tab |
+| `ctrl-g s` | switch workspace |
+| `ctrl-g i` | open the inbox |
+| `ctrl-g v` | review the changes |
+| `ctrl-g d` | detach |
+
+<Aside type="tip" title="The names on the bar">
+If you forget a key, press `ctrl-g :` and type what you want, such as `zoom`. The palette shows the key beside each command.
+</Aside>
+
+## Next steps
+
+- [Where twyx runs](/start/ways-to-run/): here, on a server, on both, or from a phone.
+- [Your first task](/tutorials/first-task/): give an agent its own worktree, review its work, and merge it.
+- [The names of things](/learn/names/): pane, tab, workspace, worktree and project.
+- [Change a key](/terminal/change-keys/).

@@ -1,0 +1,86 @@
+---
+title: "Panes and layouts"
+description: "Split, stack, float, zoom, resize and move panes."
+keys: "ctrl-g p"
+clients: "TUI and desktop"
+sidebar:
+  order: 1
+---
+
+import Shot from "../../../components/Shot.astro";
+
+A pane is one program in one terminal.
+`ctrl-g p` opens pane mode, and the bottom row shows its keys.
+
+<Shot name="pane-mode" alt="Pane mode in twyx: the bottom row lists keys to split, stack, float, zoom, close and run again" />
+
+## Open a pane
+
+| Keys | Where the pane goes |
+|---|---|
+| `ctrl-g n` or `ctrl-g p r` | to the right |
+| `ctrl-g p d` | below |
+| `ctrl-g p s` | in a stack with this pane |
+| `ctrl-g f n` | floating, over the tab |
+
+The new pane starts in the directory that the focused pane is in now.
+
+From a shell, `twyx pane new` opens a pane beside your own.
+It does not take the focus.
+
+```sh
+twyx pane new -- npm run dev
+twyx pane new --place down --cwd ~/src/api
+```
+
+## Move between panes
+
+- `ctrl-g` and `h`, `j`, `k`, `l` or an arrow goes to the pane on that side.
+- `ctrl-g ;` goes to the pane you were in before. Press it again to go back.
+- A click on a pane gives it the focus.
+
+## Stacks
+
+A stack shows one pane in full and the titles of the others.
+Use it for programs that you look at one at a time, such as servers and logs.
+
+<Shot name="stack" alt="A stack of panes: two panes show only their title rows and the third one is open below them" />
+
+`ctrl-g p s` adds a pane to the stack.
+Move up and down with `ctrl-g k` and `ctrl-g j`.
+
+## Floating panes
+
+A floating pane lies over the tab.
+`ctrl-g p f` or `ctrl-g f f` hides and shows all floating panes of the tab.
+
+<Shot name="float" alt="A floating pane with the Git status lies over a tab with a shell and Neovim" />
+
+`ctrl-g f` opens floating mode. In it, `h`, `j`, `k` and `l` move the pane.
+A key can open a program in a floating pane. [Run a program with a key](/terminal/change-keys/#run-a-program-with-a-key)
+
+## Zoom
+
+`ctrl-g z` shows one pane over the full tab, and shows the others again.
+The tab has a `Z` after its name while a pane is zoomed.
+
+<Shot name="zoom" alt="One zoomed pane fills the tab. The tab bar shows a Z after the name of the tab" />
+
+## Resize
+
+- Drag the line between two panes.
+- Or press `ctrl-g r`, then `h`, `j`, `k` or `l` until the size is right, then `esc`. The pane grows toward the side of the key. A pane at that edge shrinks.
+
+## Change places
+
+`ctrl-g m`, then `h`, `j`, `k` or `l` swaps the pane with the one on that side.
+In the desktop app, you can also drag a pane by its title. [The desktop app](/terminal/desktop/)
+
+## Close and run again
+
+`ctrl-g x` closes the pane.
+twyx asks first when a program runs in it.
+When you close the last pane of the workspace, the TUI exits.
+
+A pane whose command ended stays, with its output and its exit code.
+`ctrl-g p a` runs the command again. The old output stays above the new.

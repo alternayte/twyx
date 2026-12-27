@@ -1,0 +1,54 @@
+---
+title: "Get a second opinion before you merge"
+description: "One agent wrote the code. Let another one look for problems, then send the real ones back."
+sidebar:
+  order: 4
+  label: "A second opinion"
+---
+
+import { Steps } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+You have a branch that an agent wrote.
+You want other eyes on it before you spend your own.
+
+<Steps>
+
+1. Open the review in its workspace: `ctrl-g v`.
+
+2. Press `g`. Choose a different agent from the one that wrote the code.
+   In the extra line, say what worries you: "Look for races between two sign-ins."
+
+   <Shot name="reviewer" alt="The form that starts a reviewing agent" />
+
+3. Go on with other work. The inbox tells you when the review ends.
+
+4. Press `enter` on the item. The first finding of the open file shows. `]` goes to the next one.
+
+   <Shot name="review-findings" alt="A proposed note from an agent on a hunk" />
+
+5. Decide. Read the code under the finding, not only the text.
+   - It is right: `y`.
+   - It is right, but unclear: `e`, and write it better.
+   - It is wrong: `d`.
+
+6. Press `S`, and the number of the working agent, not of the reviewer.
+   twyx pastes your own notes and the findings that you kept. Press `enter` in its pane.
+
+7. When it is done, run the tests with `ctrl-g e`, and read the new hunks.
+
+</Steps>
+
+## What to expect
+
+- A review costs one session of the second agent. For a small change, read it yourself.
+- Some findings are wrong. A finding is a claim, not a fact, so dismiss freely.
+- No findings does not mean no problems. The agent can miss what you would see.
+
+## When it does not work
+
+- **No `review done` item comes:** open the tab of the review. The agent can still wait for an approval to run `git diff` or `twyx review note add`.
+- **The inbox says that files changed during the review:** the working agent went on, or the reviewer wrote to a file. Read the diff again before you trust the lines of a finding.
+- **`S` put the text into the clipboard:** the working agent was busy. Paste it when its turn ends.
+
+[All of the agent review](/review/agent-review/)

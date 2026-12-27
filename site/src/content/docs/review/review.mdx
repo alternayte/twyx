@@ -1,0 +1,82 @@
+---
+title: "Review the changes"
+description: "Read every change of a branch by hunk, leave notes for the agent, and see only what is new the next time."
+keys: "ctrl-g v"
+clients: "TUI and desktop"
+sidebar:
+  order: 1
+  label: "Review"
+---
+
+import Shot from "../../../components/Shot.astro";
+
+`ctrl-g v` opens the review of the worktree.
+It shows each change since the branch left its base, committed or not.
+
+<Shot
+  name="review"
+  eager
+  alt="The review: a list of changed files with their review state, and the diff of one file with a marked hunk"
+/>
+
+The *base* is the last commit that the branch and the base branch have in common.
+
+## Read and mark
+
+| Key | What it does |
+|---|---|
+| `j`, `k` | the next file, the previous file |
+| `n`, `p` | the next hunk, the previous hunk |
+| `space` or `enter` | mark the hunk as reviewed |
+| `f` | mark the file as reviewed |
+| `s` | one column or two |
+
+<Shot name="review-sides" alt="The review with the old and the new version of a file side by side" />
+
+twyx remembers the marks.
+When the agent changes a file after that, only the new changes show as unreviewed.
+You never read the same hunk two times, and you never miss one that changed.
+
+An agent cannot mark a hunk. The mark always says that you read it.
+
+## Leave a note for the agent
+
+Press `c` on a hunk and write the note.
+
+<Shot name="review-note" alt="A note under a hunk in the review asks for a better comment" />
+
+Then press `S`, and the number of the agent.
+twyx pastes all your notes into its prompt as one text, with the file and the lines.
+Go to the pane, read the text, and press `enter`. twyx never presses it for you.
+
+If the agent is busy, the text goes to your clipboard. The notes count as sent, so paste them when the agent is done.
+For OpenCode and Cursor CLI, this needs the [integration](/agents/integrations/), because twyx must be sure that the agent waits for a prompt.
+
+You can also let [another agent look first](/review/agent-review/): press `g`.
+
+## Commit from here
+
+`a` stages the hunk, `R` stages all reviewed files, and `C` commits. [Commit, push and open a pull request](/review/commit-and-push/)
+
+## From a shell
+
+```sh
+twyx review open     # show it in the client you used last
+twyx review status   # print the state
+```
+
+```
+base 13a78263d686 (merge-base with refs/heads/main)
+  docs/sessions.md  unreviewed, 1 hunk left; unstaged
+  src/session.js  partly reviewed, 1 hunk left; unstaged
+  test/session.test.js  unreviewed, 1 hunk left; unstaged
+```
+
+`twyx review note list` prints the notes, and `twyx review note add` writes one.
+
+A new file over 1 MiB shows no diff.
+
+## Where the marks are
+
+The marks are in the database and in a Git ref under `refs/twyx/review`.
+They are local. They do not change your branch, and a normal push does not send them.

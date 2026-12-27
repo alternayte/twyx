@@ -1,0 +1,69 @@
+---
+title: "Agent rule file"
+description: "Each field of a file that adds an agent kind or replaces a built-in one."
+sidebar:
+  order: 6
+---
+The file is `~/.config/twyx/agents/<kind>.toml`.
+Its name is the name of the kind, for `--agent` and for `[agents] default`.
+[Add another agent](/agents/custom-agent/) shows how to write one.
+
+| Field | Meaning |
+|---|---|
+| `title` | the name that twyx shows |
+| `processes` | the process names that mean this agent |
+| `command` | the program and its arguments that start it |
+| `launch_with_prompt` | the same, with `{prompt}` in one argument |
+| `resume` | how to resume a session, with `{session}` in one argument |
+| `headless` | how to run one task and exit, with `{prompt}`. A loop uses it when twyx cannot see the end of a turn. |
+| `integration` | the built-in integration that `twyx integration install` uses for it: `claude-code`, `codex`, `cursor`, `opencode` or `pi` |
+| `reports_state` | `true` when the agent reports its state with OSC 7501 |
+| `[[screen]]` | rules that read the state from the screen, in order |
+
+`title`, `processes` and `command` are required.
+
+## `[[screen]]`
+
+| Field | Meaning |
+|---|---|
+| `name` | a name for the rule |
+| `state` | `working`, `awaiting-approval` or `awaiting-prompt` |
+| `above` | look only above the last row that matches this pattern |
+| `rows` | look only at this many of the last rows that are not blank |
+| `all` | each pattern must match a row |
+| `any` | at least one pattern must match a row |
+| `none` | no pattern may match a row |
+
+Each rule needs `all` or `any`.
+A pattern is a regular expression in the syntax of the Rust `regex` crate. It matches one row at a time.
+The first rule that matches gives the state.
+
+## Example
+
+The rules for the approval and the end of a turn, as in the built-in file for Claude Code:
+
+```toml
+title = "Claude Code"
+processes = ["claude"]
+command = ["claude"]
+launch_with_prompt = ["claude", "{prompt}"]
+resume = ["claude", "--resume", "{session}"]
+headless = ["claude", "-p", "{prompt}"]
+integration = "claude-code"
+reports_state = true
+
+[[screen]]
+name = "permission dialog"
+state = "awaiting-approval"
+rows = 14
+all = ['Do you want to (proceed|make this edit|create|allow)', 'Esc to cancel']
+
+[[screen]]
+name = "turn done"
+state = "awaiting-prompt"
+above = '^❯'
+rows = 2
+all = ['^\S [A-Z][a-z]+ for (\d+h )?(\d+m )?\d+s\b']
+```
+
+The built-in files are in [the repository](https://github.com/alternayte/twyx/tree/main/crates/twyx-core/agents).

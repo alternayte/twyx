@@ -1,0 +1,83 @@
+---
+title: "Problems with agents, tasks and loops"
+description: "A wrong state, a session that does not resume, a task that does not start, and a loop that stops."
+sidebar:
+  order: 3
+  label: "Agents and loops"
+---
+## twyx does not see my agent
+
+`twyx pane list` shows if a pane has an agent session.
+
+- twyx finds an agent by the name of its process. A wrapper with another name hides it.
+- For an agent that twyx does not know, [add a rule file](/agents/custom-agent/).
+
+## The state is wrong
+
+`twyx inbox` prints the source of a state in brackets.
+
+- `program` or `integration`: the agent said so.
+- `screen`: twyx read it from the screen. A new version of the agent can look different. [Install the integration](/agents/integrations/), or update twyx.
+- `process`: twyx only knows that the agent runs.
+
+Update the agent, too. Claude Code since 2.1.358, Codex since 0.163 and Pi since 1.3.0 report their own state.
+
+## An agent does not resume after a restart
+
+- The integration was not installed when the session started.
+- `twyx integration status` shows an old version. Install it again.
+
+## A task's agent does not start
+
+The [setup](/projects/setup/) runs first. The agent starts only when it ends with exit code 0.
+Look at the setup pane in the new workspace.
+
+## A task's agent works without the setup
+
+The setup file of the repository is new or changed, and you did not trust it.
+twyx then skips it and starts the agent.
+Run `twyx worktree setup <branch>`.
+
+## Issues and pull requests do not show
+
+twyx uses `gh`.
+Run `gh auth status` in the repository.
+twyx works with GitHub only.
+
+## My notes went to the clipboard, not to the agent
+
+twyx was not sure that the agent waits for a prompt.
+
+- The agent works, or it asks for an approval. Wait for its turn to end, and paste.
+- twyx knows the state only from the screen, as with OpenCode and Cursor CLI. Install the [integration](/agents/integrations/).
+
+The notes count as sent, so a second `S` does not send them again.
+
+## A loop stopped
+
+`twyx loop show <id>` gives the reason.
+
+| Reason | What to do |
+|---|---|
+| stopped without a report | The agent ended its turn without `twyx step done`. Read the pane. Press `c` in the inbox to start a fresh step. If it happens again, look if the agent may run `twyx`: its permissions or its sandbox can block the command. |
+| pane lost | The program of the step is gone, for example after a restart of the computer. Press `c` to start a fresh step. |
+| a check failed | Read the output with `twyx check status <name>`. Fix it, or give it to the next step with `twyx loop continue <id> --answer`. |
+| cap reached | Press `c` for the same number of steps again. |
+| waiting on approval | The step asks you to approve the next one. Press `c`. |
+
+A loop that is `running` can wait too, when the inbox says `needs approval`: the agent asked for a permission.
+Answer in the pane, or [set its permissions](/agents/loops/#permissions).
+
+## A check does not run
+
+The file `.twyx/checks.toml` is new or changed.
+Run `twyx check trust`.
+
+## A check is always `inconclusive`
+
+Files changed while the check ran. An agent at work in the same worktree does that, and so does a check that writes files, such as a report or a snapshot.
+
+1. Run the check while no agent works in the worktree.
+2. Run `git status` after it. A file that is new or changed is the cause.
+3. If Git does not track the file, add it to `.gitignore`.
+4. If Git tracks it, let the check write somewhere else. `.gitignore` has no effect on a tracked file.

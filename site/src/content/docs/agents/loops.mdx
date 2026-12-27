@@ -1,0 +1,107 @@
+---
+title: "Loops"
+description: "Let an agent work through a plan in steps, each a fresh session, with checks between them and a limit you set."
+clients: "TUI and desktop"
+sidebar:
+  order: 7
+---
+
+import Shot from "../../../components/Shot.astro";
+
+An agent with a long session gets slow and forgets.
+A loop starts a new session for each step.
+It goes on until the agent reports that the work is done, or until the limit.
+
+## Start one
+
+Keep the state in a file, such as `PLAN.md`, because each step forgets the last one.
+
+```sh
+twyx loop start --agent claude --cap 10 --check test \
+  --prompt "Read PLAN.md. Do the next open item. Mark it done. Commit."
+```
+
+- `--cap` is the most steps it runs. It has no default, because it is the cost you accept.
+- `--check` names a [check](/review/checks/) that must pass after each step. Repeat it for more checks.
+
+In a client, find `new-loop` in the palette.
+
+<Shot name="loop-form" alt="The form for a new loop with the agent, the cap, the checks and the prompt" />
+
+## Watch it
+
+Each step runs in a pane. You can read along and type into it.
+
+<Shot name="loop-running" alt="A loop at work: the pane shows a step of the agent and the sidebar shows the step count" />
+
+```sh
+twyx loop list
+twyx loop show 1
+```
+
+```
+1  cap reached  claude  3/3  pane 6  ~/src/harbor  checks test  cap reached: 3 of 3 steps; last prompt: Do the next open item of PLAN.md.
+```
+
+`twyx loop show` prints each step: its report, its note, its source key and the result of each check.
+With `--json`, it has the prompts too.
+
+## How a step ends
+
+twyx adds the commands to the end of each prompt.
+The agent runs one of them:
+
+| Command | Meaning |
+|---|---|
+| `twyx step done continue` | go on with a fresh step |
+| `twyx step done done` | the work is finished |
+| `twyx step done blocked --question "…"` | the agent needs an answer from you |
+| `twyx step done approve --question "…" --next "…"` | the next step needs your approval |
+
+twyx runs the checks after the report, and then decides:
+
+```mermaid
+flowchart TD
+  step["A step ends with a report"] --> gate{"Do the checks pass?"}
+  gate -->|"yes, and it said continue"| next["A fresh step, while the cap allows it"]
+  gate -->|"yes, and it said done"| done["The loop ends"]
+  gate -->|"no, or it needs you"| inbox["The loop waits in your inbox"]
+```
+
+A step that ends without a report blocks the loop.
+A check that fails blocks it too. There is no second try, so do not use an unreliable check.
+
+## When it waits for you
+
+The inbox has an item.
+
+<Shot name="loop-inbox" alt="The inbox with a loop that reached its cap, and the key that lets it go on" />
+
+- `c` moves it on: it runs the approved step, or a fresh step. After the cap, it gives the same number of steps again.
+- `enter` goes to the pane. If the loop is `blocked` and the agent is still there, answer it there. The loop goes on when the agent reports again. For an approval or the cap, press `c`.
+- `a` takes an answer for the next step. It works when the agent is gone or the step ran without a session.
+
+`twyx loop continue 1 --answer "Use the old format."` gives an answer from a shell, in each case.
+
+## Stop it
+
+```sh
+twyx loop stop 1        # after the running step
+twyx loop stop 1 --now  # and end the agent
+```
+
+## Permissions
+
+twyx does not skip the agent's approvals.
+A step that asks for one waits in the inbox.
+For a loop that runs while you sleep, set the agent's own permissions first, and know what they allow.
+
+Allow `twyx step done` too. An agent that cannot run it cannot report, and the loop stops after the first step.
+A sandbox must let the agent reach the socket in `TWYX_SOCKET`. [What that means](/learn/trust/#who-can-control-twyx)
+
+## Interactive or not
+
+A step runs as a normal session when twyx can tell that a turn ended: the agent reports its own state, or its integration is installed.
+Without that, the step runs the agent's print mode, such as `cursor-agent -p`. You cannot type into it.
+
+[Tutorial: work through a plan](/tutorials/loop-through-a-plan/)

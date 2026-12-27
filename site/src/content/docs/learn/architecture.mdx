@@ -1,0 +1,88 @@
+---
+title: "The daemon, the holders and the clients"
+description: "Which process owns what, and why your panes keep running when a client, the connection or the daemon goes away."
+sidebar:
+  order: 1
+  label: "Processes"
+---
+twyx is three kinds of process.
+Each one can end without the others.
+
+```mermaid
+flowchart LR
+  tui["TUI: twyx"] -->|socket| daemon
+  desktop["Desktop app: twyx-desktop"] -->|socket| daemon
+  scripts["Scripts and agents: CLI, API"] -->|socket| daemon
+  daemon["Daemon: layouts, worktrees, agents, review, checks"] --> h1["Holder of pane 1"]
+  daemon --> h2["Holder of pane 2"]
+  h1 --> p1["your shell"]
+  h2 --> p2["an agent CLI"]
+  daemon --- db[("SQLite database")]
+```
+
+- **The daemon** is one process for each user. It owns the layouts, workspaces, agent states, the review, checks, loops and the database. It is the only process that opens the database.
+- **A holder** is one process for each pane. It owns the terminal of the pane, its screen and its scrollback. Your program runs under it.
+- **A client** shows the panes and sends your keys. The TUI and the desktop app are clients. Several clients can be open at once.
+
+The programs that you run in a pane never talk to a client directly.
+That is why they do not notice when you detach.
+
+## What survives what
+
+| Event | The program in a pane | Its history | The layout |
+|---|---|---|---|
+| You detach or close the terminal | keeps running | kept | kept |
+| The SSH connection drops | keeps running | kept | kept |
+| The daemon stops or restarts | keeps running | kept | kept |
+| twyx is updated | keeps running | kept | kept |
+| The computer restarts | ends | kept on disk | kept |
+| You close the pane | ends | deleted | changed |
+
+After a restart of the computer:
+
+- A shell starts again by itself, in its last directory, with its history above it.
+- An agent pane offers to resume its session. [Resume agents](/agents/run-an-agent/#resume-after-a-restart)
+- A pane that ran a command shows its history and offers to run the command again.
+
+- A loop stops as `pane lost` and waits in the inbox.
+
+twyx does not start with the computer. The first `twyx` command after a restart starts the daemon, and the shells come back then.
+
+On a Linux host, one setting decides if panes survive a logout. [Keep panes after you log out](/remote/ssh/#keep-panes-after-you-log-out)
+
+## Start and stop the daemon
+
+Each `twyx` command that needs the daemon starts it when none runs.
+You do not need to manage it.
+
+```sh
+twyx daemon status
+```
+
+```
+running pid 15195 with 1 pane
+log: ~/.local/state/twyx/logs/daemon.log
+```
+
+`twyx daemon stop` stops it. The panes keep running.
+The next `twyx` starts a new daemon, which takes over the panes.
+An open client starts one at once.
+
+## Several clients
+
+Each client has its own workspace, tab, scroll position, selection and search.
+Two clients can show the same tab.
+
+A terminal program has one size.
+So one client at a time holds the *size lease* of a tab, and the panes have the size that fits that client.
+The client that last had input in the tab gets it.
+Press a key in the other client, and the panes take its size.
+
+Only your own user can connect to the daemon. Two people can share a tab only through the same account.
+
+## Where the files are
+
+Your settings are in `~/.config/twyx`.
+The database, the pane history and the logs are in `~/.local/state/twyx`.
+The sockets are in a directory that only your user can read.
+[Files and paths](/reference/files/) lists each one.

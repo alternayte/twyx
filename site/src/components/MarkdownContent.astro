@@ -1,0 +1,13 @@
+---
+// The picture zoom, and the rank of the page in the search: a guide comes before a reference page that
+// has the same word in a table.
+import Default from "@astrojs/starlight/components/MarkdownContent.astro";
+import ImageZoom from "starlight-image-zoom/components/ImageZoom.astro";
+
+const reference = /^(reference|automate\/api)/.test(Astro.locals.starlightRoute.id);
+---
+
+<ImageZoom />
+<div data-pagefind-weight={reference ? "0.3" : "1"}>
+  <Default><slot /></Default>
+</div>

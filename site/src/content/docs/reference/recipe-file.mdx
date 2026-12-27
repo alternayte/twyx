@@ -1,0 +1,95 @@
+---
+title: "Recipe file"
+description: "Each table and field of a recipe, with its values and defaults."
+sidebar:
+  order: 5
+---
+A recipe is a TOML file in `~/.config/twyx/recipes/` or in `.twyx/recipes/` of a repository.
+[Recipes](/projects/recipes/) shows how to use one.
+
+When two recipes have the same name, the one of the repository is used, then yours, then the built-in one.
+twyx refuses a file with an unknown field, and names the line.
+
+## Top level
+
+| Field | Meaning | Default |
+|---|---|---|
+| `name` | the name you run it by | the name of the file |
+| `description` | text for the list | none |
+| `[[tab]]` | one table for each tab, in order | required |
+| `[panes.<name>]` | one table for each pane | required |
+| `[worktree]` | opens the recipe in a new worktree. `from` is the ref that its branch starts at. | the workspace you are in |
+
+## `[[tab]]`
+
+| Field | Meaning |
+|---|---|
+| `name` | the name of the tab |
+| `layout` | the panes of the tab, as below |
+| `floating` | a list of floating panes |
+
+A tab needs a `layout` or a `floating` list.
+
+A layout is the name of a pane, or one of these:
+
+| Form | Meaning |
+|---|---|
+| `{ row = [a, b], sizes = [60, 40] }` | beside each other |
+| `{ column = [a, b] }` | one above the other |
+| `{ stack = ["a", "b"], expanded = 1 }` | in a stack. `expanded` is the open one, counted from 0. |
+
+- `a` and `b` in a row or a column can be layouts too.
+- `sizes` are shares, one for each child. Without it, all are equal.
+
+A floating pane:
+
+| Field | Meaning | Default |
+|---|---|---|
+| `pane` | the name of the pane | required |
+| `x`, `y` | the top left corner, in percent of the tab | `20` |
+| `width`, `height` | the size, in percent of the tab | `60` |
+
+## `[panes.<name>]`
+
+| Field | Meaning | Default |
+|---|---|---|
+| `command` | text that `/bin/sh -c` runs, or a list with the program and its arguments | your shell |
+| `agent` | `true`: start your default agent, or a shell if you have none | `false` |
+| `dir` | the directory: relative to the workspace, absolute, or under `~/` | the workspace |
+| `env` | variables for the pane | none |
+
+## Example
+
+```toml
+name = "api"
+description = "Editor, agent, server and logs"
+
+[worktree]
+from = "main"
+
+[[tab]]
+name = "code"
+layout = { row = ["editor", "agent"], sizes = [3, 2] }
+
+[[tab]]
+name = "run"
+layout = { stack = ["server", "worker"], expanded = 0 }
+floating = [{ pane = "psql", x = 50, y = 10, width = 45, height = 50 }]
+
+[panes.editor]
+command = ["nvim"]
+
+[panes.agent]
+agent = true
+
+[panes.server]
+command = "npm run dev"
+env = { LOG_LEVEL = "debug" }
+
+[panes.worker]
+command = "npm run worker"
+dir = "packages/worker"
+
+[panes.psql]
+command = ["psql", "api_dev"]
+```

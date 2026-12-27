@@ -1,0 +1,81 @@
+---
+title: "Recipes"
+description: "Open the same tabs and panes each time, from a TOML file of yours or of the repository."
+clients: "shell"
+sidebar:
+  order: 5
+---
+
+import Shot from "../../../components/Shot.astro";
+
+A recipe opens tabs, layouts and commands in one step.
+
+```sh
+twyx recipe list
+twyx recipe run editor-agent-tests
+```
+
+`editor-agent-tests` is built in: Neovim, your default agent, and a shell for tests.
+Run them in a shell, for example in a twyx pane. The tabs open in the workspace of the current directory.
+
+<Shot name="recipe" alt="A tab opened by a recipe: Neovim on the left, an agent and a test pane on the right" />
+
+## Write one
+
+Put the file in one of two places:
+
+- `~/.config/twyx/recipes/<name>.toml`: for you, in every project.
+- `.twyx/recipes/<name>.toml` in a repository: for everyone who works on it.
+
+```toml
+name = "work"
+description = "Neovim, the agent and the tests"
+
+[[tab]]
+name = "code"
+layout = { row = ["editor", { column = ["agent", "tests"] }], sizes = [60, 40] }
+
+[[tab]]
+name = "server"
+layout = "server"
+floating = [{ pane = "scratch", x = 20, y = 20, width = 60, height = 60 }]
+
+[panes.editor]
+command = ["nvim"]
+
+[panes.agent]
+agent = true
+
+[panes.tests]
+command = "npm test -- --watch"
+
+[panes.server]
+command = "npm run dev"
+dir = "web"
+env = { LOG_LEVEL = "debug" }
+
+[panes.scratch]
+```
+
+You name each pane once, under `[panes.<name>]`.
+A tab's `layout` puts the names in rows, columns and stacks.
+[The recipe reference](/reference/recipe-file/) has each field.
+
+## Trust a repository's recipe
+
+A recipe from a repository runs only after you trust it.
+twyx shows what it runs.
+
+```sh
+twyx recipe trust work
+```
+
+A change to the file asks again.
+
+## Open one in a new worktree
+
+```sh
+twyx recipe run work --branch fix-login
+```
+
+A recipe can also ask for a new worktree itself, with a `[worktree]` table.

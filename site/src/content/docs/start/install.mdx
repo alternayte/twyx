@@ -1,0 +1,140 @@
+---
+title: "Install twyx"
+description: "Install the twyx command and the desktop app on macOS or Linux, check the terminal, update, and remove."
+sidebar:
+  order: 2
+---
+
+import { Steps } from "@astrojs/starlight/components";
+
+## Before you start
+
+- macOS or Linux, on arm64 or x86_64.
+- Git 2.38 or later on `PATH`. A [landing](/review/landing/) uses `git merge-tree --write-tree`, which older versions do not have. A landing with `method = "rebase"` needs Git 2.40.
+- On Linux, the desktop app also needs a Vulkan driver, fontconfig, libxkbcommon, libxkbcommon-x11 and libwayland-client.
+
+These are optional:
+
+- [`gh`](https://cli.github.com), signed in, for GitHub issues and pull requests.
+- Neovim, to open files from the file list, from paths in a pane and from documents.
+- An agent CLI. twyx knows Claude Code, Codex, Cursor CLI, OpenCode and Pi. [You can add another](/agents/custom-agent/).
+
+## Install a release
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alternayte/twyx/main/install.sh | sh
+```
+
+The script downloads the release for your computer from GitHub, checks its SHA-256 sum, and puts two programs in `~/.local/bin`:
+
+- `twyx`: the command, the TUI and the daemon.
+- `twyx-desktop`: the desktop app.
+
+Keep the two in the same directory.
+The desktop app starts the daemon from the `twyx` beside it.
+
+| Variable | What it sets | Example |
+|---|---|---|
+| `TWYX_INSTALL_DIR` | the directory | `/usr/local/bin` |
+| `TWYX_VERSION` | one release, not the latest | `v0.5.0` |
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alternayte/twyx/main/install.sh | TWYX_VERSION=v0.5.0 sh
+```
+
+If your shell does not find `twyx`, add the directory to `PATH` in your shell's startup file:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+## Check it
+
+```sh
+twyx --version
+twyx doctor
+```
+
+`twyx doctor` prints what your terminal supports: the kitty keyboard protocol, synchronized output, 24-bit colour, and the background and text colours it reports.
+twyx works without any of them.
+[Terminal display and keys](/troubleshoot/terminal/) says what each one changes.
+
+## Build from source
+
+You need Rust through [rustup](https://rustup.rs) and Zig 0.17.
+The repository pins the Rust version, and rustup installs it on the first build.
+The terminal engine builds with Zig.
+
+```sh
+git clone https://github.com/alternayte/twyx.git
+cd twyx
+cargo install --locked --path crates/twyx
+cargo install --locked --path crates/twyx-desktop
+```
+
+This puts both programs in `~/.cargo/bin`.
+Install both from the same source, because the daemon and the desktop app must be the same build.
+
+## Update
+
+<Steps>
+
+1. Run the install command again.
+
+2. Stop the daemon:
+
+   ```sh
+   twyx daemon stop
+   ```
+
+   The panes keep running.
+
+3. Quit each open `twyx` and the desktop app, and start them again. The first one starts the new daemon, which takes over the running panes.
+
+</Steps>
+
+A pane that started before the update keeps its old holder until the pane ends.
+It works, but it does not have what the new version adds to panes.
+[The changelog](/reference/changelog/) says what that is for each release.
+
+## Remove
+
+<Steps>
+
+1. Remove the agent integrations, if you installed any:
+
+   ```sh
+   twyx integration status
+   twyx integration remove claude
+   ```
+
+   This also deletes the twyx skills from the agent's skill directory.
+
+2. Close your panes. Quit each `twyx` and the desktop app, because an open client starts the daemon again.
+
+3. Stop the daemon with `twyx daemon stop`.
+
+4. Delete the programs. After a build from source, they are in `~/.cargo/bin`.
+
+   ```sh
+   rm ~/.local/bin/twyx ~/.local/bin/twyx-desktop
+   ```
+
+5. Delete the data and your settings, if you do not want them back. This removes the pane history, the review marks, the notes, your config and your own recipes:
+
+   ```sh
+   rm -r ~/.local/state/twyx ~/.config/twyx
+   ```
+
+</Steps>
+
+Your repositories and worktrees stay as they are.
+twyx keeps the marks of a review as Git refs in each repository. This deletes them:
+
+```sh
+git for-each-ref --format='delete %(refname)' refs/twyx | git update-ref --stdin
+```
+
+## Next step
+
+[Do the quick start](/start/quick-start/).

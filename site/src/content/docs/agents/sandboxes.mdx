@@ -1,0 +1,82 @@
+---
+title: "Agents in a container or a virtual machine"
+description: "Keep an agent away from the rest of your computer, and still see its state in twyx."
+sidebar:
+  order: 9
+  label: "Containers and VMs"
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+twyx has no sandbox. An agent in a pane can do what your user can do.
+To limit it, use one of these.
+
+| Way | The agent reaches | What works in twyx |
+|---|---|---|
+| The agent's own permissions or sandbox | what its config allows | everything |
+| A virtual machine or a server | that machine only | everything, when you [add it as a machine](/remote/machines/) |
+| A container | what you mount | the pane, and the state with a rule file. No resume, no loops. |
+
+## A virtual machine
+
+This is the way with the fewest limits.
+Install twyx and the agent in the VM, and add it:
+
+```sh
+twyx machine add agent-vm
+```
+
+The agent, its worktrees and its daemon are in the VM.
+Your client shows them beside your own. twyx forwards no ports to the VM.
+
+If your SSH config has `ForwardAgent yes`, the agent in the VM can use your SSH keys. Turn it off for this host in `~/.ssh/config`:
+
+```
+Host agent-vm
+  ForwardAgent no
+```
+
+## A container
+
+twyx recognises an agent by the name of the program in front. In a container, that program is `docker`.
+So give twyx a name for it.
+
+1. Write a script `claude-box` on your `PATH`:
+
+   ```sh
+   #!/bin/sh
+   git_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+   exec docker run --rm -it \
+     -v "$PWD:$PWD" -v "$git_dir:$git_dir" -w "$PWD" \
+     my-agent-image claude "$@"
+   ```
+
+   The second mount is for Git: a linked worktree keeps its data in the `.git` of the main worktree.
+
+2. Tell twyx about it in `~/.config/twyx/agents/claude-box.toml`:
+
+   ```toml
+   title = "Claude Code in Docker"
+   processes = ["docker"]
+   command = ["claude-box"]
+   launch_with_prompt = ["claude-box", "{prompt}"]
+   ```
+
+3. Start a task with it:
+
+   ```sh
+   twyx task new --name login --agent claude-box --prompt "Fix the login timeout."
+   ```
+
+- The image must have the agent, and the agent must be signed in there.
+- If the agent reports its state to the terminal, twyx gets it through the container. If the state stays `unknown`, add [screen rules](/agents/custom-agent/#how-to-write-the-screen-rules) to the file.
+- Each pane with `docker` in front now counts as this agent. Podman and other tools work the same way, with their own name in `processes`.
+
+<Aside type="caution" title="Do not mount the socket">
+The container has no `TWYX_SOCKET`, so `twyx` commands do not work in it. Keep it so. A program that reaches the socket can type into each of your panes, and the container then holds nothing back.
+</Aside>
+
+## A wrapper
+
+A wrapper that replaces itself with the agent, as `exec` does, needs nothing.
+For one that stays in front, such as a sandbox tool, write a rule file with its name in `processes`, as above.

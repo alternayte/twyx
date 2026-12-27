@@ -312,6 +312,36 @@ fn machines(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) ->
     shot(cx, window, out, "h7-reconnect")
 }
 
+/// The pictures of the docs site, against the daemon that
+/// `site/shots/scenes.ts` sets up: agents at work in three workspaces.
+fn docs(cx: &mut HeadlessAppContext, window: AnyWindowHandle, out: &Path) -> Result<()> {
+    shot(cx, window, out, "desktop")?;
+    keys(cx, window, &["ctrl-g", ":"])?;
+    keys(cx, window, &["w", "o", "r", "k"])?;
+    shot(cx, window, out, "desktop-palette")?;
+    keys(cx, window, &["escape", "ctrl-g", "i"])?;
+    shot(cx, window, out, "desktop-inbox")?;
+    // The lower right pane by its title, over the middle of the left one.
+    keys(cx, window, &["escape"])?;
+    mouse(cx, window, down(at(700.0, 412.0)))?;
+    mouse(cx, window, drag_to(at(260.0, 200.0)))?;
+    mouse(cx, window, drag_to(at(60.0, 300.0)))?;
+    shot(cx, window, out, "desktop-drag")?;
+    // Back where it was, so the layout stays.
+    mouse(cx, window, drag_to(at(700.0, 412.0)))?;
+    mouse(cx, window, up(at(700.0, 412.0)))?;
+    keys(cx, window, &["ctrl-g", "v"])?;
+    pump(cx, window, Duration::from_secs(2))?;
+    keys(cx, window, &["j"])?;
+    pump(cx, window, Duration::from_secs(1))?;
+    shot(cx, window, out, "desktop-review")?;
+    keys(cx, window, &["ctrl-g", "shift-f"])?;
+    pump(cx, window, Duration::from_secs(1))?;
+    keys(cx, window, &["j", "enter"])?;
+    pump(cx, window, Duration::from_secs(1))?;
+    shot(cx, window, out, "desktop-files")
+}
+
 fn main() -> Result<()> {
     let out = std::path::PathBuf::from(std::env::args().nth(1).context("an output directory")?);
     let text = gpui_platform::current_platform(true).text_system();
@@ -345,8 +375,11 @@ fn main() -> Result<()> {
         .into();
     let cx = &mut cx;
     pump(cx, window, Duration::from_secs(3))?;
-    // The first window offers the agent integrations when any is on PATH.
-    keys(cx, window, &["escape"])?;
+    // The first window offers the agent integrations when any is on PATH; the
+    // docs' daemon has none to offer.
+    if scenes.as_deref() != Some("docs") {
+        keys(cx, window, &["escape"])?;
+    }
     // The second argument renders only the scenes of one subject.
     match scenes.as_deref() {
         Some("review") => return review(cx, window, &out, &file),
@@ -357,6 +390,7 @@ fn main() -> Result<()> {
         Some("reviewer") => return reviewer(cx, window, &out),
         Some("task") => return task(cx, window, &out),
         Some("machines") => return machines(cx, window, &out),
+        Some("docs") => return docs(cx, window, &out),
         Some("smallest") => return smallest(cx, window, &out),
         _ => {}
     }

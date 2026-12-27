@@ -1,0 +1,95 @@
+---
+title: "Use twyx in scripts"
+description: "Open panes, send keys, wait for output, read results, and act on events from a shell script."
+clients: "shell"
+sidebar:
+  order: 1
+  label: "Shell scripts"
+---
+The commands work in a pane and outside of twyx. Only `twyx notify` and `twyx step done` need a pane.
+Most commands take `--json`. [The CLI reference](/reference/cli/) shows which.
+
+## Start something and wait until it is ready
+
+```sh
+pane=$(twyx pane new --json -- npm run dev | jq .pane)
+twyx pane wait "$pane" --text 'listens on port [0-9]+' --timeout 60
+```
+
+`twyx pane wait` prints the line that matched.
+It exits with an error when the time is over or the pane ends.
+It also looks at the last 100 lines that are already there, so match text that only the new output has.
+
+## Type into a pane
+
+```sh
+twyx pane send 12 --text "npm test" --key enter
+twyx pane send 12 --key ctrl-c
+```
+
+`--paste` sends the text as one paste.
+
+## Know when a command in a pane ended
+
+```sh
+twyx pane send 12 --text 'npm test; echo "DONE-$?"' --key enter
+twyx pane wait 12 --text '^DONE-[0-9]+$' --timeout 600
+```
+
+## Read a pane
+
+```sh
+twyx pane read 12                # the screen
+twyx pane read 12 --lines 50     # the last 50 lines
+twyx pane read 12 --scrollback   # all of the history
+```
+
+A line that wraps prints as one line.
+
+## Wait for an agent
+
+```sh
+twyx pane wait 12 --state awaiting-prompt --timeout 600
+```
+
+The states are `working`, `awaiting-approval` and `awaiting-prompt`.
+A state that the agent is already in counts.
+So after you send a prompt, wait for `working` first:
+
+```sh
+twyx pane send 12 --text "Add a test for the timeout." --key enter
+twyx pane wait 12 --state working
+twyx pane wait 12 --state awaiting-prompt --timeout 1800
+```
+
+`--state` waits for one state.
+If the agent asks for an approval, the last command waits until its time is over.
+A script that must notice both reads the events instead.
+
+## Act on events
+
+`twyx events` prints one JSON object for each event, until the daemon stops.
+
+```sh
+twyx events --kind agent | jq --unbuffered -r '
+  select(.data.agent.state == "AwaitingApproval")
+  | "pane \(.data.pane): \(.data.agent.message)"'
+```
+
+The kinds are `agent`, `pane`, `workspace`, `overview`, `inbox`, `check`, `ship` and `loop`.
+[The API page](/automate/api/#events) has the data of each one.
+
+## Use a check in a Git hook
+
+`.git/hooks/pre-push`:
+
+```sh
+#!/bin/sh
+twyx check run test
+```
+
+`twyx check run` exits with an error unless the check passes.
+
+## All commands
+
+[The CLI reference](/reference/cli/) lists each command and option.

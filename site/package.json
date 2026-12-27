@@ -1,0 +1,23 @@
+{
+  "name": "twyx-docs",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "shots": "bun shots/run.ts"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "0.43.4",
+    "@fontsource/barlow": "6.0.0",
+    "@fontsource/jetbrains-mono": "6.0.0",
+    "astro": "7.5.3",
+    "mermaid": "13.0.0",
+    "sharp": "0.35.6",
+    "starlight-image-zoom": "0.16.3",
+    "starlight-links-validator": "0.27.2",
+    "starlight-llms-txt": "0.12.0"
+  }
+}

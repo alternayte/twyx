@@ -1,0 +1,48 @@
+---
+title: "Files and paths"
+description: "Where twyx keeps its settings, data, logs and sockets, and which files a repository can have."
+sidebar:
+  order: 7
+---
+## Your settings
+
+| Path | What it is |
+|---|---|
+| `~/.config/twyx/config.toml` | [the config](/reference/config/) |
+| `~/.config/twyx/recipes/*.toml` | your [recipes](/reference/recipe-file/) |
+| `~/.config/twyx/agents/*.toml` | your [agent rules](/reference/agent-rules/) |
+
+`XDG_CONFIG_HOME` moves this directory.
+
+## The data
+
+| Path | What it is |
+|---|---|
+| `~/.local/state/twyx/twyx.db` | layouts, projects, agent sessions, review marks, notes, checks, loops and what you trust |
+| `~/.local/state/twyx/history/` | the [history](/terminal/history/) of each pane |
+| `~/.local/state/twyx/logs/daemon.log` | the log of the daemon |
+| `~/.local/state/twyx/logs/pane-<id>.log` | the log of one holder |
+
+`XDG_STATE_HOME` moves this directory.
+A log that grows over 2 MiB moves to a file that ends with `.1`.
+
+## The sockets
+
+| Path | What it is |
+|---|---|
+| `$XDG_RUNTIME_DIR/twyx/twyx.sock` | the socket of the daemon and the [API](/automate/api/) |
+| `$XDG_RUNTIME_DIR/twyx/panes/` | the sockets of the holders |
+
+Without `XDG_RUNTIME_DIR`, as on macOS, the directory is `/tmp/twyx-<uid>`.
+Its mode is `0700`. twyx refuses to use it with another mode.
+
+## In a repository
+
+| Path | What it is |
+|---|---|
+| `.twyx/checks.toml` | [checks](/review/checks/) |
+| `.twyx/worktree.toml` | [the setup of a new worktree](/projects/setup/) |
+| `.twyx/recipes/*.toml` | [recipes](/projects/recipes/) |
+| `.worktreeinclude` | ignored files to copy into a new worktree |
+
+twyx also keeps the marks of a review as Git refs under `refs/twyx/review/`.

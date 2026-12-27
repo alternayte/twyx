@@ -1,0 +1,105 @@
+---
+title: "Ports for each worktree"
+description: "Run the same server in several worktrees at once, each on ports of its own."
+since: "0.5.0"
+sidebar:
+  order: 4
+  label: "Ports"
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+Two worktrees that start the same server on port 3000 clash.
+So twyx gives each worktree ten ports, the main one too, and keeps them until you remove the worktree.
+
+`TWYX_PORT` holds the first one.
+All panes, setup commands and checks of the worktree have it.
+
+```sh
+echo $TWYX_PORT
+```
+
+```
+21020
+```
+
+## Use it in your project
+
+twyx only picks the numbers.
+Your project must read the variable.
+Keep the old port for people who do not use twyx.
+
+<Tabs syncKey="stack">
+  <TabItem label="Node">
+
+```js
+server.listen(Number(process.env.TWYX_PORT ?? 3000));
+```
+
+  </TabItem>
+  <TabItem label="Vite">
+
+```js
+export default {
+  server: { port: Number(process.env.TWYX_PORT ?? 5173) },
+};
+```
+
+  </TabItem>
+  <TabItem label="Shell">
+
+```sh
+python3 -m http.server "${TWYX_PORT:-8000}"
+```
+
+  </TabItem>
+  <TabItem label="Docker Compose">
+
+```yaml
+services:
+  db:
+    image: postgres:18
+    ports: ["${TWYX_PORT:-5432}:5432"]
+```
+
+  </TabItem>
+</Tabs>
+
+## A server and a database
+
+Each program needs a port of its own.
+Use `TWYX_PORT + 1` for the second one, and so on up to `TWYX_PORT + 9`.
+
+Docker Compose cannot add numbers.
+So let the [setup](/projects/setup/) write the second port to the `.env` file that Compose reads:
+
+```toml
+setup = ["npm ci", "echo DB_PORT=$((TWYX_PORT + 1)) >> .env"]
+```
+
+```yaml
+services:
+  db:
+    image: postgres:18
+    ports: ["${DB_PORT:-5432}:5432"]
+```
+
+- Your server must use `DB_PORT` in the address of the database.
+- Do not set `container_name`. Two containers cannot have the same name.
+- Setup adds the line again when you run it again. The last line counts.
+
+## Find the ports
+
+`twyx ls` shows the range of each worktree, such as `ports 21020-21029`.
+In workspace mode, the status bar shows the range of the worktree under the cursor.
+
+## When a port is not right
+
+- **`TWYX_PORT` is empty:** the pane is not in a worktree of a project, or the pane started before twyx 0.5.0. Open a new pane.
+- **The server still uses its old port:** it does not read the variable. Look in its config, and in `.env`, which can win over the environment.
+- **`address already in use`:** another program has the port, often one of the same worktree. Run `lsof -i :$TWYX_PORT` to see which one.
+
+## Which numbers
+
+The ports are between 21000 and 30999.
+When twyx gives a range out, it skips one in which a program already listens.

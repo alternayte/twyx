@@ -1,0 +1,63 @@
+---
+title: "Changelog"
+description: "What each release of twyx added, with links to the full notes."
+sidebar:
+  order: 11
+---
+The full notes of each release are on [GitHub](https://github.com/alternayte/twyx/releases).
+
+After an update, run `twyx daemon stop`. The panes keep running. [How to update](/start/install/#update)
+
+## 0.5.0
+
+Several agents, several machines, and the way from a branch to its base.
+
+- [A state from the agent itself](/learn/agent-states/) for Claude Code, Codex and Pi, with no setup.
+- [Tasks from a GitHub issue or a pull request](/agents/tasks/#from-a-github-issue).
+- [Ten ports for each worktree](/projects/ports/).
+- [Reviews by an agent](/review/agent-review/).
+- [Landing](/review/landing/), with or without a pull request.
+- [Other machines](/remote/machines/) in one client, over SSH.
+- [A command while you are away](/agents/notifications/#while-you-are-away), and [one pane at a time](/remote/phone/) on a phone.
+
+[Full notes](https://github.com/alternayte/twyx/releases/tag/v0.5.0)
+
+## 0.4.0
+
+Reading and finding.
+
+- Each client scrolls, searches and selects by itself. New output is counted, and does not move your view.
+- Each pane has a name that tells it apart. [Names](/learn/names/#how-a-pane-gets-its-name)
+- Each agent shows its state as a word.
+- The sidebar opens by itself when an agent runs in a wide terminal.
+- All panes together keep at most 2 GiB of scrollback.
+
+[Full notes](https://github.com/alternayte/twyx/releases/tag/v0.4.0)
+
+## 0.3.0
+
+Everyday use.
+
+- Copying: a wrapped line copies as one line, double click selects a word, and a drag scrolls.
+- [Links and paths](/terminal/mouse/#open-what-is-under-the-pointer) open with a click.
+- [Keys without the prefix](/terminal/change-keys/#use-a-key-without-the-prefix), and keys that run a program.
+- Tabs take the mouse.
+- `twyx pane read` and `twyx pane wait`.
+- Agents can resume by themselves after a restart.
+
+[Full notes](https://github.com/alternayte/twyx/releases/tag/v0.3.0)
+
+## 0.2.0
+
+A dependable terminal.
+
+- Keys arrive once and whole in Neovim.
+- The wheel scrolls a pane without copy mode.
+- Shells come back after a reboot, in their last directory.
+- The client connects again after the computer sleeps.
+
+[Full notes](https://github.com/alternayte/twyx/releases/tag/v0.2.0)
+
+## 0.1.0
+
+The first release: the TUI, the desktop app, worktrees, the inbox, the review and checks.

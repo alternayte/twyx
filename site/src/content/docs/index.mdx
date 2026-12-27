@@ -1,0 +1,82 @@
+---
+title: "twyx"
+description: "A terminal multiplexer and a native desktop app over one local daemon that keeps your panes, Git worktrees, agent sessions and reviews."
+tableOfContents: false
+hero:
+  title: "Run your agents, editor and shells in one place that stays."
+  tagline: "twyx is a terminal workspace for work on many branches at once. It gives each branch its own directory, tabs and ports, shows which agent needs you, and helps you read and land the result."
+  actions:
+    - text: "Quick start"
+      link: "/start/quick-start/"
+      variant: "primary"
+    - text: "What twyx is"
+      link: "/start/what-is-twyx/"
+      variant: "secondary"
+---
+
+import { CardGrid, LinkCard } from "@astrojs/starlight/components";
+import Shot from "../../components/Shot.astro";
+
+## It keeps your work running
+
+Each pane has its own process. Close the terminal, lose the connection or restart the daemon, and the programs go on.
+After a reboot, your shells start again in their last directory, with their history above them.
+[How it works](/learn/architecture/)
+
+## It tells you who needs you
+
+twyx knows Claude Code, Codex, Cursor CLI, OpenCode and Pi, and you can add your own.
+Each one has a state, and the inbox lists the ones that wait, with their question.
+[The inbox](/agents/inbox/)
+
+<Shot name="inbox" alt="The inbox lists a failed check, a passed check, an idle agent, and an agent that asks to run npm install" />
+
+## It shows you every change
+
+Read the changes hunk by hunk and mark them. When the agent changes something after that, only the new part shows as unread.
+Send notes back to the agent as one message, or let another agent look first.
+[Review the changes](/review/review/)
+
+<Shot name="review-sides" alt="The review with the old and the new version of a file side by side" />
+
+## It lands what you tested
+
+A check result belongs to the exact files it ran on.
+Without a pull request, twyx tests the merged files first, and your base branch only gets them when your checks pass. With one, the rules of GitHub decide.
+[Land a branch](/review/landing/)
+
+<Shot name="landing-open" alt="The landing view lists uncommitted changes, unreviewed hunks, checks and conflicts for a branch" />
+
+## It works in a window too
+
+`twyx-desktop` is a native app over the same daemon, with the same panes and the same keys.
+[The desktop app](/terminal/desktop/)
+
+<Shot name="desktop" alt="The desktop app with an agent, Neovim and a test pane, and a sidebar with projects, agents and the inbox" />
+
+## It stays on your computer
+
+twyx needs no account, no model and no key. It uses the network only after an action of yours.
+It never answers an agent's approval for you.
+[What twyx does and does not do](/learn/trust/)
+
+## Let an agent set it up
+
+Paste this into the agent that you use now:
+
+```text
+Read https://twyx-docs.pages.dev/llms.txt. Help me install twyx and set up this repository
+for it: a check for the tests, the setup of a new worktree, and the ports. Show me each
+file before you write it.
+```
+
+## Where to go next
+
+<CardGrid>
+  <LinkCard title="Your first task" description="From an idea to a merged branch, with an agent in its own worktree." href="/tutorials/first-task/" />
+  <LinkCard title="From tmux or Zellij" description="The ideas and the keys, side by side." href="/start/from-tmux-or-zellij/" />
+  <LinkCard title="Compare" description="twyx, tmux, Zellij, Herdr and Orca, and when to use each one." href="/start/compare/" />
+  <LinkCard title="Agent by agent" description="Claude Code, Codex, Cursor CLI, OpenCode and Pi: setup, resume and permissions." href="/agents/known-agents/" />
+  <LinkCard title="Fix a problem" description="Start from what you see on the screen." href="/troubleshoot/start/" />
+  <LinkCard title="Reference" description="Each command, setting and key." href="/reference/cli/" />
+</CardGrid>

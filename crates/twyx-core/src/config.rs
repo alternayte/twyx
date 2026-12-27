@@ -1119,10 +1119,10 @@ mod tests {
 
     #[test]
     fn the_keys_without_the_prefix_in_the_docs_read_with_no_warning() {
-        let docs = include_str!("../../../docs/keys.md");
+        let docs = include_str!("../../../site/src/content/docs/reference/keys.md");
         let start = docs
             .find("```toml\n[keys.normal]\n")
-            .expect("a [keys.normal] example in docs/keys.md");
+            .expect("a [keys.normal] example in the key reference");
         let block = &docs[start + "```toml\n".len()..];
         let block = &block[..block.find("```").expect("the block's end")];
         let config = read(block).expect("the example reads");

@@ -1,0 +1,22 @@
+name = "work"
+description = "Neovim, the agent and the tests"
+
+[[tab]]
+name = "code"
+layout = { row = ["editor", { column = ["agent", "tests"] }], sizes = [55, 45] }
+
+[[tab]]
+name = "server"
+layout = "server"
+
+[panes.editor]
+command = ["nvim", "src/session.js"]
+
+[panes.agent]
+agent = true
+
+[panes.tests]
+command = "node --test; exec $SHELL"
+
+[panes.server]
+command = "npm run dev"

@@ -1,0 +1,82 @@
+---
+// The front sheet: the claim and the install command, over the whole drawing of a workspace.
+import { LinkButton } from "@astrojs/starlight/components";
+import { Code } from "@astrojs/starlight/components";
+import Shot from "./Shot.astro";
+
+const { data } = Astro.locals.starlightRoute.entry;
+const { title = data.title, tagline, actions = [] } = data.hero ?? {};
+---
+
+<div class="front">
+  <h1 id="_top" data-page-title>{title}</h1>
+  <div class="claim">
+    <p class="tagline">{tagline}</p>
+    <p class="actions">
+      {actions.map(({ link: href, text, variant }) => <LinkButton href={href} variant={variant}>{text}</LinkButton>)}
+    </p>
+  </div>
+  <div class="install">
+    <Code code="curl -fsSL https://raw.githubusercontent.com/alternayte/twyx/main/install.sh | sh" lang="sh" frame="none" />
+    <p>macOS and Linux, arm64 and x86_64. MIT licence.</p>
+  </div>
+</div>
+<Shot
+  name="workspace"
+  eager
+  alt="twyx with an agent at work in a worktree, Neovim on the file it changed, a test pane, and the sidebar with each agent's state"
+  caption="One workspace: an agent, Neovim and the tests of one Git worktree. The sidebar shows two more agents. One of them needs an approval."
+/>
+
+<style>
+  .front {
+    display: grid;
+    gap: 2rem;
+    padding-block: 2rem 1rem;
+  }
+  h1 {
+    max-width: 18ch;
+    color: var(--ink);
+    font-family: var(--sl-font-mono);
+    font-size: clamp(1.9rem, 1.2rem + 2.6vw, 3.1rem);
+    font-weight: 600;
+    letter-spacing: -0.045em;
+    line-height: 1.08;
+  }
+  .claim {
+    align-self: end;
+  }
+  .tagline {
+    max-width: 46ch;
+    color: var(--graphite);
+    font-size: 1.25rem;
+    line-height: 1.5;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-top: 1.25rem;
+  }
+  .actions :global(a) {
+    margin: 0;
+  }
+  .install {
+    min-width: 0;
+  }
+  .install p {
+    margin-top: 0.6rem;
+    color: var(--graphite);
+    font-size: var(--sl-text-sm);
+  }
+  @media (min-width: 72rem) {
+    .front {
+      grid-template-columns: 6fr 5fr;
+      gap: 2.25rem 3rem;
+      padding-block: 3.5rem 0.5rem;
+    }
+    .install {
+      grid-column: 1 / -1;
+    }
+  }
+</style>

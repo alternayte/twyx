@@ -1,0 +1,33 @@
+---
+title: "Glossary"
+description: "Each word that twyx uses in its own way, in one line."
+sidebar:
+  order: 12
+---
+| Word | Meaning |
+|---|---|
+| agent session | One run of a known agent CLI in a pane. |
+| base | The last commit that the branch and the base branch have in common. A review starts there. |
+| check | A command with a name, whose result belongs to one source key. [Checks](/review/checks/) |
+| client | The TUI or the desktop app, attached to the daemon. |
+| daemon | The one process for each user that owns layouts, workspaces, agents, the review, checks and the database. |
+| gate check | A check that a loop must pass before it goes on. |
+| holder | The process of one pane. It owns the terminal of the pane and its history. |
+| inbox | The list of agents and panes that need you. [The inbox](/agents/inbox/) |
+| integration | Hooks in the config of an agent CLI that tell twyx its state and its session. |
+| landing | Getting the branch of a worktree into its base branch, and then removing the worktree. [Landing](/review/landing/) |
+| loop | A series of steps of one agent, until it reports that the work is done. [Loops](/agents/loops/) |
+| machine | A computer with its own twyx daemon. [Machines](/remote/machines/) |
+| pane | One program in one terminal. |
+| prefix | The one key that twyx takes from a pane, `ctrl-g`. It opens command mode. |
+| project | One Git repository, or one plain directory, that you opened in twyx. |
+| recipe | A TOML file that opens tabs, layouts and commands. [Recipes](/projects/recipes/) |
+| review state | Which changes of a worktree you marked as reviewed. |
+| size lease | The right of one client to set the size of the panes in a tab. The client that last had input holds it. |
+| source key | The Git tree ID of the files of a worktree that Git does not ignore. The same files have the same key. |
+| stale | The result of a check whose files changed after it. |
+| step | One fresh agent session in a loop. |
+| task | New work in its own worktree, with an agent and a prompt. [Tasks](/agents/tasks/) |
+| trust | Your agreement that twyx can run what a file of a repository says, as the file is now. |
+| workspace | The tabs of one worktree or one plain directory. |
+| worktree | One Git worktree of a project: the main one, or one with its own branch and directory. |

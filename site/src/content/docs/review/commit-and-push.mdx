@@ -1,0 +1,62 @@
+---
+title: "Commit, push and open a pull request"
+description: "Stage by hunk or by file, commit with your hooks, push, and open a pull request with gh."
+keys: "ctrl-g v"
+clients: "TUI and desktop"
+sidebar:
+  order: 4
+  label: "Commit and push"
+---
+
+import { Steps } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+All of this is in the review, `ctrl-g v`.
+
+<Steps>
+
+1. **Stage.**
+   `a` stages the hunk and `A` the file. `u` and `U` unstage them.
+   `R` stages each file whose changes you reviewed.
+   `+` and `-` stage and unstage everything.
+
+2. **Commit.**
+   Press `C` and write the message.
+   The commit runs in a new tab named `commit`. Go there to see your Git hooks work.
+
+   <Shot name="review-commit" alt="A field asks for the commit message over the review with staged files" />
+
+3. **Push.**
+   Press `P` and confirm.
+   The first push sets the upstream branch. twyx never forces a push.
+
+4. **Open a pull request.**
+   Press `O`, and write the title and the text.
+   twyx opens it with `gh`, and then watches its CI.
+
+</Steps>
+
+## From a shell
+
+```sh
+twyx review stage src/session.js
+twyx review stage --reviewed
+twyx review commit -m "fix: end a session one second early"
+twyx review push
+twyx review pr --title "End a session one second early"
+```
+
+## When it does not work
+
+- **The commit stops:** a Git hook failed. Its tab shows the output. Fix the cause and press `C` again. twyx does not skip a hook.
+- **`R` stages less than you expect:** it takes only files in which you marked each hunk.
+- **The push is refused:** the remote branch has commits that you do not have. Run `git pull --rebase` in a pane, read the new changes, and push again.
+- **The push asks for a password or a key:** it runs in a new tab named `push`. Go to that tab and answer.
+- **`O` fails:** run `gh auth status` in a pane. twyx opens pull requests on GitHub only.
+
+twyx never commits, pushes or opens a pull request by itself.
+The only exception is a [fix-until-ready loop](/review/landing/#let-an-agent-fix-it), which you start.
+
+## Next step
+
+[Land the branch](/review/landing/).

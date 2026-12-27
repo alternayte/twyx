@@ -1,0 +1,71 @@
+---
+title: "Problems with the display, keys or copying"
+description: "Keys that do not arrive, a copy that does not reach the clipboard, wrong colours and missing notifications."
+sidebar:
+  order: 2
+  label: "Display, keys, copy"
+---
+`twyx doctor` says what your terminal supports.
+
+## A key does not reach the program
+
+1. Press `ctrl-g ?` and look if twyx uses the key. Look at your keys without the prefix first.
+2. Look if your terminal uses the key.
+3. Look if the terminal can send it. Without the kitty keyboard protocol, a terminal sends the same bytes for `ctrl-i` and `tab`, and for `ctrl-m` and `enter`.
+
+Ghostty, kitty, WezTerm, foot and recent versions of iTerm2 have the protocol. Some need a setting.
+Through tmux, it is not available.
+
+## My program needs `ctrl-g`
+
+Press it twice, or [change the prefix](/terminal/change-keys/#change-the-prefix).
+
+## A binding in my config does nothing
+
+The status bar names the first wrong line, and `twyx daemon status` lists all.
+twyx skips a wrong binding and keeps the default.
+
+## Copy does not reach the clipboard
+
+- **Over SSH:** the copy goes through your local terminal with OSC 52. Your terminal must allow it. Terminal.app and GNOME Terminal do not support it.
+- **In tmux:** put `set -g set-clipboard on` in `~/.tmux.conf`. `twyx doctor` does not test the clipboard.
+- **On Linux:** install `wl-copy` for Wayland, or `xclip` or `xsel` for X11.
+- **From a program in a pane:** only the pane with the focus can set the clipboard. [The setting](/reference/config/#clipboard)
+
+## I cannot select text
+
+The program in the pane uses the mouse.
+Hold `shift` while you drag.
+
+## `ctrl`-click does nothing
+
+Your terminal keeps the click for itself. Use `alt`-click.
+In a program that uses the mouse, hold `shift` too.
+
+## The colours are wrong
+
+twyx asks the terminal for its colours. A terminal that does not answer counts as dark.
+Set it yourself:
+
+```toml
+[theme]
+variant = "light"
+```
+
+If the colours in all programs are poor, look at `truecolor` in `twyx doctor`.
+
+## The panes have dots or empty space around them
+
+Another client has the size of this tab.
+Press a key here, and the panes take the size of this client.
+
+## No notification arrives
+
+- twyx does not notify you about a pane that you can see.
+- Your terminal must support OSC 9 or OSC 777, and your system must allow its notifications.
+- In tmux, run `tmux set -g allow-passthrough on`.
+- Look at the kind in [`[notifications]`](/agents/notifications/).
+
+## Images do not show
+
+Panes do not show images. [Known limits](/reference/limits/)

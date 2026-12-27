@@ -1,0 +1,69 @@
+---
+title: "The desktop app"
+description: "A native window over the same daemon, the same panes and the same keys."
+clients: "desktop"
+sidebar:
+  order: 11
+---
+
+import Shot from "../../../components/Shot.astro";
+
+```sh
+twyx-desktop
+```
+
+The app is a client of the same daemon as the TUI.
+You can start work in a terminal and go on in the app, or use both at once.
+The keymap is the same: `ctrl-g`, then a key.
+
+<Shot
+  name="desktop"
+  eager
+  alt="The desktop app: a tab bar, an agent, Neovim and a test pane, and a sidebar with projects, agents and the inbox"
+/>
+
+## What the app has that the TUI does not
+
+- The inbox is in the sidebar at all times.
+- The diff of a [review](/review/review/) has line numbers and coloured syntax.
+- Images show in [documents](/terminal/documents/).
+- A file tree in the sidebar: `ctrl-g F`.
+- Files that you drop on a pane paste their paths, quoted for the shell.
+- On macOS, the Dock icon shows the number of unread inbox items.
+- Notifications come from the system.
+
+<Shot name="desktop-review" alt="The review in the desktop app with a file list, line numbers and a coloured diff" />
+
+## Drag a pane
+
+Drag a pane by its title.
+The app shows where it will go.
+
+- Near the edge of a pane: beside it.
+- In the middle of a pane: in a stack with it.
+- With `alt` held, or `option` on macOS: floating.
+
+<Shot name="desktop-drag" alt="A pane dragged by its title. A marked area shows where it will go" />
+
+## Shortcuts
+
+| macOS | Linux, and also macOS for `ctrl-g` | Action |
+|---|---|---|
+| `cmd-t` | `ctrl-g t n` | new tab |
+| `cmd-d`, `cmd-shift-d` | `ctrl-g n`, `ctrl-g p d` | split right, split down |
+| `cmd-w` | `ctrl-g x` | close the pane |
+| `cmd-shift-p` | `ctrl-g :` | palette |
+| `cmd-p` | `ctrl-g o` | open a file |
+| `cmd-shift-f` | `ctrl-g /` | find in files |
+| `cmd-shift-e` | `ctrl-g F` | the files or the spaces in the sidebar |
+| `cmd-c`, `cmd-v` | `ctrl-shift-c`, `ctrl-shift-v` | copy, paste |
+
+<Shot name="desktop-palette" alt="The palette of the desktop app with commands and their keys" />
+
+## What the TUI has that the app does not
+
+- It runs over SSH in any terminal. For the app, [add the machine](/remote/machines/).
+- It shows one pane at a time in a narrow window, as on a phone.
+- It copies a selection when you let go of the button.
+
+[Parity](/reference/parity/) compares the two, feature by feature.

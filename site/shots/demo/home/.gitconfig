@@ -1,0 +1,9 @@
+[user]
+	name = Sam Rivera
+	email = sam@harbor.example
+[commit]
+	gpgsign = false
+[init]
+	defaultBranch = main
+[advice]
+	detachedHead = false

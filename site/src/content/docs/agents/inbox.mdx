@@ -1,0 +1,62 @@
+---
+title: "The inbox"
+description: "One list of the agents, checks, loops and landings that need you, newest first."
+keys: "ctrl-g i"
+clients: "TUI and desktop"
+sidebar:
+  order: 4
+---
+
+import Shot from "../../../components/Shot.astro";
+
+`ctrl-g i` opens the inbox.
+It covers all projects and all [machines](/remote/machines/).
+
+<Shot
+  name="inbox"
+  eager
+  alt="The inbox lists a failed check, a passed check, an idle agent, and an agent that asks to run npm install"
+/>
+
+`enter` takes you to the item: to the agent's pane, the review, or the landing view.
+A click on a row does the same.
+
+## What comes into it
+
+| Item | When |
+|---|---|
+| `needs approval`, `needs answer`, `needs sign-in` | an agent or a program waits for you. The item shows its question. |
+| a finished turn | an agent is done. If you see its pane at that moment, the item is already read. |
+| `failed` | an agent or a command ended with an error |
+| a check | a [check](/review/checks/) ended |
+| a loop | a [loop](/agents/loops/) is done, is blocked, asks for approval, or reached its cap |
+| a landing | CI failed, a conflict, a review that asks for changes, a branch that is ready, or a merge |
+| a review | an [agent's review](/review/agent-review/) ended, with its number of findings |
+
+An item stays until you press `x`, until its pane is gone, or until its loop goes on.
+When the agent works again, the item says `no longer waits`.
+An item about a landing goes away by itself.
+`u` marks an item as unread.
+
+## From a shell
+
+```sh
+twyx inbox
+```
+
+```
+4  failed  -  harbor/rate-limit  pane 7  check test: fail  1s ago  unread
+3  check-ended  -  harbor/fix-session-expiry  pane 6  check test: pass  1s ago  unread
+2  idle  awaiting-prompt (program)  harbor/fix-session-expiry  pane 4  fix session expiry  2s ago
+1  needs approval  awaiting-approval (program)  harbor-web/main  pane 2  sign-in form: Run npm install zod?  4s ago
+```
+
+## In the desktop app
+
+The inbox is part of the sidebar, so you see it at all times.
+
+<Shot name="desktop-inbox" alt="The desktop app with the inbox open over a workspace" />
+
+## Choose what comes in
+
+Each kind can be off, silent, or a notification with a sound. [Notifications](/agents/notifications/)

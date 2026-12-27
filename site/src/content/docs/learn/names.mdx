@@ -1,0 +1,83 @@
+---
+title: "The names of things"
+description: "Project, worktree, workspace, tab and pane, and how they fit together."
+sidebar:
+  order: 3
+---
+
+import Shot from "../../../components/Shot.astro";
+
+Five names cover the whole screen.
+
+```mermaid
+flowchart TD
+  project["Project: one Git repository"] --> main["Main worktree"]
+  project --> wt["Linked worktree: rate-limit"]
+  main --> ws1["Workspace"]
+  wt --> ws2["Workspace"]
+  ws2 --> tab1["Tab: code"]
+  ws2 --> tab2["Tab: server"]
+  tab1 --> pane1["Pane: agent"]
+  tab1 --> pane2["Pane: nvim"]
+```
+
+| Name | What it is |
+|---|---|
+| **Project** | One Git repository, or one plain directory that you opened. |
+| **Worktree** | One Git worktree of a project: the main one, or a linked one with its own branch and files. |
+| **Workspace** | The tabs of one worktree or one plain directory. |
+| **Tab** | One layout of panes. |
+| **Pane** | One program in one terminal. |
+
+One worktree has exactly one workspace.
+So when you go to a branch, you also go to its tabs, its agent and its servers.
+
+twyx starts with a workspace named `default`, at your home directory.
+Its panes belong to no project.
+
+<Shot
+  name="sidebar"
+  alt="The sidebar lists projects, their worktrees with branch names, the workspaces and the panes with agent states"
+  caption="The sidebar has the projects and their worktrees. The agents have a list of their own below."
+/>
+
+## How a pane gets its name
+
+The frame, the tab, the sidebar and the palette use one name for a pane.
+It is the first of these that exists:
+
+1. The title of the agent session in the pane, or the name of the agent.
+2. The program in the foreground, when it is not the shell.
+3. The last part of the shell's directory.
+
+Two panes of one workspace with the same name get a number: `api`, `api 2`.
+A tab that you did not name takes the name of its focused pane.
+twyx does not use a title that a program sets.
+
+## Names in commands
+
+A command that takes a workspace takes any of these:
+
+```sh
+twyx attach harbor        # a project
+twyx attach rate-limit    # a worktree or a branch
+twyx attach ~/src/harbor  # a path
+twyx attach 7             # the number from twyx ls
+```
+
+`twyx ls` prints all of them.
+
+```
+harbor
+  main                main  ~/src/harbor  ports 21000-21009  workspace 2, 0 tabs, 0 panes
+  rate-limit          rate-limit  ~/src/harbor.worktrees/rate-limit  ports 21020-21029  workspace 5, 1 tab, 1 pane
+  fix-session-expiry  fix-session-expiry*  ~/src/harbor.worktrees/fix-session-expiry  ports 21030-21039  workspace 7, 1 tab, 1 pane, shown in 1 client
+harbor-web
+  main  main  ~/src/harbor-web  ports 21010-21019  workspace 3, 1 tab, 1 pane
+workspaces
+  default  ~  workspace 1, 1 tab, 1 pane
+```
+
+A `*` after the branch means that the worktree has changes that are not committed.
+
+The [glossary](/reference/glossary/) has the other words, such as *source key* and *gate check*.

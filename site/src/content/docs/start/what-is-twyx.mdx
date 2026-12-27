@@ -1,0 +1,55 @@
+---
+title: "What twyx is"
+description: "twyx is a terminal workspace for a person who runs several coding agents, an editor and shells on many branches at once."
+sidebar:
+  order: 1
+---
+
+import { LinkCard, CardGrid } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+twyx is a terminal multiplexer that knows what a Git worktree, a coding agent and a review are.
+It runs your shells, Neovim and agent CLIs unmodified.
+One daemon on your computer keeps them alive.
+Two clients show them: `twyx` in your terminal, and `twyx-desktop`, a native app.
+
+<Shot
+  name="workspace"
+  eager
+  alt="A twyx tab with an agent, Neovim and a test pane, beside a sidebar that lists two projects and the state of each agent"
+  caption="The TUI. The agent in this picture is a script that prints sample output, as are all agents in the pictures of these docs."
+/>
+
+## What you can do with it
+
+- **Keep work running.** Close the terminal, lose the SSH connection or restart the daemon. The panes go on. After a reboot, the shells start again with their history above them. [How that works](/learn/architecture/)
+- **Give each branch its own place.** Each Git worktree has a workspace with its own tabs, panes and ten ports. [Worktrees](/projects/worktrees/)
+- **See which agent needs you.** Each agent has a state: `working`, `needs approval`, `done`, `failed`. The inbox lists the ones that wait. [The inbox](/agents/inbox/)
+- **Start work from a prompt or an issue.** One command makes the branch, the worktree and the agent. [Tasks](/agents/tasks/)
+- **Read every change before it lands.** The review keeps a mark for each hunk you read, and shows again only what changed after it. [Review](/review/review/)
+- **Merge with evidence.** A check result belongs to the exact files it ran on. Without a pull request, the base branch only gets files that your checks passed on. [Landing](/review/landing/)
+- **Let an agent work in steps.** A loop starts a fresh agent session for each step, up to a limit you set. [Loops](/agents/loops/)
+- **Use other computers.** One client shows the workspaces and the inbox of each machine you reach over SSH. [Machines](/remote/machines/)
+
+## What twyx is not
+
+- It is not an agent. It has no model, and it needs no account and no key.
+- It is not an editor. It opens files in your own Neovim.
+- It does not answer an agent's question or approval. You do.
+- It does not reach the network by itself. [What twyx does and does not do](/learn/trust/) has the full list.
+
+## Pick your path
+
+<CardGrid>
+  <LinkCard title="I want to try it" description="Install twyx, open a project, and run an agent beside your editor." href="/start/quick-start/" />
+  <LinkCard title="I use tmux or Zellij" description="The same ideas, the keys that differ, and a config that feels like home." href="/start/from-tmux-or-zellij/" />
+  <LinkCard title="I run several agents" description="Give three agents three worktrees, and land the best result." href="/tutorials/parallel-agents/" />
+  <LinkCard title="I am an agent" description="Read the skill, then the CLI and the API." href="/automate/skills/" />
+</CardGrid>
+
+## Status
+
+The current release is 0.5.0.
+twyx runs on macOS and Linux, on arm64 and x86_64.
+The licence is MIT.
+[The known limits](/reference/limits/) say what does not work.

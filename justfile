@@ -34,3 +34,25 @@ bench:
     cargo build --release --package twyx
     ./target/release/twyx-bench --samples 20 --twyx ./target/release/twyx \
         $(command -v zellij >/dev/null && echo zellij) $(command -v herdr >/dev/null && echo herdr)
+
+# The docs site, with every internal link checked.
+docs:
+    cd site && bun install --frozen-lockfile && bun run build
+
+# The docs site on this machine, reloaded as you write.
+docs-dev:
+    cd site && bun install --frozen-lockfile && bun run dev
+
+# The CLI reference of the docs, written again from clap.
+docs-cli:
+    TWYX_WRITE_DOCS=1 cargo test --package twyx --bin twyx docs::the_cli_reference
+
+# The pictures of the docs, taken again from the twyx of this tree: every
+# scene, or the ones you name. Needs tmux, Neovim, Node and Chrome.
+docs-shots *scenes:
+    cargo build --package twyx --package twyx-desktop --bin twyx --example scenes
+    cd site && bun install --frozen-lockfile && TWYX_BINARY="$PWD/../target/debug/twyx" bun shots/run.ts {{ scenes }}
+
+# Builds the docs site and puts it on Cloudflare Pages.
+docs-deploy: docs
+    cd site && bunx wrangler@4 pages deploy dist --project-name=twyx-docs --branch=main

@@ -1,0 +1,51 @@
+---
+title: "Use twyx from a phone"
+description: "Answer an agent from an SSH app, with one pane at a time and rows you can tap."
+clients: "TUI"
+since: "0.5.0"
+sidebar:
+  order: 3
+  label: "From a phone"
+---
+
+import Shot from "../../../components/Shot.astro";
+
+You need an SSH app on the phone, such as Termius or Blink Shell on iOS and Termux on Android, and a computer that it can reach.
+
+## Connect
+
+1. In the app, make a key and copy its public part.
+2. On the computer that runs your agents, add it as a new line to `~/.ssh/authorized_keys`.
+3. In the app, add the computer: its address, your user name and the key.
+4. Connect and run `twyx`.
+
+A computer at home is not reachable from outside without more work. A private network such as Tailscale or WireGuard gives the phone a way in, and opens no port to the internet.
+On macOS, turn on **Remote Login** in the system settings first.
+
+`ctrl-g` needs a `ctrl` key. SSH apps have one in a row above the keyboard.
+
+## One pane at a time
+
+Below 60 columns, twyx shows one pane over the full width.
+
+<Shot name="phone-pane" alt="twyx in a narrow terminal shows one pane with an agent that asks for approval" />
+
+- The tab bar shows which pane you see, such as `2/3`.
+- `ctrl-g h`, `j`, `k` and `l` go to another pane.
+- The layout does not change. On a wide screen, all panes are there again.
+
+## Tap
+
+A tap on a row of a list opens it.
+A tap on a key that a dialog names presses that key.
+
+<Shot name="phone-inbox" alt="The inbox over the full width of a narrow terminal, with rows that take a tap" />
+
+`ctrl-g b` shows the sidebar over the pane until you choose a row.
+
+<Shot name="phone-sidebar" alt="The sidebar over the full width of a narrow terminal" />
+
+## Know when to look
+
+Set a [command that sends you a message](/agents/notifications/#while-you-are-away) while you are away.
+Then connect, press `ctrl-g i`, and tap the item.

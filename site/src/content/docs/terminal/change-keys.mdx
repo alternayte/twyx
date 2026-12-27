@@ -1,0 +1,97 @@
+---
+title: "Change the keys"
+description: "Set another prefix, bind and remove keys, use keys without the prefix, and run a program with a key."
+clients: "TUI and desktop"
+sidebar:
+  order: 4
+---
+Your keys are in `~/.config/twyx/config.toml`.
+Both clients read them, and a change takes effect when you save the file.
+
+## Change the prefix
+
+```toml
+[keys]
+prefix = "ctrl-a"
+```
+
+Choose a key that your programs do not need.
+`ctrl-a` goes to the start of the line in shells and in Emacs.
+`f12` or `ctrl-]` clashes with less.
+
+## Change one key
+
+Each mode has a table.
+A line in it replaces the default for that key. `none` removes it.
+
+```toml
+[keys.pane]
+v = "split-right"
+s = "none"
+
+[keys.command]
+"|" = "split-right"
+"-" = "split-down"
+```
+
+The tables are `normal`, `command`, `pane`, `tab`, `resize`, `move`, `floating`, `copy` and `workspace`.
+[The key reference](/reference/keys/) has the name of each command.
+
+A key is one of these, with `ctrl-`, `alt-` or `shift-` before it if you want:
+
+- a character: `h`, `|`, `7`
+- a name: `enter`, `tab`, `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `f1` to `f35`
+
+Write a shifted letter as the letter itself: `H`, not `shift-h`.
+You cannot bind the prefix or `esc` in a mode.
+
+## Use a key without the prefix
+
+`[keys.normal]` has the keys that work at once.
+It is empty by default, because a key in it never reaches a program again.
+
+```toml
+[keys.normal]
+"alt-h" = "focus-left"
+"alt-l" = "focus-right"
+"f12" = "toggle-zoom"
+```
+
+Such a key needs `ctrl` or `alt`, or is a function key.
+`alt-b`, `alt-f` and `ctrl-r` have a use in most shells. Do not take them unless you want to.
+
+## Run a program with a key
+
+A key can open a program in a new pane.
+
+```toml
+[keys.command]
+g = { run = "lazygit", place = "float" }
+
+[keys.normal]
+"alt-t" = { run = ["htop", "-d", "10"], place = "tab", cwd = "workspace" }
+```
+
+| Field | Values | Default |
+|---|---|---|
+| `run` | the program and its arguments, as text or as a list | required |
+| `place` | `float`, `right`, `down`, `tab` | `float` |
+| `cwd` | `pane`: the directory of the focused pane. `workspace`: the directory of the workspace | `pane` |
+
+With this config, `ctrl-g`, then `g` opens lazygit, and `alt-t` opens htop without the prefix.
+When the program ends, its pane stays with the last output. `ctrl-g x` closes it.
+
+No shell reads the text, so `$HOME`, `*` and `|` have no special meaning.
+For those, run a shell:
+
+```toml
+[keys.command]
+G = { run = ["sh", "-c", "git log --oneline | less"] }
+```
+
+## When a key does not work
+
+- The status bar names the first wrong line and the reason. `twyx daemon status` lists all of them.
+- A wrong key line is skipped, and the key keeps its default. The rest of the file applies.
+- Any other error stops the whole file. An open client keeps the last good settings, and a new one starts with the defaults.
+- Your terminal can keep a key for itself. Look in its settings.

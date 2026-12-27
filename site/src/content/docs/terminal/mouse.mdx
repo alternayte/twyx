@@ -1,0 +1,44 @@
+---
+title: "The mouse"
+description: "Focus, resize, scroll, select, and open a URL or a file path with a click."
+clients: "TUI and desktop"
+sidebar:
+  order: 5
+---
+| Action | What it does |
+|---|---|
+| Click a pane | gives it the focus |
+| Drag a line between panes | resizes them |
+| Turn the wheel over a pane | scrolls it, with or without the focus |
+| Drag over text | selects it |
+| Double click, triple click | selects a word, a line |
+| `ctrl`-click or `alt`-click a URL or a path | opens it |
+| Click a tab, drag a tab | shows it, moves it |
+| Click a row in a list | the same as `enter` on it |
+
+In a pane without the focus, the first click only gives it the focus. Click it, then drag to select.
+
+A program that asked for the mouse, such as Neovim, gets the clicks and the wheel itself.
+Hold `shift` to give the drag or the click to twyx.
+
+## Open what is under the pointer
+
+`ctrl`-click opens URLs and file paths in any pane.
+Use `alt`-click when your terminal keeps `ctrl`-click for itself.
+In the desktop app, it is `cmd`-click on macOS and `ctrl`-click on Linux.
+
+- **A URL** opens in your browser. Over SSH, twyx copies it to your clipboard, because the browser is on another computer.
+- **A path** opens in the Neovim of the workspace, at its line. twyx understands `src/main.rs:12:5`, the output of `grep -n`, Python and Perl errors, and the `a/` and `b/` of a Git diff.
+
+A URL or a path that wraps onto the next row opens whole.
+
+## Scroll speed
+
+One notch of the wheel is three lines.
+
+```toml
+[mouse]
+scroll-lines = 5
+```
+
+In a program that uses the full screen, such as `less`, the wheel sends that many arrow keys.

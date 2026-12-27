@@ -1,0 +1,67 @@
+---
+title: "Run agents on another computer"
+description: "Install twyx on a server, start agents there, and watch them from your own twyx and your phone."
+sidebar:
+  order: 5
+  label: "A remote computer"
+---
+
+import { Steps } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+A server stays on when your laptop sleeps.
+You need a Linux or macOS host that you can reach with `ssh`.
+
+<Steps>
+
+1. **Install twyx on the host.**
+
+   ```sh
+   ssh workbox 'curl -fsSL https://raw.githubusercontent.com/alternayte/twyx/main/install.sh | sh'
+   ```
+
+   Test it: `ssh workbox true` must work without a question. If it asks for a password, set up a key first.
+
+2. **Keep your programs after a logout.** On Linux with systemd:
+
+   ```sh
+   ssh workbox 'loginctl enable-linger "$USER"'
+   ```
+
+3. **Install the agent there, and sign in to it once** in an SSH session.
+
+4. **Add the machine to your own twyx.**
+
+   ```sh
+   twyx machine add workbox
+   ```
+
+   <Shot name="machines" alt="The sidebar with one group for this machine and one for workbox" />
+
+5. **Open a project there.**
+   Press `ctrl-g w`, go to a row of `workbox`, and press `enter`. Now you see that machine.
+   Press `ctrl-g w`, then `o`. The title says `open project on workbox`. Type the directory.
+
+6. **Start a task.** In a workspace of that project, press `ctrl-g w`, then `t`.
+   The agent runs on the host. Its questions come to your own inbox.
+
+7. **Get a message on your phone.**
+   Put a command in `~/.config/twyx/config.toml` *on the host*, so that it works while your laptop is off. [Notifications](/agents/notifications/#while-you-are-away)
+
+8. **Answer from the phone.** Connect with an SSH app, and run `twyx`. [Use twyx from a phone](/remote/phone/)
+
+</Steps>
+
+## When it does not work
+
+- **The heading says `no twyx`:** twyx is not on the `PATH` there, and not in `~/.local/bin` or `~/.cargo/bin`. Press `enter` on the row of the machine to install it.
+- **The heading says `offline`:** the connection is lost. The agents on the host go on. twyx connects again by itself.
+- **The heading says `twyx too old`:** press `enter` on a row, and twyx offers to install your version there.
+- **The agent asks you to sign in:** its sign-in is for each computer. Do it once in a pane on the host.
+
+[More problems with SSH](/troubleshoot/ssh/)
+
+## Go on
+
+- [Several machines in one client](/remote/machines/) says what goes across and what does not.
+- [Prepare each new worktree](/projects/setup/) on the host. It has its own `.env` files.

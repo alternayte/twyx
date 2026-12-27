@@ -3,12 +3,6 @@
 What twyx checks, and how each item runs. A pass means the item ran on macOS and
 Linux with the versions named in the run.
 
-## Status
-
-The matrix is the target for 0.1.0. The automated runners listed below arrive
-with the conformance harness; until then, `docs/performance.md` and the release
-notes carry the measured results.
-
 ## Terminal rendering
 
 | Item | Runs as | Oracle |

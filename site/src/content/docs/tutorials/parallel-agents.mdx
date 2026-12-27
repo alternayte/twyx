@@ -1,0 +1,61 @@
+---
+title: "Give one task to several agents"
+description: "Run two or three agents on the same prompt, compare what they did, and keep one result."
+sidebar:
+  order: 2
+  label: "Agents in parallel"
+---
+
+import { Steps } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+Agents make different mistakes.
+For a task that matters, give it to more than one and keep the best result.
+
+<Steps>
+
+1. **Start them.**
+
+   ```sh
+   twyx task new --name login --agent claude --agent codex \
+     --prompt "Sign-in fails after an hour. Find the cause and fix it. Add a test."
+   ```
+
+   Each agent has its own branch, worktree and ports.
+   The branches are `login` and `login-2`.
+
+2. **Wait.**
+   The sidebar, `ctrl-g b`, shows the state of both.
+
+   <Shot name="parallel-agents" alt="The worktree login with Claude, which is finished. The sidebar shows Codex still at work in login-2" />
+
+3. **Run the tests in each.**
+   In each workspace, press `ctrl-g e`, then `enter`.
+
+   <Shot name="parallel-check" alt="The list of checks over the worktree login: the check test passed" />
+
+   A test that an agent wrote proves only what that agent thought of. Look at the tests too.
+
+4. **Compare.**
+   Press `ctrl-g v` in each workspace.
+   To see both on one screen, open a second terminal and run `twyx attach login-2`.
+
+5. **Let one review the other.**
+   In the review, press `g` and choose the other agent. [Let an agent review](/review/agent-review/)
+
+6. **Land the best one.** Press `ctrl-g L`, then `m`.
+
+7. **Remove the others.**
+
+   ```sh
+   twyx worktree rm login-2 --delete-branch
+   ```
+
+   twyx lists the commits that you would lose, and asks.
+
+</Steps>
+
+## Run their servers at the same time
+
+Both worktrees can run the project's server when it reads `TWYX_PORT`.
+Then open both in a browser. [Ports](/projects/ports/)

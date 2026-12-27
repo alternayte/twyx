@@ -31,7 +31,7 @@ use crate::projects::{Connection, print_json};
                   workspace, elsewhere to the one used last. Inside a twyx pane it refuses, \
                   as the pane is already in twyx; the commands work there."
 )]
-struct Cli {
+pub(crate) struct Cli {
     /// Attach even inside a twyx pane, as a client of the daemon that runs
     /// the pane. The client can show its own pane.
     #[arg(long)]

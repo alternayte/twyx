@@ -1,0 +1,76 @@
+---
+title: "Notifications"
+description: "Choose which items notify you, and get a message on your phone while you are away."
+clients: "TUI and desktop"
+sidebar:
+  order: 5
+---
+
+import { Aside } from "@astrojs/starlight/components";
+
+twyx notifies you when an agent needs you.
+It does not notify you about a pane that you can see.
+
+## Choose for each kind
+
+```toml
+[notifications]
+needs-approval = "sound"
+turn-finished = "inbox"
+check-ended = "notify"
+```
+
+| Value | Effect |
+|---|---|
+| `off` | nothing |
+| `inbox` | an item in the inbox |
+| `notify` | an item and a notification |
+| `sound` | an item, a notification and a sound |
+
+The kinds are `needs-approval`, `turn-finished`, `failed`, `check-ended`, `loop`, `landing` and `review`.
+`needs-approval` starts as `sound`, the others as `notify`.
+A loop cannot be `off`, because it waits for you.
+
+## How they arrive
+
+The TUI asks your terminal to show the notification.
+This works in Ghostty, iTerm2, WezTerm, kitty, foot and urxvt.
+In tmux, set `allow-passthrough on`.
+The desktop app uses the notifications of the system.
+
+When several clients are open, only one notifies: the one with the focus, or the one you used last.
+
+## While you are away
+
+`command` runs when no client is open, or when nobody pressed a key for `away-after` minutes.
+Use it to send a push message, for example with the free service [ntfy](https://ntfy.sh). Install its app on the phone and subscribe to a topic with a long random name.
+
+```toml
+[notifications]
+command = 'curl -fsS -d "$TWYX_ITEM_PROJECT: $TWYX_ITEM_KIND" ntfy.sh/your-topic'
+away-after = 5
+```
+
+The command gets the item in its environment:
+
+| Variable | Value |
+|---|---|
+| `TWYX_ITEM_KIND` | the kind, such as `needs-approval` |
+| `TWYX_ITEM_PROJECT` | the project |
+| `TWYX_ITEM_WORKTREE` | the worktree |
+| `TWYX_ITEM_AGENT` | the agent, such as `claude` |
+| `TWYX_ITEM_MESSAGE` | the text of the agent, the check, the loop or the landing |
+
+<Aside type="caution" title="What the message can give away">
+`TWYX_ITEM_MESSAGE` is text from the pane and can hold private data. On a public push service, each person who knows the topic can read it. The example does not send it. It does send the name of the project.
+</Aside>
+
+- The command runs on the machine that the agent runs on, from the config there. Your laptop can be off.
+- It runs for the kinds that are `notify` or `sound`. For approvals only, set the others to `inbox`.
+- It runs when the item arrives. If you were not away at that moment, twyx does not send the item later.
+- Keep the variables in double quotes.
+- `away-after = 0` runs the command each time.
+- The command runs at most once a second, and at most once in five seconds for one pane.
+- A command that fails or runs for more than 30 seconds stops. The status bar says so.
+
+To answer from the phone, [use twyx over SSH there](/remote/phone/).

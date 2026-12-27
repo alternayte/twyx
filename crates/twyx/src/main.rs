@@ -28,6 +28,8 @@ pub(crate) fn put(text: &str) {
 
 mod checks;
 mod cli;
+#[cfg(test)]
+mod docs;
 mod integrations;
 mod loops;
 mod machines;

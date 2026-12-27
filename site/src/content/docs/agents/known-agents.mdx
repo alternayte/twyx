@@ -1,0 +1,81 @@
+---
+title: "Claude Code, Codex, Cursor CLI, OpenCode and Pi"
+description: "For each agent: how twyx sees its state, how it resumes, where its permissions are, and what to look out for."
+sidebar:
+  order: 3
+  label: "Agent by agent"
+---
+
+twyx runs each agent CLI as it is. You install it and sign in to it yourself.
+This page has what differs.
+
+| | State without setup | Runs in a loop | Name in twyx |
+|---|---|---|---|
+| Claude Code | exact, since 2.1.358 | as a session | `claude` |
+| Codex | exact, since 0.163 | as a session | `codex` |
+| Pi | exact, since 1.3.0 | as a session | `pi` |
+| OpenCode | read from the screen | as a session, with the integration | `opencode` |
+| Cursor CLI | read from the screen | as a session, with the integration | `cursor` |
+
+Without the integration, a loop runs OpenCode and Cursor CLI in their print mode, and you cannot type into a step.
+
+## Claude Code
+
+```sh
+twyx integration install claude
+```
+
+- **What it changes:** hooks in `~/.claude/settings.json`, or in the directory of `CLAUDE_CONFIG_DIR`.
+- **Resume:** `claude --resume <session>`. twyx knows the session from the start.
+- **Permissions:** the `permissions` rules in `.claude/settings.json`. For a loop, allow `Bash(twyx step done:*)`.
+- **Look out for:** on the first start in a new worktree, Claude Code can ask if you trust the folder. The state is then `needs approval`.
+
+## Codex
+
+```sh
+twyx integration install codex
+```
+
+- **What it changes:** the `notify` program in `~/.codex/config.toml`, or in the directory of `CODEX_HOME`. If you have one already, it still runs, after twyx.
+- **Resume:** `codex resume <session>`. twyx knows the session after the first turn.
+- **Permissions:** `approval_policy` and `sandbox_mode` in `~/.codex/config.toml`.
+- **Look out for:** the sandbox of Codex can keep `twyx` commands from the daemon's socket. A loop step then cannot report. [What it means to allow the socket](/learn/trust/#who-can-control-twyx)
+
+## Cursor CLI
+
+```sh
+twyx integration install cursor
+```
+
+- **What it changes:** a `stop` hook in `~/.cursor/hooks.json`.
+- **Resume:** `cursor-agent --resume <session>`. twyx knows the session after the first turn.
+- **Permissions:** `~/.cursor/cli-config.json`.
+- **Look out for:** without the integration, review notes go to the clipboard, as with OpenCode. Some versions do not run the hook at the end of a turn. If a loop step never ends, remove the integration. The steps then run in print mode.
+
+## OpenCode
+
+```sh
+twyx integration install opencode
+```
+
+- **What it changes:** it adds the plugin `~/.config/opencode/plugins/twyx.ts`.
+- **Resume:** `opencode --session <session>`.
+- **Permissions:** `permission` in `opencode.json`.
+- **Look out for:** without the integration, twyx does not paste review notes into its prompt. They go to the clipboard, because the screen alone is not sure enough.
+
+## Pi
+
+```sh
+twyx integration install pi
+```
+
+- **What it changes:** it adds the extension `~/.pi/agent/extensions/twyx.ts`, or one in the directory of `PI_CODING_AGENT_DIR`.
+- **Resume:** `pi --session <session>`.
+
+## For all of them
+
+- An integration also adds two [skills](/automate/skills/), `twyx` and `twyx-setup`, to the skill directory of the agent.
+- Restart the agent after you install its integration.
+- twyx never adds an option that skips permissions. Put such an option into the agent's own config if you want it, and read [what twyx does not do](/learn/trust/#agents) first.
+- After an update of the agent, the screen can look different. If a state is wrong, [find its source](/troubleshoot/agents/#the-state-is-wrong).
+- Another agent needs [one file](/agents/custom-agent/).

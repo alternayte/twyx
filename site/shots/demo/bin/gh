@@ -1,0 +1,35 @@
+#!/bin/sh
+# A stand-in for gh: two issues, one pull request and its CI, whose state is in
+# the file $DEMO/ci.
+ci=$(cat "$DEMO/ci" 2>/dev/null || echo SUCCESS)
+status=COMPLETED; [ "$ci" = PENDING ] && status=IN_PROGRESS && ci=
+url=https://github.com/harbor-example/harbor
+case "$1 $2" in
+"issue list") cat <<JSON
+[{"number":42,"title":"Sessions end after one minute","url":"$url/issues/42","body":"","labels":[]},
+{"number":39,"title":"Refuse a sixth wrong password in a minute","url":"$url/issues/39","body":"","labels":[]},
+{"number":31,"title":"Log each sign-in with its time","url":"$url/issues/31","body":"","labels":[]}]
+JSON
+;;
+"pr list") cat <<JSON
+[{"number":57,"title":"Add a health endpoint","url":"$url/pull/57","body":"","headRefName":"health","isCrossRepository":false}]
+JSON
+;;
+"issue view") cat <<JSON
+{"number":42,"title":"Sessions end after one minute","url":"$url/issues/42","body":"A user signs in and must sign in again a minute later.\n\nThey expect a session to last an hour. The time is SESSION_TTL in src/session.js."}
+JSON
+;;
+"pr view")
+[ "$3" = 57 ] && { echo "{\"number\":57,\"title\":\"Add a health endpoint\",\"url\":\"$url/pull/57\",\"body\":\"\",\"headRefName\":\"health\",\"isCrossRepository\":false}"; exit; }
+cat <<JSON
+{"number":58,"url":"$url/pull/58","title":"Sessions last an hour","state":"OPEN","isDraft":false,"body":"",
+"headRefName":"$(git branch --show-current)","isCrossRepository":false,
+"headRefOid":"$(git rev-parse HEAD)","baseRefName":"main","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN",
+"reviewDecision":"APPROVED","mergeCommit":null,"statusCheckRollup":[
+{"__typename":"CheckRun","name":"test","workflowName":"CI","status":"$status","conclusion":"$ci","startedAt":"2026-01-01T00:00:00Z","detailsUrl":"$url/actions/runs/1/job/2"},
+{"__typename":"CheckRun","name":"lint","workflowName":"CI","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-01-01T00:00:00Z","detailsUrl":"$url/actions/runs/1/job/3"}]}
+JSON
+;;
+"api graphql") echo '{"data":{"resource":{"reviewThreads":{"nodes":[]},"latestReviews":{"nodes":[]},"comments":{"nodes":[]}}}}' ;;
+"run view") printf 'test\tUNKNOWN STEP\t5 passed, 1 failed: a session ends on its last second\n' ;;
+esac

@@ -1635,7 +1635,7 @@ mod tests {
         assert_eq!(sheet[2].opens.as_deref(), Some("ctrl-g t"));
     }
 
-    /// The binding tables of `docs/keys.md`, from the defaults.
+    /// The binding tables of the key reference, from the defaults.
     fn tables(keymap: &Keymap) -> String {
         let mut out = String::new();
         for (mode, name) in Mode::BOUND {
@@ -1654,11 +1654,11 @@ mod tests {
 
     #[test]
     fn the_key_docs_list_every_default_binding() {
-        let docs = include_str!("../../../docs/keys.md");
+        let docs = include_str!("../../../site/src/content/docs/reference/keys.md");
         let tables = tables(&Keymap::default());
         assert!(
             docs.contains(&tables),
-            "docs/keys.md is out of date; its tables should read:\n\n{tables}"
+            "site/src/content/docs/reference/keys.md is out of date; its tables should read:\n\n{tables}"
         );
     }
 }

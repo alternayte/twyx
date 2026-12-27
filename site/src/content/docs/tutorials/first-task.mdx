@@ -1,0 +1,96 @@
+---
+title: "From an idea to a merged branch"
+description: "Start an agent in its own worktree, read its work, send it back once, run the tests, and land the branch."
+sidebar:
+  order: 1
+  label: "Your first task"
+---
+
+import { Steps } from "@astrojs/starlight/components";
+import Shot from "../../../components/Shot.astro";
+
+You need a Git repository with at least one commit, and an agent CLI that you signed in to.
+This tutorial uses Claude Code and a Node project. Use your own names and commands.
+Nothing here needs GitHub.
+
+<Steps>
+
+1. **Go to the repository.**
+
+   ```sh
+   cd ~/src/harbor
+   twyx
+   ```
+
+2. **Give twyx your test command.**
+   Create `.twyx/checks.toml`:
+
+   ```toml
+   [[check]]
+   name = "test"
+   command = "npm test"
+   land = true
+   ```
+
+   Commit the file. If the repository has a remote, push the commit too: a new branch starts from the default branch of the remote.
+   Then trust the file:
+
+   ```sh
+   git add .twyx/checks.toml
+   git commit -m "Add the test check"
+   twyx check trust
+   ```
+
+3. **Start the task.**
+   Press `ctrl-g w`, then `t`. Write the prompt. Press `tab` to go to the name, and fill it in. Press `enter`.
+
+   <Shot name="first-task-form" alt="The form for a new task with the name fix-session-expiry, the agent claude and the prompt" />
+
+   twyx makes a branch and a worktree, and starts the agent there with your prompt.
+
+4. **Do something else.**
+   Go back to your own work with `ctrl-g s`.
+   twyx notifies you when the agent asks or is done.
+   `ctrl-g i` shows the item, and `enter` takes you there.
+
+   <Shot name="first-task-inbox" alt="The inbox has one item: the agent in fix-session-expiry is done" />
+
+5. **Read the changes.**
+   In the task's workspace, press `ctrl-g v`.
+   Press `space` on each hunk that is good.
+
+   <Shot name="first-task-review" alt="The review after one marked hunk: three changed files, and the hunk of src/session.js that is left" />
+
+6. **Send something back.**
+   On a hunk that is not good, press `c` and write what you want.
+   Press `S`, and the number of the agent. twyx pastes the note into its prompt.
+   Go to its pane and press `enter`.
+   When it is done, open the review again. Only the new changes are unreviewed.
+
+7. **Commit.**
+   Press `R` to stage the files that you reviewed, then `C`, and write the message.
+
+8. **Land it.**
+   Press `ctrl-g L`.
+   Look at the list. Press `m` and confirm.
+
+   <Shot name="first-task-landing" alt="The landing view: everything is committed and reviewed, the branch merges with main, and the check test passed" />
+
+   twyx merges the base into the branch, runs your `test` check on the result, and moves the base to exactly these files.
+
+   <Shot name="landing-merged" alt="The landing view after the merge names the commit on main and offers to remove the worktree" />
+
+9. **Clean up.**
+   Press `x`. Then `d` removes the worktree and its branch, and `y` keeps the branch.
+
+</Steps>
+
+## What you have now
+
+The base branch has one new commit.
+The files in it are the files that you read and that your tests passed on.
+
+## Next
+
+- [Give the same task to several agents](/tutorials/parallel-agents/)
+- [Copy `.env` and install packages in each new worktree](/projects/setup/)

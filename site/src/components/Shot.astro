@@ -1,0 +1,45 @@
+---
+// A picture of the real product, one for each theme. The alt text says what the picture shows in at
+// most 155 characters, and the text of the page holds each fact.
+import { Image } from "astro:assets";
+import { shot } from "../lib/shots";
+
+interface Props {
+  name: string;
+  alt: string;
+  caption?: string;
+  /** Loads at once: for a picture at the top of a page. */
+  eager?: boolean;
+}
+
+const { name, alt, caption, eager = false } = Astro.props;
+if (alt.length === 0 || alt.length > 155) throw new Error(`The alt text of the picture "${name}" has ${alt.length} characters. It needs 1 to 155.`);
+const { dark, light } = shot(name);
+// A picture has two pixels per CSS pixel. The zoom reads the real size from the densities.
+const attrs = (image: ImageMetadata) => ({
+  src: image,
+  alt,
+  width: Math.round(image.width / 2),
+  densities: [1, 2],
+  loading: eager ? ("eager" as const) : ("lazy" as const),
+});
+---
+
+<figure class="shot">
+  {
+    [
+      { image: dark, only: "light:sl-hidden" },
+      { image: light, only: "dark:sl-hidden" },
+    ].map(({ image, only }) => (
+      <starlight-image-zoom-zoomable class={only} style={`max-width: ${Math.round(image.width / 2)}px`}>
+        <Image {...attrs(image)} />
+        <button class="starlight-image-zoom-control" aria-label={`Zoom image: ${alt}`}>
+          <svg aria-hidden="true" fill="currentColor" viewBox="0 0 24 24">
+            <use href="#starlight-image-zoom-icon-zoom" />
+          </svg>
+        </button>
+      </starlight-image-zoom-zoomable>
+    ))
+  }
+  {caption && <figcaption>{caption}</figcaption>}
+</figure>

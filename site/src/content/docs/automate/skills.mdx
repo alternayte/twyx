@@ -1,0 +1,47 @@
+---
+title: "Skills for agents"
+description: "Teach an agent to open panes, wait for other agents, run checks and report the end of a loop step."
+sidebar:
+  order: 3
+  label: "Skills"
+---
+An agent in a pane can use twyx itself.
+twyx has two skill files that tell it how.
+
+```sh
+twyx skill         # how to use twyx
+twyx skill setup   # how to prepare a repository for twyx
+```
+
+`twyx integration install <agent>` puts both into the agent's skill directory.
+You do not need to copy them.
+
+## What an agent can do with it
+
+- Open a server in a pane beside its own, and wait until it is ready.
+- Read what another pane shows.
+- Run a check, and know if the result is still valid.
+- Start a task or a loop in a new worktree.
+- Leave review findings for you.
+
+Ask for it in your own words:
+
+> Start the dev server in a pane beside you, wait until it listens, and then run the browser tests against it.
+
+## What an agent cannot do
+
+- Mark a hunk as reviewed, or keep its own finding.
+- Merge a branch into its base with twyx.
+
+The skill also tells it to leave some things to you: an approval of another agent, the trust of a repository's files, and a push that you did not ask for.
+
+## How an agent finds out that it is in twyx
+
+`TWYX_SOCKET` and `TWYX_PANE_ID` are set in each pane.
+`TWYX_LOOP` is set in a step of a loop.
+[Environment variables](/reference/environment/)
+
+## These docs for an agent
+
+- [`/llms.txt`](/llms.txt) lists each page.
+- Each page has a Markdown copy: put `.md` in place of the last slash of its address.

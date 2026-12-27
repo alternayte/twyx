@@ -1,0 +1,87 @@
+---
+title: "How twyx knows what an agent does"
+description: "The states of an agent, the five sources twyx reads them from, and which one it believes."
+sidebar:
+  order: 4
+  label: "Agent states"
+---
+twyx shows one state for each agent: a mark, and a word beside it.
+
+| Mark | Word | Meaning |
+|---|---|---|
+| `●` | `working` | The agent is in a turn. |
+| `!` | `needs approval`, `needs answer`, `needs sign-in` | The agent waits for you. |
+| `✓` | `done` | The turn ended, and you did not look yet. |
+| `○` | `idle` | The agent waits for a prompt, and you saw the result. |
+| `✗` | `failed` | The agent or the program ended with an error. |
+| `?` | `unknown` | twyx has no evidence about the state. |
+
+A tab, a worktree and a project show the most urgent mark of the panes inside them.
+
+```mermaid
+stateDiagram-v2
+  [*] --> idle
+  idle --> working: you send a prompt
+  working --> needs_you: it asks
+  needs_you --> working: you answer
+  working --> done: the turn ends
+  done --> idle: you look at the pane
+  working --> failed: an error
+  state "needs approval, answer or sign-in" as needs_you
+```
+
+## Where a state comes from
+
+twyx takes the state from the strongest source that has one.
+
+| Order | Source | What it is |
+|---|---|---|
+| 1 | program | The agent reports its state to the terminal, with the sequence OSC 7501. |
+| 2 | integration | The hooks of the agent CLI call `twyx notify`. |
+| 3 | screen | Rules match the text on the pane's screen, such as a permission dialog. |
+| 4 | terminal | Signals such as the shell's prompt marks. |
+| 5 | process | The agent's process runs, or it ended. |
+
+`twyx inbox` prints the source in brackets, as in `awaiting-approval (program)`.
+
+## The same state in other places
+
+| In the clients | `twyx pane wait` | API | OSC 7501 |
+|---|---|---|---|
+| `working` | `working` | `Working` | `working` |
+| `needs approval`, `needs answer`, `needs sign-in` | `awaiting-approval` | `AwaitingApproval`, with a `need` | `blocked` |
+| `done`, `idle` | `awaiting-prompt` | `AwaitingPrompt` | `done`, `idle` |
+
+## Which agents need setup
+
+| Agent | Reports its own state | What the integration adds |
+|---|---|---|
+| Claude Code | since 2.1.358 | the session to resume, and states for older versions |
+| Codex | since 0.163 | the session to resume, and states for older versions |
+| Pi | since 1.3.0 | the session to resume, and states for older versions |
+| OpenCode | no | the state and the session to resume |
+| Cursor CLI | no | the state and the session to resume |
+
+Without an integration, twyx reads OpenCode and Cursor CLI from the screen.
+[Install an integration](/agents/integrations/)
+
+## Your own program can report too
+
+Any program can send the same sequence.
+This makes a deploy script ask for you in the inbox:
+
+```sh
+message=$(printf 'Apply the migration?' | base64 | tr -d '\n')
+printf '\e]7501;state=blocked:kind=permission:msg=%s\e\\' "$message"
+read -r answer
+printf '\e]7501;state=working\e\\'
+```
+
+The inbox shows `needs approval` and the text `Apply the migration?`.
+The message is Base64 text.
+The states are `idle`, `working`, `blocked`, `done` and `error`.
+
+## An agent inside an agent
+
+An agent can start another one as a tool, such as `claude -p` or `codex exec`.
+The pane keeps the state and the session of its own agent.
